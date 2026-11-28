@@ -1124,3 +1124,11 @@ if(STRATA_BUILD_TESTS)
 else()
   message(STATUS "strata tests: OFF (STRATA_BUILD_TESTS=OFF)")
 endif()
+
+# sasasin-linux-x86_64-hip-rdna4: our own GPU parity checks (tools/sasasin), apart from the upstream test set
+option(STRATA_SASASIN_TESTS "build the sasasin-rdna4 GPU parity checks" OFF)
+if(STRATA_SASASIN_TESTS AND TARGET strata_kernels)
+  add_executable(hc_q8e_parity src/kernels/hc_q8e_parity.cpp)
+  target_include_directories(hc_q8e_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(hc_q8e_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+endif()
