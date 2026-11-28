@@ -49,9 +49,16 @@ PROMPTS = {
 def ask(text: str, n: int, timeout: int = 900) -> dict:
     body = json.dumps({"model": "x", "messages": [{"role": "user", "content": text}], "max_tokens": n,
                        "temperature": 0, "stream": False}).encode()
-    req = urllib.request.Request(URL, data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
+    for attempt in range(60):   # 503 while the engine is still loading or restarting (#267): wait and ask again
+        req = urllib.request.Request(URL, data=body, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code != 503 or attempt == 59:
+                raise
+            time.sleep(10)
+    raise RuntimeError("unreachable")
 
 
 def log_size() -> int:
