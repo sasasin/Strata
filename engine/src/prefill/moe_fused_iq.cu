@@ -2926,6 +2926,14 @@ __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], c
     }
 }
 
+// STRATA_NH_NODEFER (a build switch): the h11p kernel joins the IQ2_S bytes at the load, as before
+__host__ __device__ constexpr bool defined_nh_nodefer() {
+#if defined(STRATA_NH_NODEFER)
+    return true;
+#else
+    return false;
+#endif
+}
 __host__ __device__ constexpr int nh_wpe(int t, bool gu) {
     return STRATA_NH_WPE && !gu && t == T_Q2_0 ? 6 : 1;
 }
@@ -3033,7 +3041,26 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             return (WT == T_IQ4_NL || WT == T_Q5_0 || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
         };
         auto sub = [&](int s) { return GU256 ? 2 * (s & 3) + uj : uj; };
-        auto put = [&](const uint32_t (&raw)[raw_words(WT)]) {
+        // sasasin (gfx12, IQ2_S): the d, qh and scale bytes of a sub-block are loaded into their own registers and joined at the
+        // put a stage later; joined right after the loads (load_unit), the shifts and ORs made each stage wait for its weight
+        // bytes two stages ahead (ATT, gate/up IQ2_S: s_wait_loadcnt after the loads, ~21% of the time).  The same words.
+        constexpr bool DEFER = STRATA_NAT_W12 && WT == T_IQ2_S && !defined_nh_nodefer();
+        uint32_t rx[2] = {0, 0};
+        auto load_raw = [&](int s, uint32_t (&w)[raw_words(WT)]) {
+            if constexpr (DEFER) {
+                const uint8_t* bp = unit(s);
+                const int ib = sub(s);
+                w[0] = ld32(bp + 2 + 4 * ib); w[1] = ld32(bp + 34 + 4 * ib); w[2] = ld16(bp);
+                rx[0] = bp[66 + ib]; rx[1] = bp[74 + ib];
+            } else {
+                load_unit<WT>(unit(s), sub(s), w);
+            }
+        };
+        auto put = [&](const uint32_t (&raw_in)[raw_words(WT)]) {
+            uint32_t raw[raw_words(WT)];
+#pragma unroll
+            for (int i = 0; i < raw_words(WT); ++i) raw[i] = raw_in[i];
+            if constexpr (DEFER) raw[2] |= (rx[0] << 16) | (rx[1] << 24);
             if constexpr (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
                 uint32_t hw[16];
                 nh_put_fast<WT, SS>(raw, sgrid, ssign, hw);
@@ -3071,7 +3098,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             srow[tid] = GU ? src[r] : r;
         }
         uint32_t raw[raw_words(WT)] = {};
-        load_unit<WT>(unit(0), sub(0), raw);
+        load_raw(0, raw);
         nw_barrier();
         const uint4* bsrc = reinterpret_cast<const uint4*>(act + (size_t) srow[ur] * KD + 32 * uj);
         uint4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
@@ -3079,7 +3106,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         put(raw);
         bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
         if (NS > 1) {
-            load_unit<WT>(unit(1), sub(1), raw);
+            load_raw(1, raw);
             b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11];
         }
         const bool on = 64 * wn < nrows;
@@ -3152,7 +3179,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 put(raw);
                 bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
                 if (s + 2 < NS) {
-                    load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                    load_raw(s + 2, raw);
                     b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
                 }
             }
