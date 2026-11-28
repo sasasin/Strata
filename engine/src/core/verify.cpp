@@ -3020,6 +3020,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
         bool sg_ready = false;
+        // sasasin-rdna4 STRATA_FUSE_ROUTE_PUBLISH (on unless =0): the top-10, the device plan (dev_hits) and the doorbell in one
+        // launch where nothing between them changes the routing (none of the opt-in re-routings, statistics or tail
+        // re-normalisation, the ring incremented, the residency-aware publish) - bitwise the three launches
+        static const bool fuse_rp_env = [] { const char* e = std::getenv("STRATA_FUSE_ROUTE_PUBLISH"); return e == nullptr || e[0] != '0'; }();
+        bool doorbell_store_on = false;
+#if defined(STRATA_USE_HIP)
+        doorbell_store_on = g_doorbell_store;
+#endif
+        const bool fuse_rp = fuse_rp_env && dec_batch && n > 1 && n <= 8 && w_router != nullptr && native_router_enabled() &&
+                             NE == 512 && K == 10 && !ar_on() && (dev_hits || !device_plan_) && !doorbell_store_on &&
+                             !(remote_opt_ || always_publish_) && !(g_route_prior() > 0.0f) && !(route_resident_cfg().margin > 0.0f) &&
+                             !(rs_on_ && G == 1 && n <= 16 && T <= 16) &&
+                             !(tail_renorm_env && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&
+                               strata::core::tail_skip_rank() > 0)
+#ifdef STRATA_WITH_LOOP
+                             && !has_gate_l
+#endif
+                             ;
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
         // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
@@ -3071,7 +3089,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 } else
 #endif
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                if (!fuse_rp) native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);   // else below, with the publish
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
@@ -3119,6 +3137,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+        } else if (fuse_rp) {   // sasasin-rdna4: the top-10 (skipped above), the dev_hits plan and the doorbell, one launch
+            const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
+            try {
+                native_router_top10_multi_publish(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, layer_res, (int) g.n_expert,
+                                                  hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                                  dev_hits ? plan_ + (size_t) grp * (size_t) (plan_i32_ + 16) : nullptr,
+                                                  (long long) max_t_ * K, xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+            } catch (const std::exception& e) { err = "verify route+publish: " + std::string(e.what()); return false; }
+            if (sh_fork_late) {
+                note_prio_fork(cs);
+                cudaEventRecord(ev_fork_, cs);
+                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+            }
         } else {
             if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
