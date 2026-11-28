@@ -126,32 +126,6 @@ __device__ __forceinline__ float dot8(const uint4 w, const float* x) {
     return dot8u_ptr(unpack8(w), x);
 }
 
-// sasasin-rdna4 STRATA_HC_Q8_EXACT: the BF16 rows of the pack are the GGUF's Q8_0 blocks dequantized in f32 (fp16 d times
-// the int8 code, exact in f32) and rounded to nearest even (tools/iq_pack.py --compat-bf16; checked bit for bit on all 194
-// hyper-connection matrices of Qwen3.8-Flash-Next UD-IQ2_XS).  So reading the Q8_0 copy (STRATA_HC_Q8) and rounding the
-// same way here gives the very bf16 bits the BF16 read loads, for 34 bytes a 32 instead of 64: the kernels that take it
-// keep the BF16 read's sums in the BF16 read's order, so the outputs are bitwise the BF16 read's.
-__device__ __forceinline__ uint32_t q8e_bf16_bits(float d, uint32_t code) {
-    const float f = d * (float) (int) (int8_t) (uint8_t) code;
-    const uint32_t i = __float_as_uint(f);
-    return (i + ((i >> 16) & 1u) + 0x7FFFu) >> 16;   // bf16_from_f32 for every finite value (a Q8_0 weight is never NaN)
-}
-// the 8 values from element `e` (a multiple of 8) of a row of Q8_0 blocks, as the 8 bf16 a uint4 of the BF16 row holds
-__device__ __forceinline__ uint4 q8e_load8(const uint8_t* __restrict__ row, int e) {
-    const uint8_t* b = row + (size_t) (e >> 5) * 34;
-    const float d = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(b)));
-    const unsigned short* c = reinterpret_cast<const unsigned short*>(b + 2 + (e & 31));   // 2-byte aligned
-    uint32_t w[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t cc = c[j];
-        w[j] = q8e_bf16_bits(d, cc & 0xffu) | (q8e_bf16_bits(d, cc >> 8) << 16);
-    }
-    return make_uint4(w[0], w[1], w[2], w[3]);
-}
-constexpr int kQ8RowDown = D / 32 * 34;   // bytes of a down row (D values)
-constexpr int kQ8RowUp = LR / 32 * 34;    // bytes of an up row (LR values)
-
 // STRATA_HC_Q8: a weight chunk of 8 values in one uint4 register either way - bf16 (4 words), or Q8 (8 int8 codes in
 // .x/.y and the chunk's 32-value block scale in .z), so the kernels keep their register budget.
 __device__ __forceinline__ float dot8q(const uint32_t a, const uint32_t b, const float* x) {
@@ -440,7 +414,7 @@ constexpr int UPM_BLOCKS = N / UPM_COLS;          // 160
 
 // `gr_up_kernel` for T tokens: each row of w_up read once; the T dots reduced by xor so every lane holds every
 // sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.
-template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false, bool Q8 = false, bool Q8E = false>
+template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false, bool Q8 = false>
 __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     __shared__ __align__(16) float lo[MAX_T][LR];
     __shared__ float g[MAX_T][HC][UPM_COLS];
@@ -453,11 +427,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
         const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
         uint4 qa = make_uint4(0, 0, 0, 0), qb = make_uint4(0, 0, 0, 0);
         Bf16x8 wa{}, wb{};
-        if constexpr (Q8E) {   // the BF16 row's bits rebuilt from the Q8_0 copy (q8e_load8)
-            const uint8_t* qr = m.a[0].q8_up + (size_t) i * kQ8RowUp;
-            wa = unpack8(q8e_load8(qr, lane * 8));
-            wb = unpack8(lane < LR / 8 - 32 ? q8e_load8(qr, (32 + lane) * 8) : make_uint4(0, 0, 0, 0));
-        } else if constexpr (Q8) {
+        if constexpr (Q8) {
             qa = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) lane * 8);
             if (lane < LR / 8 - 32) qb = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) (32 + lane) * 8);
         } else {
@@ -1363,7 +1333,7 @@ __device__ __forceinline__ void stage_htile(const GrMulti& m, int T, int h, floa
     }
 }
 
-template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false, bool Q8E = false>
+template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
 __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
     extern __shared__ __align__(16) float4 hbuf[];      // 2 buffers x [T][2][160] float4
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -1376,14 +1346,6 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
     const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
     const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
-    // STRATA_HC_Q8_EXACT: a down row's bf16 chunk c rebuilt from the Q8_0 copy; the inject rows stay BF16
-    const uint8_t* q8row = Q8E ? m.a[0].q8_down + (size_t) (active && !inject_block ? row : 0) * kQ8RowDown : nullptr;
-    auto ldw8 = [&](int chunk) -> uint4 {
-        if constexpr (Q8E) {
-            if (!inject_block) return q8e_load8(q8row, chunk * 8);
-        }
-        return __ldg(w4 + chunk);
-    };
     const size_t buf_f4 = (size_t) T * (H_TILE / 4);    // float4 per buffer (the second one follows the first)
     float acc[MAX_T];
 #pragma unroll
@@ -1391,7 +1353,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
     uint4 wv[HQ], wnext[HQ];
     if (active) {
 #pragma unroll
-        for (int q = 0; q < HQ; ++q) wv[q] = ldw8(lane + 32 * q);
+        for (int q = 0; q < HQ; ++q) wv[q] = __ldg(w4 + lane + 32 * q);
     }
     stage_htile(m, T, 0, hbuf, t, k0);
     cp_async_commit();
@@ -1401,7 +1363,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
     for (int h = 0; h < N_HTILES; ++h) {
         if (active && h + 1 < N_HTILES) {
 #pragma unroll
-            for (int q = 0; q < HQ; ++q) wnext[q] = ldw8((h + 1) * (H_TILE / 8) + lane + 32 * q);
+            for (int q = 0; q < HQ; ++q) wnext[q] = __ldg(w4 + (h + 1) * (H_TILE / 8) + lane + 32 * q);
         }
         if (h + 1 < N_HTILES) cp_async_wait1();         // tile h has landed (h + 1 may still be on its way)
         else cp_async_wait0();
@@ -1443,107 +1405,6 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
             const float x = s[k] / (float) HC;
             m.a[k0 + k].lo[row] = x / (1.0f + __expf(-x));
         }
-    }
-}
-
-// sasasin-rdna4 STRATA_GR_DOWN_PF: gr_down_staged_kernel's sums in its order (each (row, token) one warp, lane chunks
-// lane + 32 q of tile h for h = 0..7, the xor butterfly), with the warp's whole row of weights loaded before the first
-// tile (one memory latency a row instead of one a tile) and WPB rows a block (81 blocks of 4 rows on RDNA4's 64 CUs,
-// where 41 blocks of 8 left a third of the card idle).  Bitwise the staged kernel's outputs (hc_q8e_parity).
-template <int MAX_T, bool EXACT_T, bool Q8E, int WPB>
-__global__ void __launch_bounds__(WPB * 32) gr_down_pf_kernel(GrMulti m) {
-    extern __shared__ __align__(16) float4 hbuf[];      // 2 buffers x [T][2][160] float4
-    constexpr int TPB = WPB * 32;
-    constexpr int DOWN_BLK = LR / WPB;                  // blocks of down rows; the inject rows follow
-    static_assert(LR % WPB == 0 && WPB >= 1, "whole blocks of rows");
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int T = EXACT_T ? MAX_T : m.T;
-    const bool inject_block = (int) blockIdx.x >= DOWN_BLK;
-    const int row = inject_block ? ((int) blockIdx.x - DOWN_BLK) * WPB + warp : (int) blockIdx.x * WPB + warp;
-    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || row >= HC));
-    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
-    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
-    const uint8_t* q8row = Q8E ? m.a[0].q8_down + (size_t) (active && !inject_block ? row : 0) * kQ8RowDown : nullptr;
-    const size_t buf_f4 = (size_t) T * (H_TILE / 4);
-    auto stage = [&](int h, float4* buf) {
-        for (int i = t; i < T * (H_TILE / 4); i += TPB) {
-            const int k = i / (H_TILE / 4), s4 = i - k * (H_TILE / 4);
-            const float* src = m.xn + (size_t) k * D + (size_t) h * H_TILE + (size_t) s4 * 4;
-            buf[(size_t) k * (H_TILE / 4) + (s4 & 1) * (H_TILE / 8) + (s4 >> 1)] = *reinterpret_cast<const float4*>(src);
-        }
-    };
-    uint4 w[N_HTILES][HQ];
-    if (active) {
-#pragma unroll
-        for (int h = 0; h < N_HTILES; ++h)
-#pragma unroll
-            for (int q = 0; q < HQ; ++q) {
-                const int chunk = h * (H_TILE / 8) + lane + 32 * q;
-                if constexpr (Q8E) {
-                    w[h][q] = inject_block ? __ldg(w4 + chunk) : q8e_load8(q8row, chunk * 8);
-                } else {
-                    w[h][q] = __ldg(w4 + chunk);
-                }
-            }
-    }
-    float acc[MAX_T];
-#pragma unroll
-    for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
-    stage(0, hbuf);
-#pragma unroll
-    for (int h = 0; h < N_HTILES; ++h) {
-        __syncthreads();                                // tile h staged; the other buffer is free
-        if (h + 1 < N_HTILES) stage(h + 1, hbuf + ((h + 1) & 1) * buf_f4);
-        const float4* cur = hbuf + (h & 1) * buf_f4;
-        if (active) {
-#pragma unroll
-            for (int q = 0; q < HQ; ++q) {
-                const int j = lane + 32 * q;
-                const Bf16x8 wvq = unpack8(w[h][q]);
-#pragma unroll
-                for (int k = 0; k < MAX_T; ++k) {
-                    if (EXACT_T || k < T) {
-                        const float4* pk = cur + (size_t) k * (H_TILE / 4);
-                        acc[k] += dot8u(wvq, pk[j], pk[H_TILE / 8 + j]);
-                    }
-                }
-            }
-        }
-    }
-    if (!active) return;
-    float s[MAX_T];
-#pragma unroll
-    for (int k = 0; k < MAX_T; ++k) s[k] = (EXACT_T || k < T) ? warp_sum(acc[k]) : 0.0f;
-#pragma unroll
-    for (int k = 0; k < MAX_T; ++k) {
-        if ((!EXACT_T && k >= T) || lane != k) continue;
-        if (inject_block) {
-            m.a[k].inject_out[row] = s[k];
-        } else {
-            const float x = s[k] / (float) HC;
-            m.a[k].lo[row] = x / (1.0f + __expf(-x));
-        }
-    }
-}
-constexpr int kPfWpb = 4;
-constexpr int kPfBlocks = LR / kPfWpb + (HC + kPfWpb - 1) / kPfWpb;
-int g_down_pf = -1;   // fused_gr_set_down_pf (the parity check); -1 = STRATA_GR_DOWN_PF
-bool down_pf_on() {
-    if (g_down_pf >= 0) return g_down_pf != 0;
-    static const bool on = [] { const char* v = std::getenv("STRATA_GR_DOWN_PF"); return v != nullptr && v[0] == '1'; }();
-    return on;
-}
-// one launch of gr_down_pf_kernel for ct (1..8) tokens; false when ct is not covered
-template <bool Q8E> bool launch_down_pf(const GrMulti& c, int ct, cudaStream_t st) {
-    const size_t smem = (size_t) ct * 2 * H_TILE * sizeof(float);
-    switch (ct) {
-        case 1: gr_down_pf_kernel<1, true, Q8E, kPfWpb><<<kPfBlocks, kPfWpb * 32, smem, st>>>(c); return true;
-        case 2: gr_down_pf_kernel<2, true, Q8E, kPfWpb><<<kPfBlocks, kPfWpb * 32, smem, st>>>(c); return true;
-        case 3: gr_down_pf_kernel<3, true, Q8E, kPfWpb><<<kPfBlocks, kPfWpb * 32, smem, st>>>(c); return true;
-        case 4: gr_down_pf_kernel<4, true, Q8E, kPfWpb><<<kPfBlocks, kPfWpb * 32, smem, st>>>(c); return true;
-        case 5: gr_down_pf_kernel<5, true, Q8E, kPfWpb><<<kPfBlocks, kPfWpb * 32, smem, st>>>(c); return true;
-        case 6: gr_down_pf_kernel<6, true, Q8E, kPfWpb><<<kPfBlocks, kPfWpb * 32, smem, st>>>(c); return true;
-        default: gr_down_pf_kernel<kFusedGrMaxT, false, Q8E, kPfWpb><<<kPfBlocks, kPfWpb * 32, smem, st>>>(c); return true;
     }
 }
 
@@ -1629,13 +1490,6 @@ int down_chunk(bool staged, int* tile_out) {
         set_staged_attr(gr_down_staged_kernel<6, true>, 6);
         set_staged_attr(gr_down_staged_kernel<4, false>, 4);
         set_staged_attr(gr_down_staged_kernel<kFusedGrMaxT, false>, kFusedGrMaxT);
-        set_staged_attr(gr_down_staged_kernel<1, true, true>, 1);   // STRATA_HC_Q8_EXACT
-        set_staged_attr(gr_down_staged_kernel<2, true, true>, 2);
-        set_staged_attr(gr_down_staged_kernel<3, true, true>, 3);
-        set_staged_attr(gr_down_staged_kernel<4, true, true>, 4);
-        set_staged_attr(gr_down_staged_kernel<5, true, true>, 5);
-        set_staged_attr(gr_down_staged_kernel<6, true, true>, 6);
-        set_staged_attr(gr_down_staged_kernel<kFusedGrMaxT, false, true>, kFusedGrMaxT);
         cudaGetLastError();      // drop any error the attempt left behind
         // The opt-in is a promise a pre-Volta card does not keep: an sm_60 answers 65536 and accepts the
         // cudaFuncSetAttribute for 61440 B, then fails the LAUNCH with "invalid argument".  What such a card
@@ -1986,8 +1840,7 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
         // kFusedGrMaxT - the same tile, block size, accumulation order and plain/split/staged path, so the same bits
         // (decided once per device: this runs per layer when decode is not captured)
         const bool max4 = ct <= 4 && gr_down_max4();
-        if (staged && down_pf_on() && launch_down_pf<false>(c, ct, st)) {   // sasasin-rdna4 STRATA_GR_DOWN_PF
-        } else if (staged) {
+        if (staged) {
             // #783 PR-g (stuchapin909): a launch of exactly ct <= 6 tokens is its own instantiation, the loop bounds
             // are compile-time (the same sums in the same order); STRATA_NO_MULTI_GR=1 keeps the generic kernels
             const int tg = down_tg(ct);
@@ -2082,65 +1935,6 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
         case 6: gr_up_multi_kernel<6, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
         default: gr_up_multi_kernel<kFusedGrMaxT, false><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
     }
-}
-
-// sasasin-rdna4 STRATA_HC_Q8_EXACT: launch_multi's staged read on the Q8_0 copy, the same kernels launched the same way
-// (the norm of `variant`, the staged down in the same token chunks with the same exact-T instantiations, the plain up),
-// each with its weights rebuilt bit for bit from Q8_0 (q8e_load8).  Only the defaults of a HIP card: false (nothing
-// launched) when the BF16 read would not be the staged one, would write the S26 q8_1 image, or a switch picks another
-// arm (STRATA_NO_MULTI_GR, STRATA_GR_DOWN_MAX4, a fast build).
-bool launch_multi_q8e(const GrMulti& m, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
-#if STRATA_GR_FAST_BUILD || !defined(__HIPCC__)
-    (void) m; (void) variant; (void) st; (void) stamp_buf; (void) stamp_i0;
-    return false;
-#else
-    static const bool other_arm = [] {
-        const char* no = std::getenv("STRATA_NO_MULTI_GR");
-        return (no != nullptr && no[0] != '\0' && no[0] != '0') || gr_down_max4();
-    }();
-    if (other_arm || variant < kHcStaged || m.a[0].q8_mixed != nullptr || m.a[0].s_down != nullptr) return false;
-    const int n_tok = m.T;
-    if (norm_fast_on()) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
-    else gr_norm_split_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
-    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
-    int tv = N;
-    const int chunk_tok = down_chunk(true, &tv);
-    strata::dispatch::kernel(strata::dispatch::kHc, kHcStaged, 2, tv, chunk_tok, n_tok);   // type 2: the exact Q8_0 read
-    const size_t per_tok = (size_t) 2 * H_TILE * sizeof(float);
-    for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
-        const int ct = n_tok - c0 < chunk_tok ? n_tok - c0 : chunk_tok;
-        GrMulti c{};
-        if (ct == n_tok) {
-            c = m;
-        } else {
-            c.xn = m.xn + (size_t) c0 * D;
-            c.T = ct;
-            for (int k = 0; k < ct; ++k) c.a[k] = m.a[c0 + k];
-        }
-        const size_t smem = (size_t) ct * per_tok;
-        if (down_pf_on() && launch_down_pf<true>(c, ct, st)) continue;
-        switch (ct) {
-            case 1: gr_down_staged_kernel<1, true, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c); break;
-            case 2: gr_down_staged_kernel<2, true, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c); break;
-            case 3: gr_down_staged_kernel<3, true, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c); break;
-            case 4: gr_down_staged_kernel<4, true, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c); break;
-            case 5: gr_down_staged_kernel<5, true, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c); break;
-            case 6: gr_down_staged_kernel<6, true, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c); break;
-            default: gr_down_staged_kernel<kFusedGrMaxT, false, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c); break;
-        }
-    }
-    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-    switch (n_tok) {
-        case 1: gr_up_multi_kernel<1, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 2: gr_up_multi_kernel<2, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 3: gr_up_multi_kernel<3, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 4: gr_up_multi_kernel<4, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 5: gr_up_multi_kernel<5, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 6: gr_up_multi_kernel<6, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        default: gr_up_multi_kernel<kFusedGrMaxT, false, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-    }
-    return true;
-#endif
 }
 
 /// STRATA_HC_SPLIT: unset or 2 = the newest the check accepts (staged), 1 = at most split, 0 = the plain read
@@ -5352,16 +5146,6 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
-        // sasasin-rdna4: the Q8_0 copy read as the BF16 read, bit for bit (on unless STRATA_HC_Q8_EXACT=0)
-        static const bool q8_exact = [] { const char* v = std::getenv("STRATA_HC_Q8_EXACT"); return v == nullptr || v[0] != '0'; }();
-        if (q8_exact && launch_multi_q8e(m, fused_gr_variant(), st, stamp_buf, stamp_i0)) {
-            const cudaError_t ee = cudaGetLastError();
-            if (ee != cudaSuccess) {
-                std::fprintf(stderr, "fused_gr_read_multi q8 exact: %s\n", cudaGetErrorString(ee));
-                std::exit(1);
-            }
-            return q8;
-        }
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         const cudaError_t eq = cudaGetLastError();
         if (eq != cudaSuccess) {
@@ -5516,7 +5300,6 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
 // slice.  The STRATA_QFUSE counters belong to token 0: each slice's first token carries them (the kernels zero them
 // again for the next launch); the profile stamps are the first slice's.
 void fused_gr_v3_pf(int mask) { g_v3_pf_force = mask; }
-void fused_gr_set_down_pf(int on) { g_down_pf = on; }   // sasasin-rdna4: the parity check's switch for STRATA_GR_DOWN_PF
 // The bench only: registers, spills, shared memory and resident blocks a multiprocessor of the v3 kernels (T = 4) on the current card, one line each.
 void fused_gr_v3_print_resources() {
 #if defined(__HIPCC__)
