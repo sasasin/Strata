@@ -208,9 +208,16 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
                                                                const float* __restrict__ inj, int64_t inj_ld,
                                                                const float* __restrict__ w, float eps,
                                                                float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
-                                                               uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
+                                                               uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img,
+                                                               const uint16_t* __restrict__ w_inj = nullptr,
+                                                               float* __restrict__ inj_part = nullptr) {
     __shared__ float sh[32];
     __shared__ __align__(16) float xs[N];   // the vector path's row, read back in the scalar thread order
+    // sasasin (opt-in STRATA_HC_INJFUSE=1): the next half's inject projection (D -> HC, BF16 weights w_inj, rows of D) of
+    // this row's normalized values, as HC partial sums of the row's N columns (inj_part[row * HC + j]); gr_inj_reduce adds
+    // a token's HC rows.  The FP32 values, not their 16-bit image: rounding-level against the inject GEMM.
+    float ip[HC] = {};
+    const uint16_t* wi = w_inj != nullptr ? w_inj + (int64_t) (blockIdx.x % HC) * N : nullptr;
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int64_t t = row / HC;
     const int c = (int) (row % HC);
@@ -264,6 +271,23 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
                     const uint16_t l0 = bf_lo(y0, h0), l1 = bf_lo(y1, h1), l2 = bf_lo(y2, h2), l3 = bf_lo(y3, h3);
                     xlo4[d4] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
                 }
+                if (wi != nullptr) {
+#pragma unroll
+                    for (int j = 0; j < HC; ++j) {
+                        const uint2 wv = *reinterpret_cast<const uint2*>(wi + (int64_t) j * D + 4 * d4);
+                        ip[j] = fmaf(y0, __uint_as_float(wv.x << 16), ip[j]);
+                        ip[j] = fmaf(y1, __uint_as_float(wv.x & 0xffff0000u), ip[j]);
+                        ip[j] = fmaf(y2, __uint_as_float(wv.y << 16), ip[j]);
+                        ip[j] = fmaf(y3, __uint_as_float(wv.y & 0xffff0000u), ip[j]);
+                    }
+                }
+            }
+            if (inj_part != nullptr) {
+#pragma unroll
+                for (int j = 0; j < HC; ++j) {
+                    const float sj = block_sum(ip[j], sh);
+                    if (threadIdx.x == 0) inj_part[row * HC + j] = sj;
+                }
             }
             return;
         }
@@ -287,7 +311,28 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         const uint16_t h = act16(x);
         xn16[xo + d] = f16img ? bf_to_hf_conv(h) : h;
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
+        if (wi != nullptr) {
+#pragma unroll
+            for (int j = 0; j < HC; ++j) ip[j] = fmaf(x, __uint_as_float((uint32_t) wi[(int64_t) j * D + d] << 16), ip[j]);
+        }
     }
+    if (inj_part != nullptr) {
+#pragma unroll
+        for (int j = 0; j < HC; ++j) {
+            const float sj = block_sum(ip[j], sh);
+            if (threadIdx.x == 0) inj_part[row * HC + j] = sj;
+        }
+    }
+}
+// sasasin: a token's inject projection from its HC rows' partial sums (gr_write_norm_rs_kernel's inj_part), in row order
+__global__ void gr_inj_reduce_kernel(const float* __restrict__ part, float* __restrict__ inj, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // t * HC + j
+    if (i >= T * HC) return;
+    const int64_t t = i / HC, j = i % HC;
+    float s = 0.0f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) s += part[(t * HC + c) * HC + j];
+    inj[i] = s;
 }
 #if !defined(__HIPCC__)
 // K9-C2 (STRATA_PF_FUSE_COMBINE_WRITE / STRATA_PF_FUSE_INJECT): 1-block-per-token deterministic HC write + next norm.
@@ -3718,12 +3763,13 @@ bool pf_fuse_combine_write_on() {
 #endif
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
-                      float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+                      float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img,
+                      const uint16_t* w_inj, float* inj_part) {
     if (T <= 0) return;
     const int64_t eff_ldx = ldx ? ldx : D;
 #if !defined(__HIPCC__)
     if constexpr ((N & 3) == 0) {
-        if (pf_fuse_combine_write_on() && T >= 64 && (eff_ldx & 3) == 0 &&
+        if (w_inj == nullptr && inj_part == nullptr && pf_fuse_combine_write_on() && T >= 64 && (eff_ldx & 3) == 0 &&
             (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0 &&
             (((uintptr_t) xn16) & 7u) == 0 &&
             (xn16_lo == nullptr || (((uintptr_t) xn16_lo) & 7u) == 0)) {
@@ -3737,8 +3783,12 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
 #endif
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                     rs, xn16, xn16_lo, eff_ldx,
-                                                                                    f16img ? 1 : 0);
+                                                                                    f16img ? 1 : 0, w_inj, inj_part);
     check("gr_write_norm_rs");
+}
+void gr_inj_reduce(const float* part, float* inj, int64_t T, void* stream) {
+    gr_inj_reduce_kernel<<<blocks_for(T * HC), 256, 0, (cudaStream_t) stream>>>(part, inj, T);
+    check("gr_inj_reduce");
 }
 bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                              const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,

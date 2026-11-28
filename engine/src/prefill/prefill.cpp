@@ -1043,6 +1043,13 @@ inline int pf_fuse_inject_mode() {
     return 0;
 #endif
 }
+// sasasin (opt-in STRATA_HC_INJFUSE=1): the hyper-connection read's inject projection (D -> 4) computed by the previous
+// half's fused write + norm (gr_write_norm_rs, partial sums per row) instead of a GEMM that reads xn16 again; the FP32
+// values rather than their 16-bit image, so rounding-level
+inline bool hc_injfuse() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_HC_INJFUSE"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
 inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
     return v;
@@ -1636,6 +1643,7 @@ struct Prefill::Impl {
     float *cd_omega = nullptr;                                         // Looped adapter per-token LoopCD omega [T]
 #endif
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
+    float* inj_part = nullptr;               // sasasin (STRATA_HC_INJFUSE=1): the next half's inject partial sums (T x 4 x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
@@ -2973,6 +2981,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.inj = o.take<float>(T * HC, ok);
     m.inj_next = o.take<float>(T * HC, ok);
+    m.inj_part = o.take<float>(T * HC * HC, ok);
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok);
     // Embedding rows are dead after gr_broadcast on m.cs; subsequent half outputs use the same stream.
@@ -5288,6 +5297,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bool inj_ready = false;   // K9-C2: the previous half's write already computed this half's inj into inj_cur
         float* inj_cur = m.inj;
         float* inj_alt = m.inj_next;
+        bool inj_part_ready = false;   // STRATA_HC_INJFUSE: that write also left this half's inject partial sums (m.inj_part)
         // #579 #613 (opt-in diagnosis, STRATA_PF_STEP_SYNC=1): the compute and copy streams are waited for after each
         // step named below, a step that took over 250 ms is logged, and a stall's report names the step it is in.
         // Slower (a sync per step); the bytes are the same.
@@ -5435,6 +5445,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!kva_oracle.read(l, m.R, T, p0, D, cs)) { err = kva_oracle.err; return false; }
                 normed = false;   // the previous half's norm of R is stale once the input is replaced
                 inj_ready = false;
+                inj_part_ready = false;
             }
 #ifdef STRATA_WITH_LOOP
             if (stp.save_anchor_before) {
@@ -5444,11 +5455,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 strata::kernels::loop_workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
                 normed = false;
                 inj_ready = false;
+                inj_part_ready = false;
             }
             if (stp.run_cross_pass_mixer) {
                 strata::kernels::loop_cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
                 normed = false;
                 inj_ready = false;
+                inj_part_ready = false;
             }
 #endif
             for (int half = 0; half < 2; ++half) {
@@ -5461,6 +5474,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // it (the write after the attention half normed it with this layer's FFN weights).
                     normed = false;
                     inj_ready = false;
+                    inj_part_ready = false;
 #ifdef STRATA_WITH_LOOP
                     consumed = std::max(consumed, seq_start[sidx + 1]);
 #else
@@ -5493,9 +5507,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (gr_unfused()) {
                     gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
                     inj_ready = false;
+                    inj_part_ready = false;
                 } else if (!normed) {
                     gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
                     inj_ready = false;
+                    inj_part_ready = false;
                 }
                 normed = false;
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
@@ -5564,6 +5580,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 pt.mark(kPfHcInj, cs);
+                if (!hcd && inj_part_ready) {   // STRATA_HC_INJFUSE
+                    gr_inj_reduce(m.inj_part, inj_cur, T, m.cs);
+                    // STRATA_HC_INJFUSE_CHECK=N: on the first N, also the inject GEMM (into m.lo's room is not free: a buffer of
+                    // its own) and the largest difference relative to the largest value
+                    static int checks = [] { const char* e = std::getenv("STRATA_HC_INJFUSE_CHECK"); return e ? std::atoi(e) : 0; }();
+                    if (checks > 0) {
+                        --checks;
+                        float* ref = nullptr;
+                        cudaMalloc(&ref, (size_t) T * HC * 4);
+                        if (!bf16_proj(m.gemm, wi, m.xn16, ref, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                        std::vector<float> a((size_t) T * HC), b((size_t) T * HC);
+                        cudaMemcpyAsync(a.data(), inj_cur, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaMemcpyAsync(b.data(), ref, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaStreamSynchronize(m.cs);
+                        cudaFree(ref);
+                        double md = 0, mv = 0;
+                        for (size_t i = 0; i < a.size(); ++i) { md = std::max(md, (double) std::fabs(a[i] - b[i])); mv = std::max(mv, (double) std::fabs(b[i])); }
+                        std::fprintf(stderr, "strata: STRATA_HC_INJFUSE_CHECK layer %lld half %d T %lld: max |fused - GEMM| %.3e, max |GEMM| %.3e\n",
+                                     (long long) l, half, (long long) T, md, mv);
+                    }
+                }
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
                     if (!bf16_proj(m.gemm, wi, m.xn16, inj_alt, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
@@ -5588,8 +5625,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
 #endif
-                if (!hcd && !inj_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!hcd && !inj_ready && !inj_part_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 inj_ready = false;
+                inj_part_ready = false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
                 } else if (gr_unfused()) {
@@ -8447,6 +8485,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           T, m.cs, m.xn16_lo, ldx, xf16);
                     normed = true;
                 } else if (wnn) {
+                    // STRATA_HC_INJFUSE: the next half's inject weights (BF16, HC rows of D) for the partial sums
+                    const core::WeightRef* wni = nullptr;
+                    if (hc_injfuse()) {
+                        const core::LayerView vn(*m.wt, nl);
+                        wni = vn.get(half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight");
+                        if (wni && !(wni->kind == core::WeightKind::Bf16InF32 && wni->data && wni->ne0 == D && wni->ne1 == HC)) wni = nullptr;
+                    }
                     bool wrote = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     if (half == 1 && moe_combine_deferred) {
@@ -8475,9 +8520,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     if (!wrote) {
                         gr_write_norm_rs(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
-                                         m.xn16_lo, ldx, xf16);
+                                         m.xn16_lo, ldx, xf16, wni ? (const uint16_t*) wni->data : nullptr,
+                                         wni ? m.inj_part : nullptr);
+                    } else {
+                        wni = nullptr;
                     }
                     normed = true;
+                    inj_part_ready = wni != nullptr;
                 } else {
                     gr_write(m.R, m.bo, inj_cur, HC, T, m.cs);
                 }
