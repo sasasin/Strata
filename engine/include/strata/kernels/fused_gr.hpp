@@ -92,6 +92,8 @@ void fused_gr_v3_print_resources();
 /// (Verifier::init calls it) and prints which one runs.  On a card it has not checked, `fused_gr_variant` is the
 /// plain read unless STRATA_HC_SPLIT=1 or 2 names a variant.
 void fused_gr_check();
+/// sasasin-rdna4: STRATA_GR_DOWN_PF on (1) or off (0) for every read; -1 = the environment (hc_q8e_parity)
+void fused_gr_set_down_pf(int on);
 int fused_gr_variant();
 
 /// Opt-in STRATA_HC_PERSIST=1 (HIP): the multi read as one persistent kernel (80 resident blocks, the down projection
