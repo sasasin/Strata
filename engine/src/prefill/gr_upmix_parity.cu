@@ -253,9 +253,9 @@ int main(int argc, char** argv) {
             return 77;
         }
 #if defined(__HIPCC__)
-        cudaDeviceProp prop;   // HIP: the gfx11 matrix-core kernel (gr_upmix refuses every other architecture)
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)) {
-            std::printf("gr_upmix_parity: not a gfx11 device, skipped\n");
+        cudaDeviceProp prop;   // HIP: the gfx11 / gfx12 matrix-core kernels (gr_upmix refuses every other architecture)
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !(strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) || strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName))) {
+            std::printf("gr_upmix_parity: not a gfx11 or gfx12 device, skipped\n");
             return 77;
         }
 #else
