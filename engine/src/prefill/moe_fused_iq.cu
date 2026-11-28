@@ -2810,6 +2810,19 @@ __device__ __forceinline__ nh_f8 nh_wmma(nh_h16 a, nh_h16 b, nh_f8 c) {
     return c;
 #endif
 }
+// sasasin (gfx12): the same product on gfx12's WMMA - a lane holds 8 of the 16 k (lanes 0-15 k 0-7, 16-31 k 8-15) of
+// its row (A) / column (B), and element i of the accumulator is row 8 (lane / 16) + i, column lane % 16
+typedef _Float16 nh_h8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ nh_f8 nh_wmma12(nh_h8 a, nh_h8 b, nh_f8 c) {
+#if STRATA_NAT_W12
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+__device__ __forceinline__ nh_h8 nh_ld8(const _Float16* p) { return __builtin_bit_cast(nh_h8, *reinterpret_cast<const uint4*>(p)); }
 __device__ __forceinline__ uint32_t nh_pack(float a, float b) {
     const nh_h2 v = {(_Float16) a, (_Float16) b};
     return __builtin_bit_cast(uint32_t, v);
@@ -2921,7 +2934,7 @@ template <int WT, bool GU, bool D16 = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
-#if STRATA_NAT_W11
+#if STRATA_NAT_WMMA
     constexpr int KD = GU ? GU_ROWS_K : D_ROWS_K;
     constexpr int NS = KD / 64;
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / NW_ROWS;
@@ -3085,9 +3098,17 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #endif
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
+#if STRATA_NAT_W12
+                    const int kq = 16 * q + 8 * hi;
+                    const nh_h8 B0 = nh_ld8(&bt[64 * wn + l16][kq]), B1 = nh_ld8(&bt[64 * wn + 16 + l16][kq]);
+                    const nh_h8 B2 = nh_ld8(&bt[64 * wn + 32 + l16][kq]), B3 = nh_ld8(&bt[64 * wn + 48 + l16][kq]);
+                    const nh_h8 A0 = nh_ld8(&wt[32 * wm + l16][kq]), A1 = nh_ld8(&wt[32 * wm + 16 + l16][kq]);
+#define nh_wmma nh_wmma12
+#else
                     const nh_h16 B0 = nh_ld(&bt[64 * wn + l16][16 * q]), B1 = nh_ld(&bt[64 * wn + 16 + l16][16 * q]);
                     const nh_h16 B2 = nh_ld(&bt[64 * wn + 32 + l16][16 * q]), B3 = nh_ld(&bt[64 * wn + 48 + l16][16 * q]);
                     const nh_h16 A0 = nh_ld(&wt[32 * wm + l16][16 * q]), A1 = nh_ld(&wt[32 * wm + 16 + l16][16 * q]);
+#endif
                     acc[0][0] = nh_wmma(A0, B0, acc[0][0]);
                     acc[0][1] = nh_wmma(A0, B1, acc[0][1]);
                     acc[0][2] = nh_wmma(A0, B2, acc[0][2]);
@@ -3096,18 +3117,30 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                     acc[1][1] = nh_wmma(A1, B1, acc[1][1]);
                     acc[1][2] = nh_wmma(A1, B2, acc[1][2]);
                     acc[1][3] = nh_wmma(A1, B3, acc[1][3]);
+#undef nh_wmma
                 }
 #if STRATA_NH_COLSKIP
                 } else {
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
+#if STRATA_NAT_W12
+                        const int kq = 16 * q + 8 * hi;
+                        const nh_h8 A0 = nh_ld8(&wt[32 * wm + l16][kq]), A1 = nh_ld8(&wt[32 * wm + 16 + l16][kq]);
+#else
                         const nh_h16 A0 = nh_ld(&wt[32 * wm + l16][16 * q]), A1 = nh_ld(&wt[32 * wm + 16 + l16][16 * q]);
+#endif
 #pragma unroll
                         for (int nt = 0; nt < 3; ++nt) {
                             if (nt < ncol) {
+#if STRATA_NAT_W12
+                                const nh_h8 Bn = nh_ld8(&bt[64 * wn + 16 * nt + l16][kq]);
+                                acc[0][nt] = nh_wmma12(A0, Bn, acc[0][nt]);
+                                acc[1][nt] = nh_wmma12(A1, Bn, acc[1][nt]);
+#else
                                 const nh_h16 Bn = nh_ld(&bt[64 * wn + 16 * nt + l16][16 * q]);
                                 acc[0][nt] = nh_wmma(A0, Bn, acc[0][nt]);
                                 acc[1][nt] = nh_wmma(A1, Bn, acc[1][nt]);
+#endif
                             }
                         }
                     }
@@ -3130,6 +3163,30 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
+#if STRATA_NAT_W12
+                        // gfx12: lane l holds tile rows 8 (l / 16) + i, so its gate (i even) and up (i odd) rows are its own:
+                        // features 16 wm + 8 mt + 4 hi + j, of token row 64 wn + 16 nt + l16
+                        {
+                            const int r = 64 * wn + 16 * nt + l16;
+                            if (r < nrows) {
+                                uint32_t hw[2];
+#pragma unroll
+                                for (int j = 0; j < 2; ++j) {
+                                    float h2[2];
+#pragma unroll
+                                    for (int u = 0; u < 2; ++u) {
+                                        float gt = acc[mt][nt][4 * j + 2 * u], up = acc[mt][nt][4 * j + 2 * u + 1];
+                                        if constexpr (WT == T_NVFP4) { gt *= t_gate; up *= t_up; }
+                                        h2[u] = fminf(fmaxf(gt / (1.0f + __expf(-gt)) * up, -65504.0f), 65504.0f);
+                                    }
+                                    hw[j] = nh_pack(h2[0], h2[1]);
+                                }
+                                *reinterpret_cast<uint2*>(out + (size_t) (row0 + r) * kMoeFF + fb * 64 + 16 * wm + 8 * mt + 4 * hi) =
+                                    make_uint2(hw[0], hw[1]);
+                            }
+                            continue;
+                        }
+#endif
                         float hv[8];
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
@@ -3158,6 +3215,30 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
                         const int r = 64 * wn + 16 * nt + l16;
+#if STRATA_NAT_W12
+                        // gfx12: lane l holds output rows rbase + 32 wm + 16 mt + 8 (l / 16) + i, i = 0..7: 8 consecutive values
+                        if (r < nrows) {
+                            float v[8];
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                v[i] = acc[mt][nt][i];
+                                if constexpr (WT == T_NVFP4) v[i] *= t_down;
+                            }
+                            const size_t o = (size_t) (row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * mt + 8 * hi;
+                            if constexpr (D16) {
+                                uint32_t hw[4];
+#pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    hw[j] = nh_pack(fminf(fmaxf(v[2 * j], -65504.0f), 65504.0f), fminf(fmaxf(v[2 * j + 1], -65504.0f), 65504.0f));
+                                *reinterpret_cast<uint4*>(reinterpret_cast<_Float16*>(dm) + o) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+                            } else {
+                                float4* d4 = reinterpret_cast<float4*>(dm + o);
+                                d4[0] = make_float4(v[0], v[1], v[2], v[3]);
+                                d4[1] = make_float4(v[4], v[5], v[6], v[7]);
+                            }
+                        }
+                        continue;
+#endif
                         if (r < nrows) {
                             if constexpr (D16) {
                                 _Float16* d16p = reinterpret_cast<_Float16*>(dm) + (size_t) (row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * mt + hi;
@@ -4427,7 +4508,8 @@ bool h11p_wanted() {
         return v != nullptr && v[0] == '2';
     }();
     const DevInfo& d = dev_info();
-    return on && d.g11_wmma && !d.w12;
+    // sasasin: also gfx12 (the kernel's gfx12 fragments and epilogues)
+    return on && ((d.g11_wmma && !d.w12) || d.w12);
 #else
     return false;
 #endif
@@ -4517,7 +4599,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
         // STRATA_PF_F16=2 (gfx11 WMMA): 128-token pair FP16 WMMA kernel (native_h11p_kernel) on FP16 layer input (m.mixed_h)
         // with empty-column skip, 128B nibble sign LUT (3 blocks/WGP), and optional FP16 down output (moe_combine16).
-        if (h11p_wanted() && g_p1a_x16 != nullptr && !g_rot_on && d.g11_wmma && h11p_takes_pair(g.gu_type, g.d_type) &&
+        if (h11p_wanted() && g_p1a_x16 != nullptr && !g_rot_on && (d.g11_wmma || d.w12) && h11p_takes_pair(g.gu_type, g.d_type) &&
             (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
             const int64_t gp_gu_items = (tiles / 2 + (b.e1 - b.e0)) * (GU_ROWS_N / NW_ROWS);
             const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);

@@ -3208,6 +3208,90 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
 }
+// sasasin (gfx12, RDNA4): gr_upmix_kernel on gfx12's WMMA.  The same block, tiles, LDS staging, K order (16 at a time,
+// k = 0 .. 319) and epilogue; only the fragments differ: on gfx12 a lane holds 8 of the 16 k (lanes 0-15 k 0-7, lanes
+// 16-31 k 8-15: no replication), and the accumulator's element i of lane l is row 8 (l / 16) + i, column l % 16.  The
+// up GEMM sums K in another order than hipBLASLt: rounding-level (opt-in STRATA_HC_UPMIX=1, as on gfx11).
+typedef __bf16 um12_b8 __attribute__((ext_vector_type(8)));
+typedef _Float16 um12_h8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ um_f8 um12_wmma(um12_b8 a, um12_b8 b, um_f8 c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#else
+    (void) a; (void) b; return c;   // not a gfx12 device pass: never launched (runtime gate)
+#endif
+}
+__device__ __forceinline__ um_f8 um12_wmma_h(um12_h8 a, um12_h8 b, um_f8 c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    (void) a; (void) b; return c;
+#endif
+}
+template <class V> __device__ __forceinline__ V um12_frag(const uint16_t* p) {   // 8 16-bit values (16 bytes, aligned)
+    return __builtin_bit_cast(V, *reinterpret_cast<const uint4*>(p));
+}
+__global__ void __launch_bounds__(512) gr_upmix12_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
+                                                         const float* __restrict__ R, const float* __restrict__ rs,
+                                                         const float* __restrict__ w, float* __restrict__ mixed,
+                                                         uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
+                                                         int64_t T) {
+    __shared__ __align__(16) uint16_t sB[HC * UM_D][UM_LD];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int64_t t0 = (int64_t) blockIdx.y * UM_T + 16 * wave;
+    const int d0 = blockIdx.x * UM_D;
+    const bool f16 = g_act_f16 != 0;
+    for (int i = tid; i < HC * UM_D * (LR / 8); i += 512) {
+        const int rr = i / (LR / 8), q = i % (LR / 8);
+        const int c = rr / UM_D, dd = rr % UM_D;
+        uint4 v = *reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + dd) * LR + 8 * q);
+        if (f16) {
+            uint32_t* w32 = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                w32[j] = (uint32_t) bf_to_hf_conv((uint16_t) (w32[j] & 0xffffu)) | ((uint32_t) bf_to_hf_conv((uint16_t) (w32[j] >> 16)) << 16);
+        }
+        *reinterpret_cast<uint4*>(&sB[rr][8 * q]) = v;
+    }
+    __syncthreads();
+    if (t0 >= T) return;
+    const int64_t ta = t0 + l16 < T ? t0 + l16 : T - 1;
+    const uint16_t* arow = lo16 + ta * LR + 8 * hi;
+    um_f8 acc[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) acc[c] = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (f16) {
+#pragma unroll
+        for (int ks = 0; ks < LR; ks += 16) {
+            const um12_h8 a = um12_frag<um12_h8>(arow + ks);
+#pragma unroll
+            for (int c = 0; c < HC; ++c) acc[c] = um12_wmma_h(a, um12_frag<um12_h8>(&sB[c * UM_D + l16][ks + 8 * hi]), acc[c]);
+        }
+    } else {
+#pragma unroll
+        for (int ks = 0; ks < LR; ks += 16) {
+            const um12_b8 a = um12_frag<um12_b8>(arow + ks);
+#pragma unroll
+            for (int c = 0; c < HC; ++c) acc[c] = um12_wmma(a, um12_frag<um12_b8>(&sB[c * UM_D + l16][ks + 8 * hi]), acc[c]);
+        }
+    }
+    const int d = d0 + l16;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int64_t t = t0 + 8 * hi + i;
+        if (t >= T) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const float x = R[t * D + c * N + d] * rs[t * HC + c] * w[c * N + d];   // gr_mix_r_kernel's order
+            s = fmaf(x, sigm(acc[c][i]), s);
+        }
+        s /= (float) HC;
+        mixed[t * N + d] = s;
+        if (mixed16) mixed16[t * N + d] = act16(s);
+        if (mixed_h) mixed_h[t * N + d] = hf(s);
+    }
+}
 #endif
 #if !defined(__HIPCC__)
 // S23 on CUDA (sm_80+; opt-in STRATA_HC_UPMIX=1, see hc_upmix in prefill.cpp): the hyper-connection read's up
@@ -3570,13 +3654,26 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
 #if defined(__HIPCC__)
     // per card (#4431): a gfx11 + gfx12 layer split asks this from both; a process-wide answer made by the first card launched the gfx11 kernel on the other
-    static strata::core::PerDeviceFlag<> gfx11_dev;
+    static strata::core::PerDeviceFlag<> gfx11_dev, gfx12_dev;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
     const bool gfx11 = gfx11_dev.get(dev, [](int d) {
         cudaDeviceProp p;
         return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
     });
+    const bool gfx12 = !gfx11 && gfx12_dev.get(dev, [](int d) {
+        cudaDeviceProp p;
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+    });
+    // sasasin: the gfx12 port (gr_upmix12_kernel), on chunks of 4096+ tokens (R9700, --bench: the default pair 0.78 ms
+    // against 0.98 at T 2048, 2.14 against 1.07 at 8192, 8.14 against 4.15 at 32768)
+    if (gfx12) {
+        if (T < 4096) return false;
+        gr_upmix12_kernel<<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (cudaStream_t) stream>>>(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        check("gr_upmix");
+        return true;
+    }
     if (!gfx11 || T <= 0) return false;
     gr_upmix_kernel<<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (cudaStream_t) stream>>>(
         lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
