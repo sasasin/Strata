@@ -62,6 +62,9 @@ fi
 cat > "$STAGE/BUILD.json" <<EOJ
 {"version": "$VER", "backend": "hip", "source": "sasasin-linux-x86_64-hip-rdna4 $COMMIT$DIRTY", "variant": "rdna4", "archs": [$ARCHJSON], "rocm": "system $ROCM $ROCMVER", "portable": true$VISIONJSON}
 EOJ
+# the hipBLASLt tuning tables of terminal/tools/hip that match this ROCm's hipBLASLt (architecture and version) into tuning/,
+# as the release build does (tools/packaging/stage_tuning.py); the engine reads them on gfx12 with STRATA_HIPBLASLT_TABLE=on
+python3 "$SRC/tools/packaging/stage_tuning.py" --stage "$STAGE" --archs "${ARCHS//;/ }" --rocm "$ROCM" | tail -1
 got=$("$STAGE/strata" --version 2>&1 | head -1)
 echo "staged $STAGE: $got"
 case "$got" in *"$VER"*) ;; *) echo "strata --version does not print $VER" >&2; exit 1 ;; esac
