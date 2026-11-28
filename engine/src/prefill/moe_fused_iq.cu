@@ -2834,7 +2834,13 @@ __device__ __forceinline__ nh_h16 nh_ld(const _Float16* p) {
     return __builtin_bit_cast(nh_h16, t);
 }
 
-template <int T, bool SS = false>
+// sasasin (gfx12): two grid bytes (b0, b1 or b2, b3 of x, chosen by sel) as an exact half2 (1024 + b, minus 1024)
+__device__ __forceinline__ uint32_t nh_bg2(uint32_t x, uint32_t sel) {
+    const nh_h2 k1024 = {(_Float16) 1024.0f, (_Float16) 1024.0f};
+    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, __builtin_amdgcn_perm(0x64646464u, x, sel)) - k1024);
+}
+// BG (sasasin, gfx12): the IQ2 grids as their bytes (8 a row), turned into FP16 here, not an FP16 copy of twice the LDS
+template <int T, bool SS = false, bool BG = false>
 __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], const uint8_t* grid, const uint4* sgn,
                                             uint32_t (&hw)[16]) {
     const nh_h2 z2 = {(_Float16) 0.0f, (_Float16) 0.0f};
@@ -2906,6 +2912,10 @@ __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], c
             if constexpr (T == T_IQ3_XXS || T == T_IQ3_S) {
                 const uint2 a = ((const uint2*) grid)[gi[2 * l]], b = ((const uint2*) grid)[gi[2 * l + 1]];
                 g[0] = a.x; g[1] = a.y; g[2] = b.x; g[3] = b.y;
+            } else if constexpr (BG) {
+                const uint2 a = ((const uint2*) grid)[gi[l]];
+                g[0] = nh_bg2(a.x, 0x04010400u); g[1] = nh_bg2(a.x, 0x04030402u);
+                g[2] = nh_bg2(a.y, 0x04010400u); g[3] = nh_bg2(a.y, 0x04030402u);
             } else {
                 const uint4 a = ((const uint4*) grid)[gi[l]];
                 g[0] = a.x; g[1] = a.y; g[2] = a.z; g[3] = a.w;
@@ -2935,7 +2945,24 @@ __host__ __device__ constexpr bool defined_nh_nodefer() {
 #endif
 }
 __host__ __device__ constexpr int nh_wpe(int t, bool gu) {
+#if STRATA_NAT_W12 && !defined(STRATA_NH12_WIDE)
+    // sasasin (gfx12): at most 240 VGPRs (6 waves a SIMD), so that three 8-wave blocks fit a WGP with the compact LDS below
+    (void) t; (void) gu;
+    return 6;
+#else
     return STRATA_NH_WPE && !gu && t == T_Q2_0 ? 6 : 1;
+#endif
+}
+// sasasin (gfx12): the compact LDS rows - 64 halves (128 bytes), the 16-byte chunks XOR-swizzled by the row instead of
+// HLD's 8 halves of padding (4 KB less a block); 0 keeps the padded rows
+#if STRATA_NAT_W12 && !defined(STRATA_NH12_WIDE)
+constexpr bool kNh12Compact = true;
+#else
+constexpr bool kNh12Compact = false;
+#endif
+__device__ __forceinline__ int nh_sw(int row, int chunk) {
+    if constexpr (kNh12Compact) return chunk ^ ((row ^ (row >> 3)) & 7);
+    else return chunk;
 }
 
 template <int WT, bool GU, bool D16 = false>
@@ -2951,12 +2978,14 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
     constexpr int TP = 2 * kTileRows;
     constexpr int NTH = NW_THREADS;
-    __shared__ __align__(32) _Float16 smem[(NW_ROWS + TP) * HLD];
-    _Float16(*wt)[HLD] = reinterpret_cast<_Float16(*)[HLD]>(smem);
-    _Float16(*bt)[HLD] = reinterpret_cast<_Float16(*)[HLD]>(smem + NW_ROWS * HLD);
-    constexpr bool HG = STRATA_NH_HGRID && grid_bytes(WT) > 0;
+    constexpr int HL = kNh12Compact ? 64 : HLD;
+    __shared__ __align__(32) _Float16 smem[(NW_ROWS + TP) * HL];
+    _Float16(*wt)[HL] = reinterpret_cast<_Float16(*)[HL]>(smem);
+    _Float16(*bt)[HL] = reinterpret_cast<_Float16(*)[HL]>(smem + NW_ROWS * HL);
+    constexpr bool BG = kNh12Compact && STRATA_NH_HGRID && (WT == T_IQ2_XS || WT == T_IQ2_S);
+    constexpr bool HG = STRATA_NH_HGRID && grid_bytes(WT) > 0 && !BG;
     __shared__ __align__(16) uint8_t sgrid[HG ? 2 * GB : GB];
-    constexpr bool SS = HG && sign_entries(WT) == 256;
+    constexpr bool SS = (HG || BG) && sign_entries(WT) == 256;
     constexpr int SGN = SS ? 8 : (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S)
                             ? sign_entries(WT) : 1;
     __shared__ __align__(16) uint4 ssign[SGN];
@@ -2982,7 +3011,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             uint2* t = reinterpret_cast<uint2*>(ssign);
             for (int i = tid; i < 16; i += NTH)
                 t[i] = make_uint2((i & 1) * 0x8000u | ((i >> 1) & 1) * 0x80000000u, ((i >> 2) & 1) * 0x8000u | ((i >> 3) & 1) * 0x80000000u);
-        } else if constexpr (HG) {
+        } else if constexpr (HG || BG) {
             for (int i = tid; i < SGN; i += NTH) {
                 uint32_t bb = (uint32_t) i;
                 if (SGN == 128) bb ^= (__popc(bb) & 1) << 7;
@@ -3061,12 +3090,12 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #pragma unroll
             for (int i = 0; i < raw_words(WT); ++i) raw[i] = raw_in[i];
             if constexpr (DEFER) raw[2] |= (rx[0] << 16) | (rx[1] << 24);
-            if constexpr (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
+            if constexpr (HG || BG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
                 uint32_t hw[16];
-                nh_put_fast<WT, SS>(raw, sgrid, ssign, hw);
-                uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
+                nh_put_fast<WT, SS, BG>(raw, sgrid, ssign, hw);
 #pragma unroll
-                for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+                for (int k = 0; k < 4; ++k)
+                    *reinterpret_cast<uint4*>(&wt[ur][8 * nh_sw(ur, 4 * uj + k)]) = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
                 return;
             }
             uint32_t q[8];
@@ -3088,9 +3117,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 hw[2 * k] = __builtin_bit_cast(uint32_t, a0 * sc + mn2);
                 hw[2 * k + 1] = __builtin_bit_cast(uint32_t, a1 * sc + mn2);
             }
-            uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
 #pragma unroll
-            for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+            for (int k = 0; k < 4; ++k)
+                *reinterpret_cast<uint4*>(&wt[ur][8 * nh_sw(ur, 4 * uj + k)]) = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
         };
         nw_barrier();
         if (tid < TP) {
@@ -3102,9 +3131,14 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         nw_barrier();
         const uint4* bsrc = reinterpret_cast<const uint4*>(act + (size_t) srow[ur] * KD + 32 * uj);
         uint4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
-        uint4* bdst = reinterpret_cast<uint4*>(&bt[ur][32 * uj]);
+        auto bstore = [&]() {   // this thread's 32 activations of the stage (4 chunks of 16 bytes), at their swizzled places
+            *reinterpret_cast<uint4*>(&bt[ur][8 * nh_sw(ur, 4 * uj)]) = b0;
+            *reinterpret_cast<uint4*>(&bt[ur][8 * nh_sw(ur, 4 * uj + 1)]) = b1;
+            *reinterpret_cast<uint4*>(&bt[ur][8 * nh_sw(ur, 4 * uj + 2)]) = b2;
+            *reinterpret_cast<uint4*>(&bt[ur][8 * nh_sw(ur, 4 * uj + 3)]) = b3;
+        };
         put(raw);
-        bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+        bstore();
         if (NS > 1) {
             load_raw(1, raw);
             b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11];
@@ -3126,10 +3160,12 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
 #if STRATA_NAT_W12
-                    const int kq = 16 * q + 8 * hi;
-                    const nh_h8 B0 = nh_ld8(&bt[64 * wn + l16][kq]), B1 = nh_ld8(&bt[64 * wn + 16 + l16][kq]);
-                    const nh_h8 B2 = nh_ld8(&bt[64 * wn + 32 + l16][kq]), B3 = nh_ld8(&bt[64 * wn + 48 + l16][kq]);
-                    const nh_h8 A0 = nh_ld8(&wt[32 * wm + l16][kq]), A1 = nh_ld8(&wt[32 * wm + 16 + l16][kq]);
+                    const int kc = 2 * q + hi;   // the lane's 16-byte chunk of the row (k 16 q + 8 hi ..)
+                    auto ldb = [&](int r) { return nh_ld8(&bt[r][8 * nh_sw(r, kc)]); };
+                    auto lda = [&](int r) { return nh_ld8(&wt[r][8 * nh_sw(r, kc)]); };
+                    const nh_h8 B0 = ldb(64 * wn + l16), B1 = ldb(64 * wn + 16 + l16);
+                    const nh_h8 B2 = ldb(64 * wn + 32 + l16), B3 = ldb(64 * wn + 48 + l16);
+                    const nh_h8 A0 = lda(32 * wm + l16), A1 = lda(32 * wm + 16 + l16);
 #define nh_wmma nh_wmma12
 #else
                     const nh_h16 B0 = nh_ld(&bt[64 * wn + l16][16 * q]), B1 = nh_ld(&bt[64 * wn + 16 + l16][16 * q]);
@@ -3151,8 +3187,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
 #if STRATA_NAT_W12
-                        const int kq = 16 * q + 8 * hi;
-                        const nh_h8 A0 = nh_ld8(&wt[32 * wm + l16][kq]), A1 = nh_ld8(&wt[32 * wm + 16 + l16][kq]);
+                        const int kc = 2 * q + hi;
+                        const nh_h8 A0 = nh_ld8(&wt[32 * wm + l16][8 * nh_sw(32 * wm + l16, kc)]);
+                        const nh_h8 A1 = nh_ld8(&wt[32 * wm + 16 + l16][8 * nh_sw(32 * wm + 16 + l16, kc)]);
 #else
                         const nh_h16 A0 = nh_ld(&wt[32 * wm + l16][16 * q]), A1 = nh_ld(&wt[32 * wm + 16 + l16][16 * q]);
 #endif
@@ -3160,7 +3197,8 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                         for (int nt = 0; nt < 3; ++nt) {
                             if (nt < ncol) {
 #if STRATA_NAT_W12
-                                const nh_h8 Bn = nh_ld8(&bt[64 * wn + 16 * nt + l16][kq]);
+                                const int rn = 64 * wn + 16 * nt + l16;
+                                const nh_h8 Bn = nh_ld8(&bt[rn][8 * nh_sw(rn, kc)]);
                                 acc[0][nt] = nh_wmma12(A0, Bn, acc[0][nt]);
                                 acc[1][nt] = nh_wmma12(A1, Bn, acc[1][nt]);
 #else
@@ -3177,7 +3215,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             if (s + 1 < NS) {
                 nw_barrier();
                 put(raw);
-                bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+                bstore();
                 if (s + 2 < NS) {
                     load_raw(s + 2, raw);
                     b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
