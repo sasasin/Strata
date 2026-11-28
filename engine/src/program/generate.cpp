@@ -16025,6 +16025,18 @@ int main(int argc, char** argv) {
 #endif
         const bool no_pcie_ok = rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
                                                : (fetch_off == nullptr);
+        {   // sasasin-rdna4: a share that stays 0 for the engine's life (one GPU, no automatic / balanced / file-tier share):
+            // the window launches none of the PCIe share's kernels (STRATA_SKIP_PCIE_KERNELS=0 keeps them), and every
+            // request's pcie_frac is held at 0 below (the kernels that would compute it are not in the graph)
+            static const bool skip_env = [] { const char* v = std::getenv("STRATA_SKIP_PCIE_KERNELS"); return v == nullptr || v[0] != '0'; }();
+            const bool one_gpu = !multi_gpu && stages.empty() && !peer.valid() && !remote_opt && drive.d.remote_count == 0;
+            if (skip_env && one_gpu && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on() &&
+                !o.pcie_frac_auto) {
+                ver.set_skip_pcie_kernels(true);
+                std::fprintf(stderr, "strata serve: --pcie-frac 0: the verify window launches no PCIe-share kernels "
+                                     "(STRATA_SKIP_PCIE_KERNELS=0 keeps them)\n");
+            }
+        }
         if (no_pcie_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
@@ -22984,7 +22996,7 @@ int main(int argc, char** argv) {
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
-            drive.d.pcie_num = ver.device_hits_active() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+            drive.d.pcie_num = ver.device_hits_active() || ver.pcie_kernels_skipped() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
