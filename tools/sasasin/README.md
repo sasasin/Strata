@@ -52,6 +52,20 @@
 
 `STRATA_SKIP_PCIE_KERNELS=0`、`STRATA_FUSE_ROUTE_PUBLISH=0`、`STRATA_NORM_ROPE=0` で、それぞれ元の動きに戻せます。
 
+### prefill（ブランチ `sasasin-linux-x86_64-hip-rdna4-prefill`）
+
+prefill の変更は、出力が丸めの範囲で変わるので、どれも環境変数で有効にする opt-in です。既定の動きは変えていません。品質は first-token KL（`kl_first.py`）で、起動ごとの揺れの範囲に収まることを確かめています。
+
+| スイッチ | 内容 | コミット |
+|---|---|---|
+| `STRATA_HC_UPMIX=1` | hc の up の GEMM と mix を 1 つのカーネルにする。gfx11 専用だったものを gfx12 に移植（4096 トークン以上のチャンク） | `e99df362e` |
+| `STRATA_PF_F16=2` | expert を FP16 の行列演算のカーネル（`native_h11p_kernel`）で計算する。gfx11 専用だったものを gfx12 に移植し、読み込み待ちと LDS の使い方を gfx12 向けに詰めた | `e99df362e`、`4f67d00ce`、`11b30003c` |
+| `STRATA_PF_DM16=1` | expert の down の出力を FP16 で書き、足し合わせも FP16 から読む（`STRATA_PF_F16=2` と一緒に使う） | 既存（gfx12 では `e99df362e` から有効） |
+| `STRATA_PA_FAST=1` | prompt の attention で q と p を FP16 1 つで持つ（行列演算が半分） | 既存 |
+| `STRATA_HC_INJFUSE=1` | hc の inject（4 列の GEMM）を、前の半分の書き戻しカーネルの中で計算する | `d305e6716` |
+
+`build_engine.sh` は、`terminal/tools/hip` の hipBLASLt の調整表もエンジンと一緒に置くようにしました（`STRATA_HIPBLASLT_TABLE=on` で読む）。この PC の 18K prefill では速さは変わりませんでした。
+
 ## 測り方
 
 `tools/sasasin/bench/` に置いています。
@@ -63,6 +77,8 @@ Q38FN の現行モデルファイル、1M コンテキスト、VRAM リザーブ
 | `bench.py` | Q38FN を指定の設定で起動し直し、decode（3 種類のプロンプト × 3 回）と prefill（18K トークン）を測る。`--profile` で GPU の段階ごとの時間も出す |
 | `trace_decode.sh` | 動いているエンジンに rocprofv3 を取り付け、decode 1 件分のカーネルの時系列を取る（エンジンを `ROCP_TOOL_ATTACH=1` 付きで起動し、root の tmux セッション `srv` を使う） |
 | `ktrace.py`、`tracesum.py` | カーネルの時系列の集計 |
+| `trace_prefill.sh`、`pfsum.py` | 18K の prefill 1 件分のカーネルの時系列と、カーネル名ごとの集計 |
+| `kl_first.py` | 設定ごとにエンジンを起動し直し、同じ 7 つのプロンプトの最初のロジット（`STRATA_DUMP_FIRST_LOGITS`）を保存して、first-token KL と最上位の一致を比べる |
 | `queue*.sh` | これまでの測定の手順 |
 
 比べるときに気をつけることは、次の 3 つです。
@@ -96,6 +112,24 @@ Q38FN の現行モデルファイル、1M コンテキスト、VRAM リザーブ
 | 新しいエンジン、`--pcie-frac 0`、`--spec-min-p 0` | 87.4 t/s | +6.7% |
 
 prefill は、この組み合わせではまだ測っていません。
+
+### prefill（18K トークン、チャンク 16384、`--set conversation-spill-mib=0`）
+
+速い状態の要求だけの値です（遅い状態は sclk が 2900 MHz 台に上がる回で、どの設定でも起きます）。
+
+| 設定 | tok/s | 基準との差 | first-token KL（基準 1 回目との平均） |
+|---|---:|---:|---:|
+| 基準（スイッチなし） | 3146〜3181 | | 0.0072（基準の起動し直し） |
+| `STRATA_HC_UPMIX=1` | 約 3250 | +2.3% | |
+| `STRATA_PF_F16=2` | 約 3385 | +6.5% | |
+| `STRATA_PF_F16=2 STRATA_PF_DM16=1` | 約 3440 | +8.3% | |
+| 上の 3 つ（`e99df362e`） | 3570〜3584 | +12.5% | 0.0095 |
+| 上の 3 つ + `STRATA_PA_FAST=1`（`11b30003c`） | 3614〜3659 | +15% | 0.0057 |
+| 上の 4 つ + `STRATA_HC_INJFUSE=1`（`d305e6716`） | 3667〜3688 | +17% | 0.0028 |
+
+どの設定も、8 件のプロンプトで最上位のトークンは基準と同じでした。decode の 1 ウィンドウあたりの時間は、基準 25.13 / 25.41 ms、4 つ入り 25.03 / 25.24 ms で変わりません。
+
+カーネルの合計時間（18K、rocprofv3）は 5.0 秒から 4.0 秒になり、expert のカーネルは 1680 ms から 996 ms になりました。
 
 ## 理論値との差
 
