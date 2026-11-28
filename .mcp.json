@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "jaeger": {
+      "type": "http",
+      "url": "http://127.0.0.1:16686/api/ai/mcp/"
+    }
+  }
+}
