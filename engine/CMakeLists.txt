@@ -35,6 +35,14 @@ if(STRATA_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
+# sasasin-linux-x86_64-hip-rdna4: our own builds report <upstream version><suffix> (e.g. 0.1.70.20261128153000), so
+# `strata components add-build` files them under their own folder. Only generate.cpp reads STRATA_VERSION, so the suffix
+# goes to that one file and a new suffix does not rebuild the rest.
+set(STRATA_VERSION_SUFFIX "" CACHE STRING "appended to the engine version that strata --version prints, e.g. .20261128153000")
+if(STRATA_VERSION_SUFFIX)
+  set_property(SOURCE src/program/generate.cpp APPEND PROPERTY COMPILE_OPTIONS
+               "-USTRATA_VERSION" "-DSTRATA_VERSION=\"${PROJECT_VERSION}${STRATA_VERSION_SUFFIX}\"")
+endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code (release scripts keep the symbol files)
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
