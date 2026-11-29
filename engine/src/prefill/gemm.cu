@@ -1,3 +1,4 @@
+#include <mutex>
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -1151,11 +1152,26 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+// sasasin (diagnostic, STRATA_GEMM_SHAPES=1): each new (kind, T, N, K, ldy, beta) of the prompt GEMMs said once
+static void gemm_shape_note(const char* kind, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_GEMM_SHAPES"); return v && v[0] == '1'; }();
+    if (!on) return;
+    static std::mutex mu;
+    static std::set<std::tuple<std::string, int64_t, int64_t, int64_t, int64_t, float>> seen;
+    std::lock_guard<std::mutex> lk(mu);
+    if (seen.insert({kind, T, N, K, ldy, beta}).second)
+        std::fprintf(stderr, "gemm shape: %s T %lld N %lld K %lld ldy %lld beta %g\n", kind, (long long) T, (long long) N,
+                     (long long) K, (long long) ldy, beta);
+}
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
+    gemm_shape_note(x_f16 ? "bf16(x f16)" : "bf16", T, N, K, ldy, beta);
+#ifdef STRATA_USE_HIP
+    if (ldx == 0 && !x_f16 && !f16_io_ && strata_pf_gemm_small(X, W, Y, T, N, K, ldy, beta, true, stream_)) return;   // sasasin: opt-in, gfx12
+#endif
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
@@ -1305,6 +1321,10 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
                float beta) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+    gemm_shape_note("f16", T, N, K, ldy, beta);
+#ifdef STRATA_USE_HIP
+    if (strata_pf_gemm_small(X, W, Y, T, N, K, ldy, beta, false, stream_)) return;   // sasasin: opt-in, gfx12
+#endif
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
@@ -1489,6 +1509,11 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx) {
+    {
+        char kind[40];
+        std::snprintf(kind, sizeof kind, "native type %d ldx %lld", ggml_type, (long long) ldx);
+        gemm_shape_note(kind, T, N, K, ldy > 0 ? ldy : N, beta);
+    }
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
