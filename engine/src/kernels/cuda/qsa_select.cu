@@ -355,6 +355,10 @@ __device__ __forceinline__ uint32_t pack_bf16x2(uint32_t a, uint32_t b) {   // l
 #endif
 }
 
+// sasasin (opt-in STRATA_SELECT_TERMS=3|1, gfx12): TERMS 6 (the default) is the FP32-level product of three bf16 pieces
+// a side (six WMMAs a step); 3 keeps hi*hi, hi*mid and mid*hi (the pieces' products of 2^-16 and below dropped: about
+// 2^-16 of the score), 1 keeps hi*hi (a bf16 product).  Rounding-level: the cells at the top-k cutoff may change.
+template <int TERMS>
 __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __restrict__ pooled,
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
@@ -422,11 +426,15 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
                 const sel_s8 Bh = *reinterpret_cast<const sel_s8*>(&sq[0][h][l16][kk * 16 + SEL_KOFF(g)]);
                 const sel_s8 Bm = *reinterpret_cast<const sel_s8*>(&sq[1][h][l16][kk * 16 + SEL_KOFF(g)]);
                 const sel_s8 Bl = *reinterpret_cast<const sel_s8*>(&sq[2][h][l16][kk * 16 + SEL_KOFF(g)]);
-                cor[h] = wmma_bf16(Al, Bh, cor[h]);
-                cor[h] = wmma_bf16(Ah, Bl, cor[h]);
-                cor[h] = wmma_bf16(Am, Bm, cor[h]);
-                cor[h] = wmma_bf16(Ah, Bm, cor[h]);
-                cor[h] = wmma_bf16(Am, Bh, cor[h]);
+                if constexpr (TERMS >= 6) {
+                    cor[h] = wmma_bf16(Al, Bh, cor[h]);
+                    cor[h] = wmma_bf16(Ah, Bl, cor[h]);
+                    cor[h] = wmma_bf16(Am, Bm, cor[h]);
+                }
+                if constexpr (TERMS >= 3) {
+                    cor[h] = wmma_bf16(Ah, Bm, cor[h]);
+                    cor[h] = wmma_bf16(Am, Bh, cor[h]);
+                }
                 acc[h] = wmma_bf16(Ah, Bh, acc[h]);
             }
         }
@@ -2367,7 +2375,13 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const int64_t per = (int64_t) 4 * WITER * 16;
         const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
-        block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        static const int terms = [] { const char* v = std::getenv("STRATA_SELECT_TERMS"); return v ? std::atoi(v) : 6; }();
+        if (terms == 1)
+            block_scores_wmma_kernel<1><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        else if (terms == 3)
+            block_scores_wmma_kernel<3><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        else
+            block_scores_wmma_kernel<6><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
         block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
