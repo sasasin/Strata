@@ -14,11 +14,22 @@
 //                            tools/sasasin/HANDOFF-prefill.md).  R9700 (Q38FN UD-IQ2_XS, 18K turns of an agent conversation on a cached 145K
 //                            context): 2767 -> 2794 tok/s (+1.0%), the selection 926 -> 866 ms; first-token logits on that context byte for
 //                            byte the same (8/8); an empty conversation's 18K, decode ms per window and VRAM unchanged.
+//   (2026-11-29 evening) STRATA_TOPK_BATCH=3: the emit from the candidates too (3 reads of the scores; pairwise lists of
+//                            at most 128 tied / 1,024 selected blocks, the count and emit otherwise), and the decode windows
+//                            gather too (their ids checked against the reference in the graphs: 336 calls, none differ).
+//                            128K: 2794 -> 2808 tok/s, the selection 867 -> 829 ms; logits byte for byte (8/8, the GPU
+//                            expert cache's size fixed: it follows the free memory at each start and moves the bits).
 //   STRATA_HC_COMBFUSE=1  (sasasin, 2026-11-29) the MoE combine of FP16 expert rows (moe_combine16) inside the hyper-connection write +
 //                            next norm (gr_combine_write_norm_rs): bo is neither written nor read back; the same bits (STRATA_HC_COMBFUSE_CHECK).
 //                            Acts only where the expert rows are FP16 (the opt-in STRATA_PF_DM16=1).  R9700 (Q38FN, with the prefill opt-ins):
 //                            18K on a cached 145K context 3152 -> 3168 tok/s (+0.5%), an empty conversation's 18K 3692 -> 3690 (unchanged),
 //                            first-token logits byte for byte the same (8/8), decode and VRAM unchanged.
+//                            (2026-11-29 evening) =2: 1,024 threads a token (the combined row once into LDS, the four rows at
+//                            once on 256 threads each, block_sum's tree per row): the same bits (STRATA_HC_COMBFUSE_CHECK);
+//                            the write 455 -> 441 ms, an empty conversation's 18K 3712 -> 3727 tok/s, logits 8/8.
+//   STRATA_PF_SKIPQ=1  (sasasin, 2026-11-29) no int8 activations in a layer whose expert groups all take the FP16 kernel
+//                            (the opt-in STRATA_PF_F16=2): nothing reads them; a group that falls to the int8 kernels stops
+//                            the engine instead (guard).  An empty conversation's 18K 3712 -> 3737 tok/s, logits 8/8.
 //
 // Changes the answers (needs the owner's yes; this is the separate, droppable commit):
 //   STRATA_SELECT_WMMA=1 + STRATA_SELECT_ALT_MIN_TOKENS=28672   the gfx12 matrix-core QSA block scorer (already in the engine as an opt-in) for
@@ -57,8 +68,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     if (off != nullptr && off[0] == '0') return t;
     if (defaults026) return t;
     t.push_back({"STRATA_HEAD_MIX_MULTI", "1"});
-    t.push_back({"STRATA_TOPK_BATCH", "2"});
-    t.push_back({"STRATA_HC_COMBFUSE", "1"});
+    t.push_back({"STRATA_TOPK_BATCH", "3"});
+    t.push_back({"STRATA_HC_COMBFUSE", "2"});
+    t.push_back({"STRATA_PF_SKIPQ", "1"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {

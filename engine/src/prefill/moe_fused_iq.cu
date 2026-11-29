@@ -3813,6 +3813,15 @@ bool native_supported(int gu_type, int d_type) {
     return requested() || d.w12;
 }
 
+// sasasin (opt-in STRATA_PF_SKIPQ=1): a layer whose experts all go to the FP16 kernels (STRATA_PF_F16=2, native_h11p_kernel)
+// does not read the int8 activations; prefill.cpp skips quantize_act_native there and says so here.  A group that falls to
+// the int8 kernels after all would read stale rows: the guard in experts_native stops the engine instead.
+static thread_local bool g_xa_skipped = false;
+void set_xa_skipped(bool on) { g_xa_skipped = on; }
+bool skipq_wanted() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_SKIPQ"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
     const int64_t nblk = rows * (cols / 64);
@@ -3990,6 +3999,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #undef STRATA_NH_D
             ck(cudaGetLastError(), "experts_native (h11p)");
             return;
+        }
+        if (g_xa_skipped) {   // STRATA_PF_SKIPQ: this group would read the int8 rows that were not written
+            std::fprintf(stderr, "prefill fused experts: STRATA_PF_SKIPQ=1 skipped this layer's int8 activations, but a group (types %d / %d, "
+                                 "%lld rows) did not take the FP16 kernel; run without STRATA_PF_SKIPQ\n", g.gu_type, g.d_type, (long long) n);
+            std::exit(1);
         }
         // W (X1): LDS alias of the H tile + waves_per_eu(8) (192 VGPRs) + 4 blocks per WGP, only for the types whose
         // kernels do not spill under the cap (measured: gate/up IQ2_*, IQ3_*, IQ4_XS 0-5 regs; down IQ4_NL 11, Q8_0 / Q2_0 0;

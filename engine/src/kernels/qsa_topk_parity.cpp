@@ -46,7 +46,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
     std::vector<float> scores((size_t) (nq * max_blocks)), tied(scores.size()), equal(scores.size(), 0.25f);
     // sasasin: two shapes of the engine's scores (sums of relu'd head dots, >= 0): half of them exactly 0, and the
     // positive ones in a narrow band (most share their exponent: the top-k's candidates run near its LDS budget)
-    std::vector<float> relu(scores.size()), band(scores.size());
+    std::vector<float> relu(scores.size()), band(scores.size()), sparse(scores.size());
     for (int64_t i = 0; i < nq; ++i) {
         const int32_t* st = steps.data() + i * k::kStepCount;
         float* row = scores.data() + i * max_blocks;
@@ -59,6 +59,8 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
             const size_t j = (size_t) (i * max_blocks + b);
             relu[j] = row[b] > 1e8f ? row[b] : (row[b] > 0.f ? row[b] * 40.f : 0.f);
             band[j] = row[b] > 1e8f ? row[b] : 100.f + 3.f * row[b];
+            // a few hundred positive blocks, the rest exactly 0: the threshold is 0 with thousands of tied blocks
+            sparse[j] = row[b] > 1e8f ? row[b] : (row[b] > 2.6f ? row[b] : 0.f);
         }
     }
     int32_t *d_steps = nullptr, *ids_ref = nullptr, *ids_new = nullptr;
@@ -86,7 +88,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
         }
         return n;
     };
-    const int64_t same_relu = same(relu), same_band = same(band);
+    const int64_t same_relu = same(relu), same_band = same(band), same_sparse = same(sparse);
     const int64_t same_tied = same(tied), same_equal = same(equal), same_cont = same(scores);   // d_scores: continuous
     cudaEvent_t e0, e1;
     ck(cudaEventCreate(&e0), "event");
@@ -104,13 +106,13 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
     const float t_new = timed([&] { k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active); });
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(d_steps); cudaFree(d_scores); cudaFree(ids_ref); cudaFree(ids_new);
-    const bool ok = same_cont == nq && same_tied == nq && same_equal == nq && same_relu == nq && same_band == nq;
+    const bool ok = same_cont == nq && same_tied == nq && same_equal == nq && same_relu == nq && same_band == nq && same_sparse == nq;
     std::printf("%s context %lld under a capacity of %lld (%lld blocks), %lld queries %s: reference %.3f ms, "
                 "dispatched %.3f ms (%.1fx); identical ids: continuous %lld/%lld, 64 levels %lld/%lld, equal scores "
-                "%lld/%lld, relu %lld, band %lld\n", ok ? "PASS" : "FAIL", (long long) ctx, (long long) capacity, (long long) max_blocks,
+                "%lld/%lld, relu %lld, band %lld, sparse %lld\n", ok ? "PASS" : "FAIL", (long long) ctx, (long long) capacity, (long long) max_blocks,
                 (long long) nq, counted ? "with their block count" : "without a block count", t_ref, t_new, t_ref / t_new,
                 (long long) same_cont, (long long) nq, (long long) same_tied,
-                (long long) nq, (long long) same_equal, (long long) nq, (long long) same_relu, (long long) same_band);
+                (long long) nq, (long long) same_equal, (long long) nq, (long long) same_relu, (long long) same_band, (long long) same_sparse);
     return ok;
 }
 }  // namespace

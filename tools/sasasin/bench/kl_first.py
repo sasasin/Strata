@@ -47,7 +47,11 @@ def run(label: str, env: dict, largs: list[str], base_k: int = 0) -> None:
     for f in d.glob("first.*"):
         f.unlink()
     env = dict(env, STRATA_DUMP_FIRST_LOGITS=str(d / "first"), STRATA_GFX12_CHUNK=env.get("STRATA_GFX12_CHUNK", "16"))
-    boot = bench.start(env, ["--set", "conversation-spill-mib=0", *largs])
+    # --base: the GPU expert cache's size follows the free memory at each start (10715..10756 experts here), and which
+    # experts sit on the GPU moves the bits: it is fixed; and the conversation cache is off (each prompt parked a 130K
+    # conversation, 8.9 GB for four: the RAM ran out, the driver paused the GPU and the engine restarted mid-run)
+    fixed = ["--set", "expert-cache=10700", "--set", "conversation-cache-mib=0"] if base_k else []
+    boot = bench.start(env, ["--set", "conversation-spill-mib=0", *fixed, *largs])
     eng = [l for l in boot.splitlines() if "engine started" in l]
     hist = bench.long_context(base_k) if base_k else []
     meta = dict(label=label, base_k=base_k, env=env, largs=largs, at=time.strftime("%F %T"), engine=eng[-1] if eng else "")

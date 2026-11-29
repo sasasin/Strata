@@ -1053,6 +1053,59 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
+    if (use_c && (rle & 4)) {
+        // sasasin (STRATA_TOPK_BATCH=3, mode bit 4): the emit from the candidates too (3 reads of the scores).  The tied
+        // candidates (key == thr) and then the selected ones (with the cells each contributes) are listed in the
+        // histograms' LDS, which the passes no longer need; a selected block's place in `out` is the sum of the selected
+        // cells of the blocks before it.  The same rule: keys above thr whole, the tied cells lowest index first up to
+        // eq_budget (a tied block may be cut).  Too many to list: the count and emit below, as before.
+        constexpr int LCAP = 4096;
+        // the pairwise loops below are O(tied x candidates) and O(selected^2): beyond these the count and emit are
+        // cheaper (a 199K read with thousands of tied zero scores took 4.5 s of selection with the LDS caps alone)
+        constexpr int TIED_MAX = 128, SEL_MAX = 1024;
+        int* lst = &hist[0][0];                       // [0, LCAP): tied (b << 3 | w), [LCAP, 2 LCAP): selected (b << 3 | cells)
+        __shared__ int s_nt, s_ns;
+        if (t == 0) { s_nt = 0; s_ns = 0; }
+        __syncthreads();
+        const int nc = s_nc;
+        for (int i = t; i < nc; i += TK_T)
+            if (s_ck[i] == thr) {
+                const int pos = atomicAdd(&s_nt, 1);
+                if (pos < LCAP) lst[pos] = (s_cb[i] << 3) | weight(s_cb[i]);
+            }
+        __syncthreads();
+        const int nt = s_nt;
+        if (nt <= TIED_MAX) {
+            for (int i = t; i < nc; i += TK_T) {
+                const uint32_t k = s_ck[i];
+                const int b = s_cb[i];
+                int cells = 0;
+                if (k > thr) cells = weight(b);
+                else if (k == thr) {
+                    int before = 0;                    // tied cells of lower blocks
+                    for (int j = 0; j < nt; ++j) { const int x = lst[j]; if ((x >> 3) < b) before += x & 7; }
+                    const int left = eq_budget - before, w = weight(b);
+                    cells = left <= 0 ? 0 : (left < w ? left : w);
+                }
+                if (cells > 0) {
+                    const int pos = atomicAdd(&s_ns, 1);
+                    if (pos < LCAP) lst[LCAP + pos] = (b << 3) | cells;
+                }
+            }
+        }
+        __syncthreads();
+        const int ns = s_ns;
+        if (nt <= TIED_MAX && ns <= SEL_MAX) {        // CTA-uniform
+            for (int i = t; i < ns; i += TK_T) {
+                const int x = lst[LCAP + i], b = x >> 3, cells = x & 7;
+                int pos = 0;
+                for (int j = 0; j < ns; ++j) { const int y = lst[LCAP + j]; if ((y >> 3) < b) pos += y & 7; }
+                for (int c = 0; c < cells; ++c) out[pos + c] = (int32_t) (b * R + c);
+            }
+            return;
+        }
+        __syncthreads();                              // the lists are dropped: back to the count and emit
+    }
     const int64_t w0 = (int64_t) warp * 32 * per;
     int gt = 0, eq = 0;
     if (use_c) {   // the count from the candidates: every block with key >= thr is one of them
@@ -3199,6 +3252,34 @@ bool topk_sample_on() {
     return ok[dev] == 1;
 }
 
+// sasasin (STRATA_TOPK_DEBUG=1, diagnostic): the decode windows' top-k (inside the captured graphs, where STRATA_TOPK_CHECK
+// cannot look) run a second time with the batched loads only, into g_tkd_ids, and a kernel counts the queries whose ids
+// differ; the host reads the counts on the next call outside a capture.  With STRATA_TOPK_DECODE_GATHER=1 the windows
+// use the gathering (mode 2 / 3) under test.
+constexpr int TKD_IDS = 16 * 4096;
+__device__ int32_t g_tkd_ids[TKD_IDS];
+__device__ int g_tkd[8];   // calls, differing calls, differing queries, first: n_kv, n_bid, width, position, nq
+__global__ void topk_debug_compare_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ steps, int64_t nq,
+                                          int64_t cap) {
+    __shared__ int s_bad;
+    if (threadIdx.x == 0) s_bad = 0;
+    __syncthreads();
+    for (int64_t q = 0; q < nq; ++q) {
+        const int32_t* st = steps + q * kStepCount;
+        const int64_t nkv = st[kStepNKv], w = st[kStepWidth], n = nkv < w ? nkv : w;
+        int bad = -1;
+        for (int64_t j = threadIdx.x; j < n; j += blockDim.x)
+            if (ids[q * cap + j] != g_tkd_ids[q * cap + j]) { bad = (int) j; break; }
+        if (bad >= 0) {
+            atomicAdd(&g_tkd[2], 1);
+            if (atomicCAS(&g_tkd[3], 0, (int) nkv) == 0) { g_tkd[4] = st[kStepNBid]; g_tkd[5] = (int) w; g_tkd[6] = bad; g_tkd[7] = (int) nq; }
+            s_bad = 1;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) { atomicAdd(&g_tkd[0], 1); if (s_bad) atomicAdd(&g_tkd[1], 1); }
+}
+
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
@@ -3279,11 +3360,40 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
             block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
             block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         } else {
-            static const int rle_on = [] { const char* v = std::getenv("STRATA_TOPK_BATCH"); return v && v[0] == '1' ? 1 : v && v[0] == '2' ? 3 : 0; }();
-            // the gathering (mode 2) only where the call has a block count (the prompt path; checked identical there with
-            // STRATA_TOPK_CHECK): in the captured decode windows it moved the first-token logits (KL 0.0014 at 128K)
-            const int mode = counted ? rle_on : (rle_on & 1);
+            static const int rle_on = [] { const char* v = std::getenv("STRATA_TOPK_BATCH"); return v && v[0] == '1' ? 1 : v && v[0] == '2' ? 3 : v && v[0] == '3' ? 7 : 0; }();
+            // the gathering (modes 2 / 3) on the decode windows too: their ids are the reference's (STRATA_TOPK_DEBUG: 336
+            // window calls, none differ) and the 128K first-token logits are byte for byte the default's with the GPU
+            // expert cache's size fixed.  (An earlier KL 0.0014 came from that size, which follows the free memory at
+            // each start, not from the top-k.)  STRATA_TOPK_DECODE_GATHER=0: the windows keep the batched loads only.
+            static const bool dec_gather = [] { const char* v = std::getenv("STRATA_TOPK_DECODE_GATHER"); return !(v && v[0] == '0'); }();
+            static const bool dbg = [] { const char* v = std::getenv("STRATA_TOPK_DEBUG"); return v && v[0] == '1'; }();
+            const int mode = counted || dec_gather ? rle_on : (rle_on & 1);
             block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids, mode);
+            if (dbg) {
+                cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
+                (void) cudaStreamIsCapturing((cudaStream_t) stream, &cs0);
+                static int last_bad = 0, last_calls = 0;
+                if (cs0 == cudaStreamCaptureStatusNone) {   // the counts so far (the captured windows replayed since)
+                    int h[8] = {};
+                    if (cudaMemcpyFromSymbol(h, g_tkd, sizeof h) == cudaSuccess && (h[1] != last_bad || h[0] - last_calls > 0) && h[0] != last_calls) {
+                        std::fprintf(stderr, "qsa topk debug: %d window calls checked, %d differ (%d queries); first: n_kv %d n_bid %d width %d at %d (nq %d)\n",
+                                     h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+                        last_bad = h[1]; last_calls = h[0];
+                    }
+                }
+                if (!counted && mode != (rle_on & 1) && nq * cap <= TKD_IDS) {
+                    int32_t* dref = nullptr;
+#if defined(__HIPCC__)
+                    const bool got = hipGetSymbolAddress((void**) &dref, HIP_SYMBOL(g_tkd_ids)) == hipSuccess;
+#else
+                    const bool got = cudaGetSymbolAddress((void**) &dref, g_tkd_ids) == cudaSuccess;
+#endif
+                    if (got) {
+                        block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, dref, rle_on & 1);
+                        topk_debug_compare_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, steps, nq, cap);
+                    }
+                }
+            }
             // STRATA_TOPK_CHECK=N (diagnostic): on the first N calls, the reference kernel's ids for the same scores,
             // compared on the host; the first differing query is reported
             static int checks = [] { const char* v = std::getenv("STRATA_TOPK_CHECK"); return v ? std::atoi(v) : 0; }();
