@@ -313,6 +313,99 @@ __global__ void __launch_bounds__(256) hip_wmma_gemm_128x128_bk64(
 #endif
 }
 
+// 128 x 256, BK = 64, 8 waves of 64 x 64 (sasasin, opt-in STRATA_PF_GEMM_WIDE=1 with STRATA_PF_GEMM=1): the gfx11
+// prefill kernel_bk64 (wmma_gemm.cu) in the Traits of this file, 16 WMMAs per 8 fragment loads instead of 8 per 6.
+// The single LDS buffer with the next tile in 12 staging registers and two barriers per tile, as there.
+template <typename ElemT>
+__global__ void __launch_bounds__(256) hip_wmma_gemm_128x256_bk64(
+    const ElemT* __restrict__ X, int64_t ldx,
+    const ElemT* __restrict__ W, int64_t ldw,
+    float* __restrict__ Y, int M, int N, int K, int64_t ldy, int accumulate) {
+#if STRATA_HIP_UNSLOTH_HAS_WMMA
+    using Traits = WmmaWave32<ElemT>;
+    using frag_t = typename Traits::frag_t;
+    constexpr int BM = 128, BN = 256, BK = 64, LDK = BK + 8, GM = 8;
+    __shared__ ElemT sA[BM][LDK] __attribute__((aligned(16)));
+    __shared__ ElemT sB[BN][LDK] __attribute__((aligned(16)));
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int k_sub = wmma_k_offset(hi);
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = static_cast<int>(blockIdx.x);
+    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
+    const int rem = b % (GM * num_n);
+    const int m0 = (first_m + rem % gsize) * BM, n0 = (rem / gsize) * BN;
+    const int sr = tid >> 3, sq = tid & 7;
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(X + static_cast<int64_t>(min(m0 + r, M - 1)) * ldx + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(W + static_cast<int64_t>(min(n0 + r, N - 1)) * ldw + k0 + 8 * sq);
+    };
+    uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6, rb7;
+    auto load_tile = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32); ra2 = ldA(k0, sr + 64); ra3 = ldA(k0, sr + 96);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 32); rb2 = ldB(k0, sr + 64); rb3 = ldB(k0, sr + 96);
+        rb4 = ldB(k0, sr + 128); rb5 = ldB(k0, sr + 160); rb6 = ldB(k0, sr + 192); rb7 = ldB(k0, sr + 224);
+    };
+    auto store_tile = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2; *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
+        *reinterpret_cast<uint4*>(&sB[sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = rb1;
+        *reinterpret_cast<uint4*>(&sB[sr + 64][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[sr + 96][8 * sq]) = rb3;
+        *reinterpret_cast<uint4*>(&sB[sr + 128][8 * sq]) = rb4; *reinterpret_cast<uint4*>(&sB[sr + 160][8 * sq]) = rb5;
+        *reinterpret_cast<uint4*>(&sB[sr + 192][8 * sq]) = rb6; *reinterpret_cast<uint4*>(&sB[sr + 224][8 * sq]) = rb7;
+    };
+    f32x8_t acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    load_tile(0);
+    store_tile();
+    hip_lds_barrier();
+    const int ar = 64 * wm + l16, br = 64 * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const bool more = (k0 + BK) < K;
+        if (more) load_tile(k0 + BK);
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            frag_t a[4], bb[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = Traits::load_frag(&sA[ar + 16 * i][ks + k_sub]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) bb[j] = Traits::load_frag(&sB[br + 16 * j][ks + k_sub]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = Traits::mma(a[i], bb[j], acc[i][j]);
+        }
+        if (more) {
+            hip_lds_barrier();
+            store_tile();
+            hip_lds_barrier();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + 64 * wn + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + wmma_d_row(e, hi);
+                if (m < M) {
+                    float* dst = Y + static_cast<int64_t>(m) * ldy + n;
+                    *dst = accumulate ? (*dst + acc[i][j][e]) : acc[i][j][e];
+                }
+            }
+        }
+#else
+    (void) X; (void) ldx; (void) W; (void) ldw; (void) Y;
+    (void) M; (void) N; (void) K; (void) ldy; (void) accumulate;
+#endif
+}
+
 template <typename ElemT>
 bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw,
                          float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
@@ -330,7 +423,13 @@ bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int6
     const auto* Xe = reinterpret_cast<const ElemT*>(X);
     const auto* We = reinterpret_cast<const ElemT*>(W);
 
-    if (T >= 64 && N >= 128 && (K % 64) == 0 && T <= (1LL << 30) && N <= (1LL << 30)) {
+    static const bool wide = [] { const char* v = std::getenv("STRATA_PF_GEMM_WIDE"); return v && (v[0] == '1' || v[0] == '2'); }();
+    if (wide && T >= 128 && N >= 1024 && (K % 64) == 0 && T <= (1LL << 30) && N <= (1LL << 30)) {
+        const unsigned grid = static_cast<unsigned>(((T + 127) / 128) * ((N + 255) / 256));
+        hip_wmma_gemm_128x256_bk64<ElemT><<<grid, 256, 0, s>>>(
+            Xe, ldx, We, ldw, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K),
+            ldy, beta == 1.0f ? 1 : 0);
+    } else if (T >= 64 && N >= 128 && (K % 64) == 0 && T <= (1LL << 30) && N <= (1LL << 30)) {
         const unsigned grid = static_cast<unsigned>(((T + 127) / 128) * ((N + 127) / 128));
         hip_wmma_gemm_128x128_bk64<ElemT><<<grid, 256, 0, s>>>(
             Xe, ldx, We, ldw, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K),

@@ -992,6 +992,12 @@ inline bool hc_injfuse() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_INJFUSE"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
+// sasasin (opt-in STRATA_HC_COMBFUSE=1): the FFN half's MoE combine (FP16 expert rows) inside its hc write + next norm
+// (gr_combine_write_norm_rs): bo is not written; the same bits.
+inline bool hc_combfuse() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_HC_COMBFUSE"); return v && v[0] == '1'; }();
+    return on;
+}
 inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
     return v;
@@ -5126,6 +5132,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         host_setup_ms += ms_since(tsetup);
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
         bool inj_ready = false;   // STRATA_HC_INJFUSE: that write also left this half's inject partial sums (m.inj_part)
+        bool comb_deferred = false;   // STRATA_HC_COMBFUSE: this half's combine is left to its hc write (bo not written)
         // #579 #613 (opt-in diagnosis, STRATA_PF_STEP_SYNC=1): the compute and copy streams are waited for after each
         // step named below, a step that took over 250 ms is logged, and a stall's report names the step it is in.
         // Slower (a sync per step); the bytes are the same.
@@ -7956,6 +7963,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
                     else if (peer_now && m.pp->sums)
                         moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
+                    else if (dm16_used && rows_cpu == 0 && hc_combfuse() && !std::getenv("STRATA_DBG_NAN"))
+                        comb_deferred = true;
                     else if (dm16_used && rows_cpu == 0)
                         moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
                     else
@@ -8029,6 +8038,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     wnn = need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
                     if (!wnn) return false;
                 }
+                // STRATA_HC_COMBFUSE: a write other than gr_write_norm_rs reads bo, so the deferred combine runs first
+                if (comb_deferred && !(wnn && !cv_fused)) {
+                    moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                    comb_deferred = false;
+                }
                 if (wnn && cv_fused) {
                     // STRATA_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy
                     // of R and report whether R, the row scales and the BF16 image are bit-identical
@@ -8074,9 +8088,51 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         wni = vn.get(half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight");
                         if (wni && !(wni->kind == core::WeightKind::Bf16InF32 && wni->data && wni->ne0 == D && wni->ne1 == HC)) wni = nullptr;
                     }
+                    const uint16_t* wiv = wni ? (const uint16_t*) wni->data : nullptr;
+                    if (comb_deferred) {
+                        comb_deferred = false;
+                        // STRATA_HC_COMBFUSE_CHECK=N: on the first N fused writes, also run combine16 + gr_write_norm_rs
+                        // on copies and report whether R, rs, xn16 and the inject partial sums are bit-identical
+                        static int cchecks = [] { const char* e = std::getenv("STRATA_HC_COMBFUSE_CHECK"); return e ? std::atoi(e) : 0; }();
+                        float *Rc = nullptr, *rc = nullptr, *pc = nullptr;
+                        uint16_t* xc = nullptr;
+                        const int64_t xn_elems = T * (ldx > 0 ? ldx : D);
+                        if (cchecks > 0) {
+                            cudaMalloc(&Rc, (size_t) T * D * 4); cudaMalloc(&rc, (size_t) T * HC * 4);
+                            cudaMalloc(&xc, (size_t) xn_elems * 2); cudaMalloc(&pc, (size_t) T * HC * HC * 4);
+                            cudaMemcpyAsync(Rc, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs);
+                            cudaMemcpyAsync(xc, m.xn16, (size_t) xn_elems * 2, cudaMemcpyDeviceToDevice, m.cs);   // (pad columns)
+                            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                            gr_write_norm_rs(Rc, m.bo, m.inj, HC, (const float*) wnn->data, EPS, rc, xc, T, m.cs, nullptr, ldx,
+                                             xf16, wiv, wni ? pc : nullptr);
+                        }
+                        if (!gr_combine_write_norm_rs(m.R, reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared,
+                                                      m.sg, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T,
+                                                      m.cs, m.xn16_lo, ldx, xf16, wiv, wni ? m.inj_part : nullptr)) {
+                            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                            gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
+                                             m.xn16_lo, ldx, xf16, wiv, wni ? m.inj_part : nullptr);
+                        }
+                        if (cchecks > 0) {
+                            --cchecks;
+                            auto same = [&](const void* a, const void* b, size_t n) {
+                                std::vector<uint8_t> ha(n), hb(n);
+                                cudaMemcpyAsync(ha.data(), a, n, cudaMemcpyDeviceToHost, m.cs);
+                                cudaMemcpyAsync(hb.data(), b, n, cudaMemcpyDeviceToHost, m.cs);
+                                cudaStreamSynchronize(m.cs);
+                                return std::memcmp(ha.data(), hb.data(), n) == 0;
+                            };
+                            std::fprintf(stderr, "strata: STRATA_HC_COMBFUSE_CHECK layer %lld T %lld: R %s, rs %s, xn16 %s, inj_part %s\n",
+                                         (long long) l, (long long) T,
+                                         same(m.R, Rc, (size_t) T * D * 4) ? "identical" : "DIFFERS",
+                                         same(m.grs, rc, (size_t) T * HC * 4) ? "identical" : "DIFFERS",
+                                         same(m.xn16, xc, (size_t) xn_elems * 2) ? "identical" : "DIFFERS",
+                                         !wni ? "unused" : same(m.inj_part, pc, (size_t) T * HC * HC * 4) ? "identical" : "DIFFERS");
+                            cudaFree(Rc); cudaFree(rc); cudaFree(xc); cudaFree(pc);
+                        }
+                    } else
                     gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
-                                     m.xn16_lo, ldx, xf16, wni ? (const uint16_t*) wni->data : nullptr,
-                                     wni ? m.inj_part : nullptr);
+                                     m.xn16_lo, ldx, xf16, wiv, wni ? m.inj_part : nullptr);
                     normed = true;
                     inj_ready = wni != nullptr;
                 } else {
