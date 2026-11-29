@@ -1,14 +1,14 @@
 # prefill 高速化の引き継ぎ（2026-11-29 時点）
 
-作業ブランチは `sasasin-linux-x86_64-hip-rdna4-prefill`（`sasasin-linux-x86_64-hip-rdna4` の `5afb1205e` から分岐）です。18K トークンの prefill は、速い状態どうしの比較で約 3150 tok/s から約 3680 tok/s（+17%）になりました。変更はどれも opt-in（環境変数）で、出力は丸めの範囲で変わります。既定の動きは変えていません。スイッチ、結果、KL は `tools/sasasin/README.md` の prefill の節にまとめてあります。
+作業ブランチは `sasasin-linux-x86_64-hip-rdna4-prefill`（`sasasin-linux-x86_64-hip-rdna4` の `5afb1205e` から分岐）です。18K トークンの prefill は、速い状態どうしの比較で約 3150 tok/s から約 3717 tok/s（+18%）になりました。変更はどれも opt-in（環境変数）で、出力は丸めの範囲で変わります。既定の動きは変えていません。スイッチ、結果、KL は `tools/sasasin/README.md` の prefill の節にまとめてあります。
 
-方針はユーザーと確認済みです。丸めの違いは許し、採用は品質の測定（first-token KL など）で判断します。いちばん良い組み合わせは次のとおりで、KL は起動し直しの揺れ（0.0072）の範囲（0.0028）でした。
+方針はユーザーと確認済みです。丸めの違いは許し、採用は品質の測定（first-token KL など）で判断します。いちばん良い組み合わせは次のとおりで、KL は起動し直しの揺れ（0.0072）の範囲（0.0046）でした。
 
 ```bash
-STRATA_HC_UPMIX=1 STRATA_PF_F16=2 STRATA_PF_DM16=1 STRATA_PA_FAST=1 STRATA_HC_INJFUSE=1
+STRATA_HC_UPMIX=1 STRATA_PF_F16=2 STRATA_PF_DM16=1 STRATA_PA_FAST=1 STRATA_HC_INJFUSE=1 STRATA_HC_COMBFUSE=1 STRATA_PF_GEMM=1 STRATA_PF_GEMM_WIDE=2
 ```
 
-まだ決めていないのは、これらを gfx12 で既定 ON にするか（`engine/src/core/arch_defaults.cpp` に gfx12 の既定の表がある）と、日用ブランチへ取り込むかです。日用への採用条件（README）は今までビット一致だったので、ユーザーの判断が要ります。
+ソースコードの上では opt-in のままにする、とユーザーと決めました（2026-11-29）。gfx12 の既定の表（`engine/src/core/arch_defaults.cpp`）には入れません。日用ブランチへ取り込むかは、まだ決めていません（日用への採用条件は今までビット一致でした）。
 
 ## ハードウェアと理論上の上限
 
@@ -39,7 +39,7 @@ GPU は AMD Radeon AI PRO R9700（gfx1201、Navi 48）です。AMD 公式ペー�
 
 ## 今の状態
 
-使用中のエンジンは `0.1.70.20261129023158`（`d305e6716` のビルド、スイッチなしでは基準と同じ動き）です。日用に戻す時は `strata components use 0.1.70.20261128191630-linux-x86_64-hip-local` です。
+使用中のエンジンは `0.1.70.20261129123232`（今回のコミットのビルド、スイッチなしでは基準と同じ動き）です。日用に戻す時は `strata components use 0.1.70.20261128191630-linux-x86_64-hip-local` です。
 
 最後のカーネル時系列（18K、上の 5 つのスイッチ、rocprofv3）では、全カーネルの合計が 4.01 秒（改造前 5.0 秒）でした。上位は次のとおりです。
 
@@ -84,6 +84,12 @@ hc の書き戻し、mix、足し合わせは、どれも 600 GB/s 前後でメ�
 - `STRATA_PF_F16=1`: gfx12 では使われません（gfx11 専用）。
 - QSA の選択の行列演算版（`STRATA_SELECT_WMMA`）: 24K トークン未満では速くならないと、ソースのコメントに測定が残っています。
 
+2 回目（2026-11-29 午後）に分かったこと:
+
+- 既存の gfx12 版 WMMA GEMM（`STRATA_PF_GEMM=1`、`hip_unsloth_wmma.cu` の 128×128 版）は、hipBLASLt より遅い（3626 対 3671 tok/s）。gfx11 の `kernel_bk64` と同じ 128×256 版を足したところ、形によって勝ち負けが分かれた（18K の 1 回、hipBLASLt 対 自前、ms）: N 10240 は 249.6 対 278.3、N 2560 は 245.5 対 250.5、N 6144 は 148.1 対 170.4、N 12288 は 121.7 対 111.6、N 1024 未満（64×64 版）は 78.4 対 68.1。勝つ形だけを使う `STRATA_PF_GEMM_WIDE=2` で +0.4%。
+- `STRATA_HC_COMBFUSE=1`（足し合わせを書き戻しに入れる）は、足し合わせの 114 ms が消え、書き戻しが 353 → 450 ms に増えて、差し引き +0.3%。1 ブロックで 1 トークンの 4 行を順に処理するので、ブロック数が 4 分の 1 になったのが効いているとみています。`STRATA_HC_COMBFUSE_CHECK=N` で、R、rs、xn16、inject の部分和がビットまで同じことを確かめました。
+- 18K の要求では、GPU の prefill（約 4.56 秒）の外に約 300 ms かかっています（`STRATA_TRACE=1`）。内訳は、prefill の作業用に借りた VRAM の expert の置き場 2610 個を埋め直す処理（refill）172 ms、最後の 4 トークンを decode の窓で読む処理 39 ms、checkpoint の保存 21 ms です。refill は約 3.9 GB を約 23 GB/s で送っていて、PCIe 4.0 で頭打ちです。最後の 4 トークンは、会話の再利用のための checkpoint の位置合わせなので、意図した動きです。
+
 ## 試して効かなかったもの
 
 int8 の expert カーネルで、先読みしたはずの読み込みをステージ内で待っている箇所が ATT で見つかりました。次の 2 つを試しましたが、速くなりませんでした。
@@ -95,12 +101,12 @@ int8 の expert カーネルで、先読みしたはずの読み込みをステ�
 
 ## 次にやること
 
-1. gfx12 で既定 ON にするか、ユーザーと決める。決めたら `arch_defaults.cpp` の gfx12 の表に入れ、普段の Q38FN 設定で decode と 18K prefill とメモリ使用量を日用ビルドと比べる。
-2. hipBLASLt の GEMM（約 1.2 秒、FP16 上限の 60〜68%）。gfx11 向けの自前 WMMA GEMM（`wmma_gemm.cu` の `kernel_bk64`、`STRATA_PF_GEMM`）を gfx12 に移植して hipBLASLt と比べる。upmix と同じく WMMA の並びの違いだけで移植できるはず。
-3. expert の gate/up（`native_h11p_kernel`）。ATT では、まだバリア待ちと LDS の待ちが多い。128 トークンのタイルの空き（1 expert 平均 320 行で約 17%）も効いている。
-4. QSA の attention（378 ms、FP16 上限の約 15%）。ソースのコメントでは待ちが主（行列演算ではない）。
-5. hc の書き戻し（368 ms）と MoE の足し合わせ（113 ms）を 1 つにまとめる（bo の書き込みと読み込みが消える、約 50 ms の見込み）。
-6. h11p を使う層では int8 の活性値（`quant_act_nat_kernel`、約 22 ms）が要らない。ただし h11p に入れなかった時の経路が多いので、省くなら guard（入れなかったら止める）を付ける。
+1. refill（172 ms、18K の要求の約 3.5%）を、最初の decode の窓と重ねる。今は窓が読む前に全部埋め直して待つ（`generate.cpp` の `refill`）。借りた置き場を「無い」扱いのまま窓を始め、埋め終わった時点で residency の表を上げ直す形にできれば、TTFT から消せる。ただし、窓が読み得る置き場にコピー中のデータが無いことを保証する必要があり、設計の変更が大きい。
+2. hc の書き戻し + 足し合わせ（`gr_combine_write_norm_rs_kernel`、450 ms）。1 トークン 1 ブロックで 4 行を順に回しているので、4 行を 4 つの wave に分けるなど、並列度を上げれば 353 ms 以下にできる見込み（メモリ帯域なら約 300 ms）。
+3. dense の GEMM（約 850 ms）。N 10240 / 6144 / 2560 では hipBLASLt がまだ速い。自前の版で勝つには、LDS の二重バッファか、K 方向の先読みをもう 1 段増やす必要がありそう。
+4. expert の gate/up（`native_h11p_kernel`）。ATT では、まだバリア待ちと LDS の待ちが多い。部分タイルは 16 行単位で WMMA を省いているので、タイルの空きの影響は小さい。
+5. QSA の attention（約 400 ms）。1 ブロックが 1 クエリ × 1 kv ヘッドで、選んだ KV を集めて読むのが主なので、行列演算の上限からは遠い。既存の実験スイッチ（`STRATA_PA_TRIM`、`STRATA_PA_RPF`）は既定で最良の値になっている。
+6. h11p を使う層では int8 の活性値（`quant_act_nat_kernel`、約 22 ms）が要らない。省くなら guard を付ける。
 
 ## 測り方と注意
 
