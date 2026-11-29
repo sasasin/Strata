@@ -4524,6 +4524,15 @@ bool native_supported(int gu_type, int d_type) {
     return requested() || d.w12;
 }
 
+// sasasin (opt-in STRATA_PF_SKIPQ=1): a layer whose experts all go to the FP16 kernels (STRATA_PF_F16=2, native_h11p_kernel)
+// does not read the int8 activations; prefill.cpp skips quantize_act_native there and says so here.  A group that falls to
+// the int8 kernels after all would read stale rows: the guard in experts_native stops the engine instead.
+static thread_local bool g_xa_skipped = false;
+void set_xa_skipped(bool on) { g_xa_skipped = on; }
+bool skipq_wanted() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_SKIPQ"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
     const int64_t nblk = rows * (cols / 64);
@@ -4704,6 +4713,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #undef STRATA_NH_D
             ck(cudaGetLastError(), "experts_native (h11p)");
             return;
+        }
+        if (g_xa_skipped) {   // STRATA_PF_SKIPQ: this group would read the int8 rows that were not written
+            std::fprintf(stderr, "prefill fused experts: STRATA_PF_SKIPQ=1 skipped this layer's int8 activations, but a group (types %d / %d, "
+                                 "%lld rows) did not take the FP16 kernel; run without STRATA_PF_SKIPQ\n", g.gu_type, g.d_type, (long long) n);
+            std::exit(1);
         }
         // Strix Halo (gfx1151, STRATA_HALO_Q4=1 fast mode): Register-Direct Wave32 INT8 WMMA for UD-Q6_K_XL (Q6_K/Q6_K,
         // Q6_K/Q8_0) and UD-Q8_K_XL (Q8_0/Q8_0) routed experts (zero weight LDS, zero K-loop barriers, 118.8 TOPS INT8 WMMA).

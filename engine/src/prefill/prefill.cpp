@@ -204,6 +204,8 @@ void group_bounds(const int32_t*, int, void*, void*) {}
 void experts(const Batch&, int, int64_t, const void*, const void*, const int32_t*, void*, float*, void*) {}
 bool native_supported(int, int) { return false; }
 void quantize_act_native(const float*, int64_t, int64_t, void*, void*) {}
+bool skipq_wanted() { return false; }
+void set_xa_skipped(bool) {}
 void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
 bool native_wide() { return false; }
@@ -1053,7 +1055,7 @@ inline bool hc_injfuse() {
 // sasasin (opt-in STRATA_HC_COMBFUSE=1): the FFN half's MoE combine (FP16 expert rows) inside its hc write + next norm
 // (gr_combine_write_norm_rs): bo is not written; the same bits.
 inline bool hc_combfuse() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_HC_COMBFUSE"); return v && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("STRATA_HC_COMBFUSE"); return v && (v[0] == '1' || v[0] == '2'); }();
     return on;
 }
 inline bool hc_upmix() {
@@ -6330,8 +6332,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         else if (fused_nat && had_gu) {   // (a folded trellis gate/up: its input rotated, as the MMQ path's xsrc = m.Xr)
                             strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
-                        } else if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
-                        else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                        } else if (fused_nat) {
+                            // STRATA_PF_SKIPQ=1: no int8 rows when every group of the layer takes the FP16 kernel (its input is
+                            // m.mixed_h); experts_native stops the engine if one does not
+                            const bool skipq = fused::skipq_wanted() && !had_d && m.mixed_h != nullptr && fused::h11p_takes_pair(mmq_gt, mmq_dt);
+                            if (!skipq) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                            fused::set_xa_skipped(skipq);
+                        } else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         // (a folded trellis down: H rotated inside experts_native; off again after the layer's launches)
                         if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
                         // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
@@ -7120,6 +7127,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
 #endif
                             }
+                            fused::set_xa_skipped(false);
                             if (fz_fp4) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                             else fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
