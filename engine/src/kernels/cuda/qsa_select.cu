@@ -456,6 +456,92 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
     }
 }
 
+// sasasin (opt-in STRATA_SELECT_TERMS=1 with STRATA_SELECT_QT=2|3, gfx12 only): the one-WMMA (bf16) scorer with NT tiles
+// of 16 queries a CTA (the key tile converted once, used NT times: the keys are read nq / (16 NT) times instead of nq / 16)
+// and the product transposed - A the queries, B the keys - so a lane's accumulator column is a block: the 16 lanes of a
+// half write 16 consecutive blocks of one query's row (64 bytes) instead of one value in each of 16 rows.  The same bf16
+// products as block_scores_wmma_kernel<1>, added in the same order per head: the same scores.
+template <int NT>
+__global__ void __launch_bounds__(128) block_scores_wmma1_kernel(const float* __restrict__ pooled,
+                                                                 const float* __restrict__ q_idx,
+                                                                 const int32_t* __restrict__ steps, int64_t nq,
+                                                                 int64_t max_blocks, int64_t reach,
+                                                                 float* __restrict__ out) {
+#if STRATA_SEL_GFX12
+    constexpr int QT = WQT * NT;
+    __shared__ __align__(16) uint16_t sq[IDX_HEADS][QT][WQS];   // the queries' bf16 (hi) pieces, [head][query][dim]
+    __shared__ int s_nbid[QT];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
+    const int64_t q0 = (int64_t) blockIdx.y * QT;
+    for (int i = t; i < QT * IDX_HEADS * IDX_DIM / 4; i += 128) {
+        const int row = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
+        const int qr = row / IDX_HEADS, h = row % IDX_HEADS;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (q0 + qr < nq) v = reinterpret_cast<const float4*>(q_idx + (q0 + qr) * IDX_HEADS * IDX_DIM)[h * (IDX_DIM / 4) + c];
+        const uint32_t a = __float_as_uint(v.x) & 0xffff0000u, b = __float_as_uint(v.y) & 0xffff0000u;
+        const uint32_t c2 = __float_as_uint(v.z) & 0xffff0000u, d = __float_as_uint(v.w) & 0xffff0000u;
+        *reinterpret_cast<uint2*>(&sq[h][qr][c * 4]) = make_uint2(pack_bf16x2(a, b), pack_bf16x2(c2, d));
+    }
+    if (t < QT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+    __syncthreads();
+    int hi_nbid = 0;
+#pragma unroll
+    for (int i = 0; i < QT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
+    for (int it = 0; it < WITER; ++it) {
+        const int64_t b0 = (((int64_t) blockIdx.x * WITER + it) * 4 + warp) * 16;
+        if (b0 >= reach || b0 >= hi_nbid) break;          // warp-uniform
+        const int64_t row = b0 + l16;
+        const bool rv = row < hi_nbid && row < max_blocks;
+        const float* kp = pooled + (rv ? row : 0) * IDX_DIM + SEL_KOFF(g);
+        sel_f8 acc[NT][IDX_HEADS];
+#pragma unroll
+        for (int n = 0; n < NT; ++n)
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) acc[n][h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 2
+        for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+            float x[SEL_KL];
+#pragma unroll
+            for (int j = 0; j < SEL_KL / 4; ++j) {
+                float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (rv) kv = *reinterpret_cast<const float4*>(kp + kk * 16 + 4 * j);
+                x[4 * j] = kv.x; x[4 * j + 1] = kv.y; x[4 * j + 2] = kv.z; x[4 * j + 3] = kv.w;
+            }
+            sel_u4 kh;
+#pragma unroll
+            for (int j = 0; j < SEL_KL / 2; ++j)
+                kh[j] = pack_bf16x2(__float_as_uint(x[2 * j]) & 0xffff0000u, __float_as_uint(x[2 * j + 1]) & 0xffff0000u);
+            const sel_s8 K = __builtin_bit_cast(sel_s8, kh);
+#pragma unroll
+            for (int n = 0; n < NT; ++n)
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const sel_s8 Q = *reinterpret_cast<const sel_s8*>(&sq[h][n * WQT + l16][kk * 16 + SEL_KOFF(g)]);
+                    acc[n][h] = wmma_bf16(Q, K, acc[n][h]);   // D[query][block]
+                }
+        }
+        const int64_t b = b0 + l16;                         // this lane's column
+#pragma unroll
+        for (int n = 0; n < NT; ++n)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int qr = n * WQT + SEL_ROW(i, g);
+                const int64_t qi = q0 + qr;
+                if (qi >= nq || b >= s_nbid[qr] || b >= max_blocks) continue;
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float d = acc[n][h][i];
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                out[qi * max_blocks + b] = score;
+            }
+    }
+#else
+    (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out;
+#endif
+}
+
 // the WMMA kernel needs gfx12 (gfx1200/gfx1201) or gfx11 (gfx110x/gfx115x: the other fragment layout) code objects
 bool sel_gfx12_device() {
     static int ok[64] = {};   // per device: 0 unknown, 1 yes, 2 no
@@ -867,7 +953,7 @@ __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query 
 template <bool ONLY_FAILED = false>
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                               int64_t cap, int32_t* __restrict__ ids) {
+                                                               int64_t cap, int32_t* __restrict__ ids, int rle = 0) {
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
@@ -891,6 +977,29 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
         __syncwarp();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        if (rle) {
+            // sasasin (opt-in STRATA_TOPK_BATCH=1): eight of a thread's keys loaded before any is counted, so eight
+            // loads are in flight instead of one (each pass is latency-bound: ~40 dependent loads a thread).  The same
+            // adds in another order: integer counts, the same ids.
+            constexpr int U = 8;
+            for (int64_t b0 = t; b0 < nb; b0 += (int64_t) U * TK_T) {
+                float v[U];
+#pragma unroll
+                for (int u = 0; u < U; ++u) {
+                    const int64_t b = b0 + (int64_t) u * TK_T;
+                    v[u] = b < nb ? sc[b] : 0.0f;
+                }
+#pragma unroll
+                for (int u = 0; u < U; ++u) {
+                    const int64_t b = b0 + (int64_t) u * TK_T;
+                    if (b >= nb) break;
+                    const int w = weight(b);
+                    if (w == 0) continue;
+                    const uint32_t k = order_key(v[u]);
+                    if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
+                }
+            }
+        } else
         for (int64_t b = t; b < nb; b += TK_T) {
             const int w = weight(b);
             if (w == 0) continue;
@@ -922,6 +1031,25 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
     const int64_t w0 = (int64_t) warp * 32 * per;
     int gt = 0, eq = 0;
+    if (rle) {   // STRATA_TOPK_BATCH: the count's loads eight at a time as well
+        constexpr int U = 8;
+        const int64_t end = nb < w0 + 32 * per ? nb : w0 + 32 * per;
+        for (int64_t b0 = w0 + lane; b0 < end; b0 += 32 * U) {
+            float v[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) v[u] = b0 + 32 * u < end ? sc[b0 + 32 * u] : 0.0f;
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int64_t b = b0 + 32 * u;
+                if (b >= end) break;
+                const int w = weight(b);
+                if (w == 0) continue;
+                const uint32_t k = order_key(v[u]);
+                if (k > thr) gt += w;
+                else if (k == thr) eq += w;
+            }
+        }
+    } else
     for (int64_t b = w0 + lane; b < nb && b < w0 + 32 * per; b += 32) {
         const int w = weight(b);
         if (w == 0) continue;
@@ -2376,7 +2504,12 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const int64_t per = (int64_t) 4 * WITER * 16;
         const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
         static const int terms = [] { const char* v = std::getenv("STRATA_SELECT_TERMS"); return v ? std::atoi(v) : 6; }();
-        if (terms == 1)
+        static const int qt = [] { const char* v = std::getenv("STRATA_SELECT_QT"); return v ? std::atoi(v) : 0; }();
+        if (terms == 1 && (qt == 2 || qt == 3)) {
+            const dim3 g2(grid.x, (unsigned) ((nq + WQT * qt - 1) / (WQT * qt)));
+            if (qt == 2) block_scores_wmma1_kernel<2><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            else block_scores_wmma1_kernel<3><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        } else if (terms == 1)
             block_scores_wmma_kernel<1><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
         else if (terms == 3)
             block_scores_wmma_kernel<3><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
@@ -2811,7 +2944,7 @@ bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq,
 }
 #endif
 
-#if !defined(__HIPCC__)
+// sasasin: also compiled on HIP (opt-in STRATA_TOPK_SAMPLE=1 there; the same ids as the wide kernel)
 // ---- the prompt path's top-k with one full read of the scores (Turing).  block_topk_wide_kernel reads a query's scores
 // six times (four radix passes, a count, the emit); past ~90K cells that is DRAM traffic (256 queries at 400K: 0.6 GB a
 // layer, ~1.5 ms on an RTX 2080 Ti).  Here a CTA first reads every 32nd block and takes the KS-th largest of those keys
@@ -3014,6 +3147,9 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
 bool topk_sample_on() {
     static const int env = [] { const char* v = std::getenv("STRATA_TOPK_SAMPLE"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
+#if defined(__HIPCC__)
+    return false;   // AMD: opt-in only
+#endif
     static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -3025,7 +3161,6 @@ bool topk_sample_on() {
     }
     return ok[dev] == 1;
 }
-#endif
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
@@ -3103,13 +3238,13 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         return v == nullptr || v[0] != '0';
     }();
     if (reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, or Turing's band
-#if !defined(__HIPCC__)
         if (counted && nq <= TS_MAXQ && reach > 28672 && topk_sample_on()) {   // one read of the scores (below ~115K cells the wide kernel is as fast)
             block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
             block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-        } else
-#endif
-        block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        } else {
+            static const int rle_on = [] { const char* v = std::getenv("STRATA_TOPK_BATCH"); return v && v[0] == '1' ? 1 : 0; }();
+            block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids, rle_on);
+        }
     } else
     if (reach <= (int64_t) TK_T * TK_PER)
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
