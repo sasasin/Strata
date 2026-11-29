@@ -33,6 +33,12 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false, const uint16_t* w_inj = nullptr, float* inj_part = nullptr);
 /// sasasin (STRATA_HC_INJFUSE=1): inj (T x HC) from gr_write_norm_rs's inj_part (T x HC rows x HC), the rows in order
+// sasasin (opt-in STRATA_HC_COMBFUSE=1): moe_combine16 and gr_write_norm_rs in one kernel, one block per token (bo is not
+// written): the same bits.  false (nothing launched) when the pointers miss the vector path's alignment.
+bool gr_combine_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                              const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
+                              float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx,
+                              bool f16img, const uint16_t* w_inj, float* inj_part);
 void gr_inj_reduce(const float* part, float* inj, int64_t T, void* stream);
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE, desktop sm_120 default on / =0 opt-out): returns whether the 1-block-per-token
 /// fused write / MoE-combine+write path is enabled on the current CUDA device.

@@ -740,7 +740,7 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
 bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                         float beta, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    return strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_f16(X, K, W, K, Y, T, N, K, ldy, beta, stream);
+    return strata_pf_gemm_f16_ld(X, K, W, K, Y, T, N, K, ldy, beta, stream);
 #else
     (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) stream;
     return false;
@@ -749,6 +749,10 @@ bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t 
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // sasasin, STRATA_PF_GEMM_WIDE=2 (gfx1201, Q38FN 18K kernel traces): only the shapes where these kernels beat
+    // hipBLASLt (N 12288 on the 128 x 256 kernel, N under 1024 on the 64 x 64 one); the others return false (hipBLASLt)
+    static const bool pick = [] { const char* v = std::getenv("STRATA_PF_GEMM_WIDE"); return v && v[0] == '2'; }();
+    if (pick && N >= 1024 && N < 12288) return false;
     return strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_f16(X, ldx, W, ldw, Y, T, N, K, ldy, beta, stream);
 #else
     (void) X; (void) ldx; (void) W; (void) ldw; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) stream;
