@@ -7,6 +7,18 @@
 //                            instead of one gr_read per token (#3264, bsorensen110).  R9700 (p620, IQ3_S, serve, static residency,
 //                            8 interleaved pairs, A/A beside it): json_extract +0.82% (6/8 pairs), agent +0.63% (6/8), code_py -0.96%
 //                            (3/8; that prompt's A/A moves +-3.5% a pair), greedy ids identical in 16/16 and 15/16 request sets.
+//   STRATA_TOPK_BATCH=2  (sasasin, 2026-11-29) the prompt path's QSA top-k (block_topk_wide_kernel, contexts past 135K cells) loads its
+//                            scores eight at a time and gathers its candidates into LDS on the third radix pass, so the fourth pass and the
+//                            count read those: 4 reads of the scores instead of 6, the same ids (qsa_topk_parity, STRATA_TOPK_CHECK in the
+//                            engine).  The decode windows keep the batched loads only (the gathering moved their logits; open, see
+//                            tools/sasasin/HANDOFF-prefill.md).  R9700 (Q38FN UD-IQ2_XS, 18K turns of an agent conversation on a cached 145K
+//                            context): 2767 -> 2794 tok/s (+1.0%), the selection 926 -> 866 ms; first-token logits on that context byte for
+//                            byte the same (8/8); an empty conversation's 18K, decode ms per window and VRAM unchanged.
+//   STRATA_HC_COMBFUSE=1  (sasasin, 2026-11-29) the MoE combine of FP16 expert rows (moe_combine16) inside the hyper-connection write +
+//                            next norm (gr_combine_write_norm_rs): bo is neither written nor read back; the same bits (STRATA_HC_COMBFUSE_CHECK).
+//                            Acts only where the expert rows are FP16 (the opt-in STRATA_PF_DM16=1).  R9700 (Q38FN, with the prefill opt-ins):
+//                            18K on a cached 145K context 3152 -> 3168 tok/s (+0.5%), an empty conversation's 18K 3692 -> 3690 (unchanged),
+//                            first-token logits byte for byte the same (8/8), decode and VRAM unchanged.
 //
 // Changes the answers (needs the owner's yes; this is the separate, droppable commit):
 //   STRATA_SELECT_WMMA=1 + STRATA_SELECT_ALT_MIN_TOKENS=28672   the gfx12 matrix-core QSA block scorer (already in the engine as an opt-in) for
@@ -45,6 +57,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     if (off != nullptr && off[0] == '0') return t;
     if (defaults026) return t;
     t.push_back({"STRATA_HEAD_MIX_MULTI", "1"});
+    t.push_back({"STRATA_TOPK_BATCH", "2"});
+    t.push_back({"STRATA_HC_COMBFUSE", "1"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {

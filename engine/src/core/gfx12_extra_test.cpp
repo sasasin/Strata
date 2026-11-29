@@ -33,8 +33,12 @@ int main() {
     unset("STRATA_GFX12_DEFAULTS");
     unset("STRATA_DEFAULTS");
     unset("STRATA_HEAD_MIX_MULTI");
+    unset("STRATA_TOPK_BATCH");
+    unset("STRATA_HC_COMBFUSE");
     // the exact extra: gfx12 only
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_HEAD_MIX_MULTI", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_TOPK_BATCH", "2"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_HC_COMBFUSE", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1200:xnack-"), "STRATA_HEAD_MIX_MULTI", "1"));
     for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "gfx1010", "", "gfx12010"}) CHECK(gfx12_exact_extra_env(other).empty());
     CHECK(gfx12_exact_extra_env(nullptr).empty());
