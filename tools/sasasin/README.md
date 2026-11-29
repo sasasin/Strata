@@ -67,7 +67,7 @@ prefill の変更は、出力が丸めの範囲で変わるので、どれも環
 | `STRATA_PF_GEMM=1 STRATA_PF_GEMM_WIDE=2` | dense の FP16 GEMM のうち、自前の WMMA カーネルが hipBLASLt に勝つ形（N 12288 は新しい 128×256 版、N 1024 未満は 64×64 版）だけを自前の版にする | `c45262c92` |
 | `STRATA_SELECT_TERMS=3` または `1` | QSA の選択のスコア計算（行列演算版、文脈 28,672 トークンから）で、1 回の積の WMMA を 6 回から 3 回か 1 回にする。長い文脈の上でだけ効く | `32067dbcd` |
 | `STRATA_SELECT_QT=2`（`STRATA_SELECT_TERMS=1` と一緒に使う） | 選択のスコア計算で、1 つの CTA が 32 クエリを持ち、積を転置して書き出しを連続にする。`TERMS=1` と同じ出力 | `91db38b5b` |
-| `STRATA_TOPK_BATCH=1` | 選択の top-k で、スコアを 8 個ずつまとめて読む。選ぶセルは同じ | `91db38b5b` |
+| `STRATA_TOPK_BATCH=1` または `2` | 選択の top-k で、スコアを 8 個ずつまとめて読む。`2` は、さらに 3 回目の走査で候補を LDS に集め、4 回目の走査と数えを候補だけで済ませる（スコアを読む回数が 6 回から 4 回になる。prefill の呼び出しだけ）。選ぶセルは同じ | `91db38b5b`、`7d50efefc` |
 | `STRATA_TOPK_SAMPLE=1` | 選択の top-k を、スコアを 1 回だけ読む版にする（CUDA 専用だったものを HIP でも使えるようにした）。選ぶセルは同じ。単体テストでは、文脈 328K で 0.61 → 0.45 ms、164K では変わらず。エンジンではまだ測っていない | `91db38b5b` |
 
 `build_engine.sh` は、`terminal/tools/hip` の hipBLASLt の調整表もエンジンと一緒に置くようにしました（`STRATA_HIPBLASLT_TABLE=on` で読む）。この PC の 18K prefill では速さは変わりませんでした。
@@ -168,7 +168,9 @@ QSA の選択（過去のブロックすべてのスコア計算と top-k）は�
 
 | `STRATA_SELECT_TERMS=1 STRATA_SELECT_QT=2` | 3416（+7.7%） | 525 ms | 0.00097（`TERMS=1` とビットまで同じ） |
 | 上 + `STRATA_TOPK_BATCH=1` | 3439（+8.4%） | 502 ms | 0.00097（同上） |
+| `TERMS=1 QT=2` + `STRATA_TOPK_BATCH=2` | 3453〜3456（+8.9%） | 472 ms | 0.00097（`TERMS=1` とビットまで同じ） |
 | 6 回 + `STRATA_TOPK_BATCH=1` | 3183（+0.3%） | 891 ms | 出力は 6 回と同じ（選ぶセルが同じ） |
+| 6 回 + `STRATA_TOPK_BATCH=2` | 3206（+1.0%） | 860 ms | 6 回とビットまで同じ |
 
 長い文脈の上では、同じ設定で起動し直しても最初のロジットがビットまで同じでした（KL 0）。どちらの設定も、8 件のプロンプトで最上位のトークンは同じです。比較の目安として、gfx12 の既定に入っている行列演算版のスコア計算は、もとの warp 版に対して KL 0.002 です（`arch_defaults.cpp` の記載）。
 
