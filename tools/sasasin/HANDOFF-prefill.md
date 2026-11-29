@@ -85,7 +85,7 @@ GPU は AMD Radeon AI PRO R9700（gfx1201、Navi 48）です。AMD 公式ペー�
 
 ## 今の状態
 
-作業ブランチ `sasasin-linux-x86_64-hip-rdna4-prefill` は、2026-11-29 に日用ブランチ `sasasin-linux-x86_64-hip-rdna4` へ fast-forward でマージしました（`7d631c05b`）。続きの作業ブランチは、そこから作った `sasasin-linux-x86_64-hip-rdna4-prefill-02` です。作業ブランチ `sasasin-linux-x86_64-hip-rdna4-prefill-3` は、2026-11-30 に日用ブランチへ fast-forward でマージした（`81032d3ee`）。日用ビルドは `0.1.70.20261130010358`（`build-rdna4`、使用中、`tools/sasasin/parity.sh` と prefill 関連の単体テストは通過）。日用に戻す時は `strata components use 0.1.70.20261130010358-linux-x86_64-hip-local`。それより前の日用ビルドは `0.1.70.20261129185536`（rebase 後）。以前の記載: 日用ビルド `0.1.70.20261129183615`（`build-rdna4`、`136191ebd` のビルド、`tools/sasasin/parity.sh` は通過）で、日用に戻す時は `strata components use 0.1.70.20261129183615-linux-x86_64-hip-local` です。
+作業ブランチ `sasasin-linux-x86_64-hip-rdna4-prefill` は、2026-11-29 に日用ブランチ `sasasin-linux-x86_64-hip-rdna4` へ fast-forward でマージしました（`7d631c05b`）。続きの作業ブランチは、そこから作った `sasasin-linux-x86_64-hip-rdna4-prefill-02` です。作業ブランチ `sasasin-linux-x86_64-hip-rdna4-prefill-3` は、2026-11-30 に日用ブランチへ fast-forward でマージした（`81032d3ee`）。日用ビルドは `0.1.70.20261130010358`（`build-rdna4`、使用中、`tools/sasasin/parity.sh` と prefill 関連の単体テストは通過）。日用に戻す時は `strata components use 0.1.70.20261130010358-linux-x86_64-hip-local`。それより前のビルドは、2026-11-30 に新しい 3 つを残して削除した。以前の記載: 日用ビルド `0.1.70.20261129183615`（`build-rdna4`、`136191ebd` のビルド、`tools/sasasin/parity.sh` は通過）で、日用に戻す時は `strata components use 0.1.70.20261129183615-linux-x86_64-hip-local` です。
 
 最後のカーネル時系列（18K、上の 5 つのスイッチ、rocprofv3）では、全カーネルの合計が 4.01 秒（改造前 5.0 秒）でした。上位は次のとおりです。
 
