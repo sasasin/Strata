@@ -19,6 +19,21 @@
 //                            gather too (their ids checked against the reference in the graphs: 336 calls, none differ).
 //                            128K: 2794 -> 2808 tok/s, the selection 867 -> 829 ms; logits byte for byte (8/8, the GPU
 //                            expert cache's size fixed: it follows the free memory at each start and moves the bits).
+//   (2026-11-30) STRATA_TOPK_BATCH=4: block_topk_two_kernel, two reads of the scores: the first counts the key's top 13
+//                            bits (8,192 bins) and the second gathers the threshold's bin and the ones above it into LDS
+//                            (about 630 blocks a query here, 3,072 fit), the digits after it from LDS; parallel digit
+//                            searches.  The same threshold and emit: the same ids (qsa_topk_parity: 6 score shapes, 12
+//                            calls of the engine's own scores).  STRATA_TOPK_GMAX=1 with it: the WMMA scorer also writes the
+//                            largest key of every 8 blocks at the end of each score row (past the blocks the call reaches;
+//                            no memory of its own), and a 256-thread kernel (block_topk_gm_kernel, up to 131,072 blocks) reads
+//                            only the ~513 groups at or above the bound they give: about 1/8 of the scores, four queries a
+//                            WGP instead of two.  Its queries that do not fit go to block_topk_two_kernel: the same ids.
+//                            R9700 (Q38FN, 18K turns of an agent conversation, 2 runs each): on a cached 163K / 181K / 199K
+//                            context the selection 826 / 912 / 996 -> 711 / 791 / 875 ms (=4) -> 678 / 751 / 830 ms (=4 +
+//                            GMAX), 2812 / 2775 / 2731 -> 2881 / 2842 / 2792 tok/s; on 287K-323K 2502 -> 2595 tok/s (+3.7%).
+//                            First-token logits on 128K byte for byte the same (8/8, both); the decode windows' ids against
+//                            the reference (STRATA_TOPK_DEBUG, 264 calls) the same; an empty conversation's 18K, decode ms per
+//                            window and VRAM unchanged.
 //   STRATA_HC_COMBFUSE=1  (sasasin, 2026-11-29) the MoE combine of FP16 expert rows (moe_combine16) inside the hyper-connection write +
 //                            next norm (gr_combine_write_norm_rs): bo is neither written nor read back; the same bits (STRATA_HC_COMBFUSE_CHECK).
 //                            Acts only where the expert rows are FP16 (the opt-in STRATA_PF_DM16=1).  R9700 (Q38FN, with the prefill opt-ins):
@@ -68,7 +83,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     if (off != nullptr && off[0] == '0') return t;
     if (defaults026) return t;
     t.push_back({"STRATA_HEAD_MIX_MULTI", "1"});
-    t.push_back({"STRATA_TOPK_BATCH", "3"});
+    t.push_back({"STRATA_TOPK_BATCH", "4"});
+    t.push_back({"STRATA_TOPK_GMAX", "1"});
     t.push_back({"STRATA_HC_COMBFUSE", "2"});
     t.push_back({"STRATA_PF_SKIPQ", "1"});
     return t;

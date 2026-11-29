@@ -107,6 +107,11 @@ int main(int argc, char** argv) {
     else ck(cudaMemcpy(sc_new, sc_old, (size_t) (nq * max_blocks) * 4, cudaMemcpyDeviceToDevice), "copy");
     k::qsa_block_topk_ref(sc_old, d_steps, nq, max_blocks, cap, s, ids_old, nullptr);
     k::qsa_block_topk(sc_new, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active);
+    // sasasin: the dispatched top-k on the fast scorer's scores (with its group maxima under STRATA_TOPK_GMAX=1) against
+    // the reference on the same scores: identical
+    int32_t* ids_fref = nullptr;
+    ck(cudaMalloc(&ids_fref, (size_t) (nq * cap) * 4), "malloc");
+    k::qsa_block_topk_ref(sc_new, d_steps, nq, max_blocks, cap, s, ids_fref, nullptr);
     int32_t* ids_reg = nullptr;   // the register top-k on the OLD scores: must equal the reference exactly
     ck(cudaMalloc(&ids_reg, (size_t) (nq * cap) * 4), "malloc");
     k::qsa_block_topk(sc_old, d_steps, nq, max_blocks, cap, s, ids_reg, nullptr, active);
@@ -132,10 +137,15 @@ int main(int argc, char** argv) {
     ck(cudaMemcpy(ib.data(), ids_new, ib.size() * 4, cudaMemcpyDeviceToHost), "down");
     std::vector<int32_t> ir(ia.size());
     ck(cudaMemcpy(ir.data(), ids_reg, ir.size() * 4, cudaMemcpyDeviceToHost), "down");
-    int64_t reg_same = 0;
-    for (int64_t i = 0; i < nq; ++i) {
-        const int64_t w = steps[(size_t) (i * k::kStepCount + k::kStepWidth)];
-        reg_same += std::equal(ia.begin() + i * cap, ia.begin() + i * cap + w, ir.begin() + i * cap);
+    int64_t reg_same = 0, fast_same = 0;
+    {
+        std::vector<int32_t> fr(ia.size());
+        ck(cudaMemcpy(fr.data(), ids_fref, fr.size() * 4, cudaMemcpyDeviceToHost), "down");
+        for (int64_t i = 0; i < nq; ++i) {
+            const int64_t w = steps[(size_t) (i * k::kStepCount + k::kStepWidth)];
+            reg_same += std::equal(ia.begin() + i * cap, ia.begin() + i * cap + w, ir.begin() + i * cap);
+            fast_same += std::equal(fr.begin() + i * cap, fr.begin() + i * cap + w, ib.begin() + i * cap);
+        }
     }
     double max_rel = 0, sum_rel = 0, n_rel = 0;
     int64_t same_sel = 0, cells_diff = 0, cells_all = 0;
@@ -200,8 +210,11 @@ int main(int argc, char** argv) {
     const float t_old = timed(run_old), t_new = have_tc ? timed(run_new) : t_old;
     const float t_tk = timed([&] { k::qsa_block_topk_ref(sc_old, d_steps, nq, max_blocks, cap, s, ids_old, nullptr); });
     const float t_tk2 = timed([&] { k::qsa_block_topk(sc_old, d_steps, nq, max_blocks, cap, s, ids_reg, nullptr, active); });
-    std::printf("top-k %.3f -> %.3f ms (%.1fx), register top-k identical to the reference %lld/%lld\n", t_tk, t_tk2,
-                t_tk / t_tk2, (long long) reg_same, (long long) nq);
+    // the fast scorer and the dispatched top-k together, as the prompt path calls them
+    const float t_pipe = have_tc ? timed([&] { run_new(); k::qsa_block_topk(sc_new, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active); }) : 0.f;
+    std::printf("top-k %.3f -> %.3f ms (%.1fx), register top-k identical to the reference %lld/%lld; on the fast scores "
+                "identical %lld/%lld; fast scores + top-k %.3f ms\n", t_tk, t_tk2,
+                t_tk / t_tk2, (long long) reg_same, (long long) nq, (long long) fast_same, (long long) nq, t_pipe);
     std::printf("%s accuracy vs FP64 (score scale %.3g): warp kernel max err %.3g, fast scorer max err %.3g (%.2g of scale)\n",
                 !have_tc ? "SKIP" : acc_ok ? "PASS" : "FAIL", scale, err_old, err_new, scale > 0 ? err_new / scale : 0.0);
     if (!have_tc) std::printf("fast scorer not available on this device: warp scorer %.3f ms, top-k %.3f ms (%.0f%% of the two)\n", t_old, t_tk2, 100.0 * t_tk2 / (t_old + t_tk2));
@@ -209,5 +222,5 @@ int main(int argc, char** argv) {
                 "mean %.2g max %.2g; selections identical %lld/%lld, cells differing %.4f%%\n", (long long) ctx,
                 (long long) nq, (long long) active, t_old, t_new, t_old / t_new, t_tk, sum_rel / std::max(1.0, n_rel),
                 max_rel, (long long) same_sel, (long long) nq, cells_all ? 100.0 * (double) cells_diff / (double) cells_all : 0.0);
-    return acc_ok && reg_same == nq ? 0 : 1;
+    return acc_ok && reg_same == nq && fast_same == nq ? 0 : 1;
 }

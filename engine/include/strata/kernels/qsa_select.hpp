@@ -93,6 +93,13 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 /// STRATA_TOPK_OLD=1: the same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
+/// sasasin (tests): qsa_block_topk's ids from the scores and given group maxima (gk[query * gstride + g]: the largest
+/// order key of blocks 8 g .. 8 g + 7 below the query's n_bid), as STRATA_TOPK_GMAX=1 takes them from the WMMA scorer.
+void qsa_block_topk_gmax_test(const float* scores, const uint32_t* gk, int64_t gstride, const int32_t* steps, int64_t nq,
+                              int64_t max_blocks, int64_t cap, int32_t* ids, void* stream);
+/// sasasin (tests): STRATA_TOPK_BATCH=4's paths so far: queries, from the group maxima, gathered on the second read, and
+/// counted and emitted from memory.
+void qsa_topk_two_stats(unsigned long long out[4]);
 
 /// The long-context decode select (the verifier's STRATA_SELECT_LONG=1 windows; CUDA builds with
 /// STRATA_EXPERIMENTAL_SM60, elsewhere the plain calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with
