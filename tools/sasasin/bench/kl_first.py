@@ -81,6 +81,8 @@ def compare(ref: str, labels: list[str]) -> None:
     a = [lsm(x) for x in load(ref)]
     for lab in labels:
         b = [lsm(y) for y in load(lab)]
+        if len(b) != len(a):   # a run without the startup request's dump: the files no longer pair up by prompt
+            print(f"WARNING: {ref} has {len(a)} dumps, {lab} {len(b)}: the pairs are shifted; run {lab} again")
         kls, same = [], 0
         for px, py in zip(a, b):
             kls.append(math.fsum(math.exp(p) * (p - q) for p, q in zip(px, py)))

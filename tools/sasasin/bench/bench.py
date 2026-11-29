@@ -237,7 +237,8 @@ def main() -> None:
     eng = re.search(r"engine started: (\S+)", boot)
     res = dict(label=a.label, base_k=a.base, env=env, largs=a.largs, at=time.strftime("%F %T"), engine=eng.group(1) if eng else "",
                chunk=(re.search(r"prompt chunk auto: (\d+)", boot) or [None, None])[1],
-               restarted="never finished on the GPU" in boot)
+               restarted="never finished on the GPU" in boot,
+               vram_free_mib=int((re.search(r"(\d+) MiB of VRAM free with everything loaded", boot) or [0, -1])[1]))
     greedy: list | None = [] if a.greedy else None
     if not a.no_decode:
         rows, prof = decode(greedy, a.profile)
@@ -260,7 +261,7 @@ def main() -> None:
     out = HERE / "results"
     out.mkdir(exist_ok=True)
     (out / f"{a.label}.json").write_text(json.dumps(res, ensure_ascii=False, indent=1))
-    print(json.dumps({k: res.get(k) for k in ("label", "engine", "chunk", "restarted", "dec_tps", "dec_ms_win", "dec_acc", "pf_tps", "pf_gemm")}))
+    print(json.dumps({k: res.get(k) for k in ("label", "engine", "chunk", "restarted", "vram_free_mib", "dec_tps", "dec_ms_win", "dec_acc", "pf_tps", "pf_gemm")}))
     if a.profile and "stages" in res:
         for k, v in res["stages"].items():
             print(f"  {k:40s} {v:7.3f}")

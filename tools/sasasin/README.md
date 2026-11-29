@@ -54,7 +54,7 @@
 
 ### prefill（ブランチ `sasasin-linux-x86_64-hip-rdna4-prefill`）
 
-prefill の変更は、出力が丸めの範囲で変わるので、どれも環境変数で有効にする opt-in です。既定の動きは変えていません。品質は first-token KL（`kl_first.py`）で、起動ごとの揺れの範囲に収まることを確かめています。
+prefill の変更は、出力がビットまで同じものだけを gfx12 の既定 ON にし（`STRATA_TOPK_BATCH=2` と `STRATA_HC_COMBFUSE=1`）、出力が丸めの範囲で変わるものは環境変数で有効にする opt-in にしています。判断の条件は `HANDOFF-prefill.md` の「既定 ON と opt-in の方針」にあります。品質は first-token KL（`kl_first.py`）で、起動ごとの揺れの範囲に収まることを確かめています。
 
 | スイッチ | 内容 | コミット |
 |---|---|---|
