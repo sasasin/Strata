@@ -71,6 +71,7 @@ prefill の変更は、出力がビットまで同じものだけを gfx12 の�
 | `STRATA_TOPK_BATCH=3`（gfx12 の既定） | `2` に加えて、書き出しも候補から行う（スコアを読む回数が 3 回。同点 128 ブロック・選ぶ 1024 ブロックを超えたら今の書き出し）。decode の窓でも使う。選ぶセルは同じ | `c4cc8e2b2` |
 | `STRATA_HC_COMBFUSE=2`（gfx12 の既定） | 足し合わせ込みの書き戻しを、1 トークン 1024 スレッドで 4 行同時に行う。出力は同じ | `c4cc8e2b2` |
 | `STRATA_PF_SKIPQ=1`（gfx12 の既定） | expert がすべて FP16 のカーネル（`STRATA_PF_F16=2`）に入る層で、int8 の活性値を作らない。入らない組が出たら止める guard 付き。出力は同じ | `c4cc8e2b2` |
+| `STRATA_PF_GEMM_SMALL=1` | dense の GEMM のうち、hipBLASLt がエンジンの中で負ける形（FP16 N 512／640 × K 2560、N 12288、BF16 N 512 × K 2560）だけを gfx12 の自前の WMMA カーネルにする。GEMM 全体で −21 ms、+0.3〜0.5%、KL 0.0009 | `75a70eac1` |
 | `STRATA_TOPK_SAMPLE=1` | 選択の top-k を、スコアを 1 回だけ読む版にする（CUDA 専用だったものを HIP でも使えるようにした）。選ぶセルは同じ。単体テストでは、文脈 328K で 0.61 → 0.45 ms、164K では変わらず。エンジンではまだ測っていない | `91db38b5b` |
 
 `build_engine.sh` は、`terminal/tools/hip` の hipBLASLt の調整表もエンジンと一緒に置くようにしました（`STRATA_HIPBLASLT_TABLE=on` で読む）。この PC の 18K prefill では速さは変わりませんでした。
