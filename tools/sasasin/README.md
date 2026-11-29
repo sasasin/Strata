@@ -63,6 +63,8 @@ prefill の変更は、出力が丸めの範囲で変わるので、どれも環
 | `STRATA_PF_DM16=1` | expert の down の出力を FP16 で書き、足し合わせも FP16 から読む（`STRATA_PF_F16=2` と一緒に使う） | 既存（gfx12 では `e99df362e` から有効） |
 | `STRATA_PA_FAST=1` | prompt の attention で q と p を FP16 1 つで持つ（行列演算が半分） | 既存 |
 | `STRATA_HC_INJFUSE=1` | hc の inject（4 列の GEMM）を、前の半分の書き戻しカーネルの中で計算する | `d305e6716` |
+| `STRATA_HC_COMBFUSE=1` | MoE の足し合わせ（`moe_combine16`）を hc の書き戻しカーネルに入れる。出力のビットは同じ | `c45262c92` |
+| `STRATA_PF_GEMM=1 STRATA_PF_GEMM_WIDE=2` | dense の FP16 GEMM のうち、自前の WMMA カーネルが hipBLASLt に勝つ形（N 12288 は新しい 128×256 版、N 1024 未満は 64×64 版）だけを自前の版にする | `c45262c92` |
 
 `build_engine.sh` は、`terminal/tools/hip` の hipBLASLt の調整表もエンジンと一緒に置くようにしました（`STRATA_HIPBLASLT_TABLE=on` で読む）。この PC の 18K prefill では速さは変わりませんでした。
 
@@ -126,6 +128,8 @@ prefill は、この組み合わせではまだ測っていません。
 | 上の 3 つ（`e99df362e`） | 3570〜3584 | +12.5% | 0.0095 |
 | 上の 3 つ + `STRATA_PA_FAST=1`（`11b30003c`） | 3614〜3659 | +15% | 0.0057 |
 | 上の 4 つ + `STRATA_HC_INJFUSE=1`（`d305e6716`） | 3667〜3688 | +17% | 0.0028 |
+| 上の 5 つ + `STRATA_HC_COMBFUSE=1` | 3699〜3702 | +17.5% | 0.0028 |
+| 上の 6 つ + `STRATA_PF_GEMM=1 STRATA_PF_GEMM_WIDE=2` | 3716〜3718 | +18% | 0.0046 |
 
 どの設定も、8 件のプロンプトで最上位のトークンは基準と同じでした。decode の 1 ウィンドウあたりの時間は、基準 25.13 / 25.41 ms、4 つ入り 25.03 / 25.24 ms で変わりません。
 
