@@ -54,7 +54,7 @@
 
 ### prefill（ブランチ `sasasin-linux-x86_64-hip-rdna4-prefill`）
 
-prefill の変更は、出力がビットまで同じものだけを gfx12 の既定 ON にし（`STRATA_TOPK_BATCH=2` と `STRATA_HC_COMBFUSE=1`）、出力が丸めの範囲で変わるものは環境変数で有効にする opt-in にしています。判断の条件は `HANDOFF-prefill.md` の「既定 ON と opt-in の方針」にあります。品質は first-token KL（`kl_first.py`）で、起動ごとの揺れの範囲に収まることを確かめています。
+prefill の変更は、出力がビットまで同じものだけを gfx12 の既定 ON にし（`STRATA_TOPK_BATCH=3`、`STRATA_HC_COMBFUSE=2`、`STRATA_PF_SKIPQ=1`）、出力が丸めの範囲で変わるものは環境変数で有効にする opt-in にしています。判断の条件は `HANDOFF-prefill.md` の「既定 ON と opt-in の方針」にあります。品質は first-token KL（`kl_first.py`）で、起動ごとの揺れの範囲に収まることを確かめています。
 
 | スイッチ | 内容 | コミット |
 |---|---|---|
@@ -68,6 +68,9 @@ prefill の変更は、出力がビットまで同じものだけを gfx12 の�
 | `STRATA_SELECT_TERMS=3` または `1` | QSA の選択のスコア計算（行列演算版、文脈 28,672 トークンから）で、1 回の積の WMMA を 6 回から 3 回か 1 回にする。長い文脈の上でだけ効く | `32067dbcd` |
 | `STRATA_SELECT_QT=2`（`STRATA_SELECT_TERMS=1` と一緒に使う） | 選択のスコア計算で、1 つの CTA が 32 クエリを持ち、積を転置して書き出しを連続にする。`TERMS=1` と同じ出力 | `91db38b5b` |
 | `STRATA_TOPK_BATCH=1` または `2` | 選択の top-k で、スコアを 8 個ずつまとめて読む。`2` は、さらに 3 回目の走査で候補を LDS に集め、4 回目の走査と数えを候補だけで済ませる（スコアを読む回数が 6 回から 4 回になる。prefill の呼び出しだけ）。選ぶセルは同じ | `91db38b5b`、`7d50efefc` |
+| `STRATA_TOPK_BATCH=3`（gfx12 の既定） | `2` に加えて、書き出しも候補から行う（スコアを読む回数が 3 回。同点 128 ブロック・選ぶ 1024 ブロックを超えたら今の書き出し）。decode の窓でも使う。選ぶセルは同じ | `c4cc8e2b2` |
+| `STRATA_HC_COMBFUSE=2`（gfx12 の既定） | 足し合わせ込みの書き戻しを、1 トークン 1024 スレッドで 4 行同時に行う。出力は同じ | `c4cc8e2b2` |
+| `STRATA_PF_SKIPQ=1`（gfx12 の既定） | expert がすべて FP16 のカーネル（`STRATA_PF_F16=2`）に入る層で、int8 の活性値を作らない。入らない組が出たら止める guard 付き。出力は同じ | `c4cc8e2b2` |
 | `STRATA_TOPK_SAMPLE=1` | 選択の top-k を、スコアを 1 回だけ読む版にする（CUDA 専用だったものを HIP でも使えるようにした）。選ぶセルは同じ。単体テストでは、文脈 328K で 0.61 → 0.45 ms、164K では変わらず。エンジンではまだ測っていない | `91db38b5b` |
 
 `build_engine.sh` は、`terminal/tools/hip` の hipBLASLt の調整表もエンジンと一緒に置くようにしました（`STRATA_HIPBLASLT_TABLE=on` で読む）。この PC の 18K prefill では速さは変わりませんでした。
@@ -85,7 +88,7 @@ Q38FN の現行モデルファイル、1M コンテキスト、VRAM リザーブ
 | `trace_decode.sh` | 動いているエンジンに rocprofv3 を取り付け、decode 1 件分のカーネルの時系列を取る（エンジンを `ROCP_TOOL_ATTACH=1` 付きで起動し、root の tmux セッション `srv` を使う） |
 | `ktrace.py`、`tracesum.py` | カーネルの時系列の集計 |
 | `trace_prefill.sh`、`pfsum.py` | 18K の prefill 1 件分のカーネルの時系列と、カーネル名ごとの集計 |
-| `kl_first.py` | 設定ごとにエンジンを起動し直し、同じ 7 つのプロンプトの最初のロジット（`STRATA_DUMP_FIRST_LOGITS`）を保存して、first-token KL と最上位の一致を比べる。`--base 128` で、各プロンプトを約 128K の文脈の上の新しいターンにする |
+| `kl_first.py` | 設定ごとにエンジンを起動し直し、同じ 7 つのプロンプトの最初のロジット（`STRATA_DUMP_FIRST_LOGITS`）を保存して、first-token KL と最上位の一致を比べる。`--base 128` で、各プロンプトを約 128K の文脈の上の新しいターンにする。そのとき GPU の expert のキャッシュの大きさを固定し、会話キャッシュを切る（キャッシュの大きさは起動ごとの空きメモリで変わり、それだけでビットが変わるため） |
 | `queue*.sh` | これまでの測定の手順 |
 
 比べるときに気をつけることは、次の 3 つです。
