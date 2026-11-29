@@ -8,6 +8,13 @@ then measures:
   draft acceptance come from the engine log ("N generated in X ms ..."). The summary uses runs 2-3 of each prompt.
 * prefill: N requests of an 18K-token prompt (prompt_18k.txt with a random 24-letter prefix, so no prefix cache), with
   the STRATA_PREFILL_TIMING phase line. The summary uses requests 3..N.
+* --base K (thousands of tokens, e.g. 128): the prefill requests are coding-agent turns on top of a long cached
+  context.  The conversation starts with [user: about K*1000 tokens of source code (engine/src/program/generate.cpp at
+  commit 5afb1205e), assistant: a short reply] and each request adds [user: the 18K prompt with a random prefix]; the
+  next request keeps that turn, adds a short assistant reply and a new 18K turn.  The server checkpoints at each
+  prompt's last turn boundary, so a request reuses the conversation up to the previous turn and reads about 18K: the
+  context grows by about 18K a request (one warm-up request first).  Each row records the context, reused and freshly
+  read tokens; tok/s is the fresh tokens over the read time.
 * --profile adds STRATA_DECODE_TIMING=1 STRATA_VERIFY_PROFILE=1 and prints the GPU stage table (ms per window,
   averaged over the decode runs). The profile stamps cost time: compare profiles with profiles, speed with speed.
 * --greedy saves the temperature-0 answers (token ids are not exposed, the text is) for a later compare.
@@ -15,7 +22,7 @@ then measures:
 The engine's first start after a new build has come up in the slow prefill state twice; --starts 2 restarts once
 before measuring.
 
-Usage: bench.py LABEL [--env K=V ...] [--prefill N] [--no-decode] [--profile] [--starts 2] [-- launch args]
+Usage: bench.py LABEL [--env K=V ...] [--prefill N] [--base K] [--no-decode] [--profile] [--starts 2] [-- launch args]
 Results: tools/sasasin/bench/results/LABEL.json (one JSON object) and a one-line summary on stdout.
 """
 from __future__ import annotations
@@ -46,8 +53,9 @@ PROMPTS = {
 }
 
 
-def ask(text: str, n: int, timeout: int = 900) -> dict:
-    body = json.dumps({"model": "x", "messages": [{"role": "user", "content": text}], "max_tokens": n,
+def ask(text, n: int, timeout: int = 1800) -> dict:
+    msgs = text if isinstance(text, list) else [{"role": "user", "content": text}]
+    body = json.dumps({"model": "x", "messages": msgs, "max_tokens": n,
                        "temperature": 0, "stream": False}).encode()
     for attempt in range(60):   # 503 while the engine is still loading or restarting (#267): wait and ask again
         req = urllib.request.Request(URL, data=body, headers={"Content-Type": "application/json"})
@@ -145,8 +153,30 @@ def timing_lines(text: str) -> list[str]:
     return [l.split("strata decode timing:", 1)[1].strip() for l in text.splitlines() if "strata decode timing:" in l]
 
 
-def prefill(n: int) -> list[dict]:
+BASE_COMMIT = "5afb1205e"
+CHARS_PER_TOKEN = 3.45   # generate.cpp with this tokenizer, measured (128K asked: 118K at 3.2; the row records the real count)
+
+
+def long_context(k: int) -> list[dict]:
+    src = subprocess.run(["git", "-C", str(HERE), "show", f"{BASE_COMMIT}:engine/src/program/generate.cpp"],
+                         capture_output=True, text=True, check=True).stdout
+    text = src[: int(k * 1000 * CHARS_PER_TOKEN)]
+    return [{"role": "user", "content": "Read this source file; I will ask about it next.\n\n" + text},
+            {"role": "assistant", "content": "I have read it. What would you like to know?"}]
+
+
+def prefill(n: int, base_k: int = 0) -> list[dict]:
     base = (HERE / "prompt_18k.txt").read_text()
+    hist = long_context(base_k) if base_k else None
+    def turn() -> dict:
+        return {"role": "user", "content": "".join(random.choices(string.ascii_lowercase, k=24)) + " " + base}
+    if hist:   # the warm-up: reads the long context and checkpoints at the last turn boundary
+        off = log_size()
+        hist.append(turn())
+        ask(hist, 1)
+        time.sleep(0.5)
+        m = re.findall(r"prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms", log_since(off))
+        print("warm-up:", m[-1] if m else "?", flush=True)
     hw = glob.glob("/sys/class/drm/card1/device/hwmon/hwmon*")
     pid = engine_pid()
     samples, stop = [], [False]
@@ -163,6 +193,9 @@ def prefill(n: int) -> list[dict]:
     rows = []
     for i in range(n):
         text = "".join(random.choices(string.ascii_lowercase, k=24)) + " " + base
+        if hist:
+            hist += [{"role": "assistant", "content": "Done. Next?"}, {"role": "user", "content": text}]
+            text = hist
         off, e0, t0 = log_size(), evicted_ms(pid), time.time()
         ask(text, 1)
         t1 = time.time()
@@ -170,11 +203,13 @@ def prefill(n: int) -> list[dict]:
         txt = log_since(off)
         g = re.search(r"gemm gate/up (\d+)", txt)
         tps = re.search(r"read in (\d+) ms \(([\d.]+) tok/s\)", txt)
+        ru = re.search(r"prompt (\d+) tokens = (\d+) reused \+ (\d+) read in", txt)
         phases = re.search(r"strata prefill timing: \d+ tokens, GPU timeline (\d+) ms.*?: (.*)", txt)
         clk = sorted(s[1] for s in samples if t0 <= s[0] <= t1 and s[1] > 900)
         rows.append(dict(i=i + 1, tps=float(tps.group(2)) if tps else -1, gemm=int(g.group(1)) if g else -1,
                          gpu_ms=int(phases.group(1)) if phases else -1, sclk=clk[len(clk) // 2] if clk else -1,
-                         evict_ms=evicted_ms(pid) - e0,
+                         evict_ms=evicted_ms(pid) - e0, ctx=int(ru.group(1)) if ru else -1,
+                         reused=int(ru.group(2)) if ru else -1, fresh=int(ru.group(3)) if ru else -1,
                          phases=dict((k.strip(), int(v)) for k, v in re.findall(r"([a-z+/:,. ]+?) (\d+) \(", phases.group(2))) if phases else {}))
         time.sleep(1.5)
     stop[0] = True
@@ -190,6 +225,7 @@ def main() -> None:
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--greedy", action="store_true")
     ap.add_argument("--starts", type=int, default=1)
+    ap.add_argument("--base", type=int, default=0, help="prefill on top of a cached context of about BASE thousand tokens")
     ap.add_argument("largs", nargs="*")
     a = ap.parse_args()
     env = dict(kv.split("=", 1) for kv in a.env)
@@ -199,7 +235,7 @@ def main() -> None:
     for _ in range(a.starts):
         boot = start(env, a.largs)
     eng = re.search(r"engine started: (\S+)", boot)
-    res = dict(label=a.label, env=env, largs=a.largs, at=time.strftime("%F %T"), engine=eng.group(1) if eng else "",
+    res = dict(label=a.label, base_k=a.base, env=env, largs=a.largs, at=time.strftime("%F %T"), engine=eng.group(1) if eng else "",
                chunk=(re.search(r"prompt chunk auto: (\d+)", boot) or [None, None])[1],
                restarted="never finished on the GPU" in boot)
     greedy: list | None = [] if a.greedy else None
@@ -214,7 +250,7 @@ def main() -> None:
             res["stages"] = gpu_stages(prof)
             res["timing"] = timing_lines(prof)
     if a.prefill:
-        rows = prefill(a.prefill)
+        rows = prefill(a.prefill, a.base)
         later = [r for r in rows if r["i"] > 2] or rows
         res["prefill"] = rows
         res["pf_tps"] = statistics.median(r["tps"] for r in later)

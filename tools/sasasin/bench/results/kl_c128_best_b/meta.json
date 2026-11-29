@@ -1,0 +1,19 @@
+{
+ "label": "c128_best_b",
+ "base_k": 128,
+ "env": {
+  "STRATA_HC_UPMIX": "1",
+  "STRATA_PF_F16": "2",
+  "STRATA_PF_DM16": "1",
+  "STRATA_PA_FAST": "1",
+  "STRATA_HC_INJFUSE": "1",
+  "STRATA_HC_COMBFUSE": "1",
+  "STRATA_PF_GEMM": "1",
+  "STRATA_PF_GEMM_WIDE": "2",
+  "STRATA_DUMP_FIRST_LOGITS": "/home/sasasin/src/github.com/Niko1221/Strata/tools/sasasin/bench/results/kl_c128_best_b/first",
+  "STRATA_GFX12_CHUNK": "16"
+ },
+ "largs": [],
+ "at": "2026-11-29 14:03:10",
+ "engine": "[strata] 2026-11-29 14:01:31 engine started: /home/sasasin/.local/share/strata/components/engine/0.1.70.20261129134502-linux-x86_64-hip-local/strata --serve --pack /home/sasasin/.local/share/strata/Strata-data/packs/unsloth-ud-iq2_xs --native /home/sasasin/.local/share/strata/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf --expert-profile /home/sasasin/.local/share/strata/components/control/0.1.70/data/expert-profile.bin --spec 4 --mtp /home/sasasin/.local/share/strata/Strata-data/mtp/rt --max-context 1048576 --rope-scaling yarn --rope-scale 4 --kv int8 --vision --prompt-cache-spread --adapt-async 0 --aux-cpus auto --conversation-spill-mib 0 --expert-cache auto --kv-resident 32768 --mmap-experts --pcie-frac 0 --prefill auto --resident-budget-gib 30 --spec-min-p 0 --vram-reserve-mib 5120 --conversation-cache-mib 15360"
+}
