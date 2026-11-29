@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace strata::kernels {
 namespace {
@@ -958,6 +959,16 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
     __shared__ int s_digit, s_above;
+    // sasasin (STRATA_TOPK_BATCH=2, mode bit 2): the blocks whose key's top 16 bits reach the threshold's (fixed by the
+    // second pass) are gathered into LDS on the third pass; the fourth pass and the count then read those instead of
+    // every score (4 reads of the scores instead of 6).  Too many candidates: the full passes, as before.  The same
+    // integer counts, the same threshold and budget, the same emit: the same ids.
+    constexpr int TG_CAP = 3072;
+    __shared__ uint32_t s_ck[TG_CAP];
+    __shared__ int32_t s_cb[TG_CAP];
+    __shared__ int s_nc;
+    const bool gather = (rle & 2) != 0;
+    bool use_c = false;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
@@ -977,7 +988,15 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
         __syncwarp();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        if (rle) {
+        if (gather && shift == 8 && t == 0) s_nc = 0;
+        if (gather && shift == 8) __syncthreads();
+        if (use_c) {   // the fourth pass over the gathered candidates
+            const int nc = s_nc;
+            for (int i = t; i < nc; i += TK_T) {
+                const uint32_t k = s_ck[i];
+                if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], weight(s_cb[i]));
+            }
+        } else if (rle) {
             // sasasin (opt-in STRATA_TOPK_BATCH=1): eight of a thread's keys loaded before any is counted, so eight
             // loads are in flight instead of one (each pass is latency-bound: ~40 dependent loads a thread).  The same
             // adds in another order: integer counts, the same ids.
@@ -997,6 +1016,10 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
                     if (w == 0) continue;
                     const uint32_t k = order_key(v[u]);
                     if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
+                    if (gather && shift == 8 && (k & 0xffff0000u) >= (prefix & 0xffff0000u)) {
+                        const int pos = atomicAdd(&s_nc, 1);
+                        if (pos < TG_CAP) { s_ck[pos] = k; s_cb[pos] = (int32_t) b; }
+                    }
                 }
             }
         } else
@@ -1025,12 +1048,25 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         __syncthreads();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
+        if (gather && shift == 8) use_c = s_nc <= TG_CAP;   // (s_nc is final: barriers since the third pass)
         __syncthreads();
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
     const int64_t w0 = (int64_t) warp * 32 * per;
     int gt = 0, eq = 0;
+    if (use_c) {   // the count from the candidates: every block with key >= thr is one of them
+        if (t < TK_T / 32) { s_gt[t] = 0; s_eq[t] = 0; }
+        __syncthreads();
+        const int nc = s_nc;
+        for (int i = t; i < nc; i += TK_T) {
+            const uint32_t k = s_ck[i];
+            const int64_t b = s_cb[i];
+            const int wb = (int) (b / (32 * per));
+            if (k > thr) atomicAdd(&s_gt[wb], weight(b));
+            else if (k == thr) atomicAdd(&s_eq[wb], weight(b));
+        }
+    } else {
     if (rle) {   // STRATA_TOPK_BATCH: the count's loads eight at a time as well
         constexpr int U = 8;
         const int64_t end = nb < w0 + 32 * per ? nb : w0 + 32 * per;
@@ -1063,6 +1099,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         eq += __shfl_xor_sync(0xffffffffu, eq, o);
     }
     if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
+    }
     __syncthreads();
     if (t == 0) {                                     // per warp: the selected cells and the tied cells before it
         int eb = 0, sb = 0;
@@ -3242,8 +3279,47 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
             block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
             block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         } else {
-            static const int rle_on = [] { const char* v = std::getenv("STRATA_TOPK_BATCH"); return v && v[0] == '1' ? 1 : 0; }();
-            block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids, rle_on);
+            static const int rle_on = [] { const char* v = std::getenv("STRATA_TOPK_BATCH"); return v && v[0] == '1' ? 1 : v && v[0] == '2' ? 3 : 0; }();
+            // the gathering (mode 2) only where the call has a block count (the prompt path; checked identical there with
+            // STRATA_TOPK_CHECK): in the captured decode windows it moved the first-token logits (KL 0.0014 at 128K)
+            const int mode = counted ? rle_on : (rle_on & 1);
+            block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids, mode);
+            // STRATA_TOPK_CHECK=N (diagnostic): on the first N calls, the reference kernel's ids for the same scores,
+            // compared on the host; the first differing query is reported
+            static int checks = [] { const char* v = std::getenv("STRATA_TOPK_CHECK"); return v ? std::atoi(v) : 0; }();
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (checks > 0) (void) cudaStreamIsCapturing((cudaStream_t) stream, &cap_st);
+            if (checks > 0 && cap_st == cudaStreamCaptureStatusNone) {   // (not inside a captured decode window)
+                --checks;
+                int32_t* ref = nullptr;
+                cudaMalloc(&ref, (size_t) (nq * cap) * 4);
+                qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ref, stream);
+                std::vector<int32_t> a((size_t) (nq * cap)), b(a.size());
+                std::vector<int32_t> hs((size_t) (nq * kStepCount));
+                cudaMemcpyAsync(a.data(), ref, a.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+                cudaMemcpyAsync(b.data(), ids, b.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+                cudaMemcpyAsync(hs.data(), steps, hs.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+                cudaStreamSynchronize((cudaStream_t) stream);
+                cudaFree(ref);
+                int64_t bad = 0, first = -1, at = -1;
+                for (int64_t q = 0; q < nq; ++q) {
+                    const int64_t nkv = hs[(size_t) (q * kStepCount + kStepNKv)], w = hs[(size_t) (q * kStepCount + kStepWidth)];
+                    const int64_t n = nkv <= w ? nkv : w;
+                    for (int64_t j = 0; j < n; ++j)
+                        if (a[(size_t) (q * cap + j)] != b[(size_t) (q * cap + j)]) {
+                            if (first < 0) { first = q; at = j; }
+                            ++bad;
+                            break;
+                        }
+                }
+                if (bad == 0) std::fprintf(stderr, "qsa topk check: %lld queries, reach %lld: identical\n", (long long) nq, (long long) reach);
+                else {
+                    const int32_t* st = hs.data() + first * kStepCount;
+                    std::fprintf(stderr, "qsa topk check: %lld queries, reach %lld: %lld DIFFER; first query %lld (n_kv %d, n_bid %d, width %d) at %lld: ref %d new %d\n",
+                                 (long long) nq, (long long) reach, (long long) bad, (long long) first, st[kStepNKv], st[kStepNBid],
+                                 st[kStepWidth], (long long) at, a[(size_t) (first * cap + at)], b[(size_t) (first * cap + at)]);
+                }
+            }
         }
     } else
     if (reach <= (int64_t) TK_T * TK_PER)
