@@ -40,4 +40,5 @@ for i in a b; do
   $B o1_c_plain$i $C --no-decode --prefill 3 --base 128 $L; show o1_c_plain$i
   $B o1_c_on$i $C $ON --no-decode --prefill 3 --base 128 $L; show o1_c_on$i
 done
+strata launch --stop --preset Q38FN > /dev/null 2>&1; sleep 3; strata components use 0.1.70.20261130135640 2>&1 | tail -1
 echo QUEUE_OPTIN1 DONE
