@@ -2323,12 +2323,26 @@ constexpr bool kNh12Compact = true;
 #else
 constexpr bool kNh12Compact = false;
 #endif
+// sasasin (gfx12, STRATA_NH12_CM, a build switch, 1 by default): native_h11p_kernel's LDS tiles chunk-major (see wp / bp there)
+#if !defined(STRATA_NH12_CM)
+#define STRATA_NH12_CM 1
+#endif
+constexpr bool kNhCM = kNh12Compact && STRATA_NH12_CM;
 __device__ __forceinline__ int nh_sw(int row, int chunk) {
     if constexpr (kNh12Compact) return chunk ^ ((row ^ (row >> 3)) & 7);
     else return chunk;
 }
 
-template <int WT, bool GU, bool D16 = false>
+// DYN (sasasin, gfx12): the blocks take their work items from a counter instead of a fixed stride.  With the stride, the
+// blocks' ends spread over the last ~30% of a launch (ATT, gate/up IQ2_S: the first wave out at 69% of the time, half at 88%);
+// the items and their outputs are the same.  The counters (gate/up, down: next and done) are the device's; one device's launches
+// run in order on its compute stream.  The decode between the two barriers of a stage is the block's critical path, so it runs
+// at a higher wave priority than the other blocks' products (STRATA_NH_PRIO, a build switch; 0 leaves it).
+__device__ unsigned g_nh_work[4];
+#ifndef STRATA_NH_PRIO
+#define STRATA_NH_PRIO 1
+#endif
+template <int WT, bool GU, bool D16 = false, bool DYN = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
@@ -2345,6 +2359,18 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     __shared__ __align__(32) _Float16 smem[(NW_ROWS + TP) * HL];
     _Float16(*wt)[HL] = reinterpret_cast<_Float16(*)[HL]>(smem);
     _Float16(*bt)[HL] = reinterpret_cast<_Float16(*)[HL]>(smem + NW_ROWS * HL);
+    // sasasin (gfx12, kNhCM): the tiles chunk-major - the 16-byte chunk c of row r at 16 (c rows + (r ^ 8 (c & 1))) bytes.  The 16
+    // lanes that read a chunk of 16 rows read 256 contiguous bytes, lanes 0-7 and 16-23 (chunks c and c + 1) the other halves of
+    // the banks, and a stage's 4 chunk steps are immediate offsets of one address (the XOR swizzle of the row-major tiles took
+    // ~20 VALU a stage for the read addresses).  The same values.  gate/up IQ2_S, 16384 tokens: 3.09 -> 2.88 ms a launch.
+    auto wp = [&](int r, int c) -> _Float16* {
+        if constexpr (kNhCM) return smem + (c * NW_ROWS + (r ^ (8 * (c & 1)))) * 8;
+        else return &wt[r][8 * nh_sw(r, c)];
+    };
+    auto bp = [&](int r, int c) -> _Float16* {
+        if constexpr (kNhCM) return smem + NW_ROWS * HL + (c * TP + (r ^ (8 * (c & 1)))) * 8;
+        else return &bt[r][8 * nh_sw(r, c)];
+    };
     constexpr bool BG = kNh12Compact && STRATA_NH_HGRID && (WT == T_IQ2_XS || WT == T_IQ2_S);
     constexpr bool HG = STRATA_NH_HGRID && grid_bytes(WT) > 0 && !BG;
     __shared__ __align__(16) uint8_t sgrid[HG ? 2 * GB : GB];
@@ -2404,11 +2430,14 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_fp4[k] << (8 * (k & 3));
     }
     nw_barrier();
-    const int ur = tid >> 1, uj = tid & 1;
+    // the thread's weight / activation row and its half (kNhCM: lanes 16-31 take the other 8 rows of the 16, so that a store's
+    // lanes 0-7 and 16-23 meet the other halves of the banks)
+    const int ur = kNhCM ? 16 * wave + ((lane & 15) ^ (8 * (lane >> 4))) : tid >> 1, uj = kNhCM ? lane >> 4 : tid & 1;
     const int nwork = spp[ne] * NFB;
     constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0;
     constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
-    for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
+    __shared__ int s_next;
+    for (int w = blockIdx.x; w < nwork;) {
         const int p = w / NFB, fb = w % NFB;
         int lo = 0, hi2 = ne - 1;
         while (lo < hi2) {
@@ -2458,7 +2487,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 nh_put_fast<WT, SS, BG>(raw, sgrid, ssign, hw);
 #pragma unroll
                 for (int k = 0; k < 4; ++k)
-                    *reinterpret_cast<uint4*>(&wt[ur][8 * nh_sw(ur, 4 * uj + k)]) = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+                    *reinterpret_cast<uint4*>(wp(ur, 4 * uj + k)) = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
                 return;
             }
             uint32_t q[8];
@@ -2482,7 +2511,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             }
 #pragma unroll
             for (int k = 0; k < 4; ++k)
-                *reinterpret_cast<uint4*>(&wt[ur][8 * nh_sw(ur, 4 * uj + k)]) = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+                *reinterpret_cast<uint4*>(wp(ur, 4 * uj + k)) = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
         };
         nw_barrier();
         if (tid < TP) {
@@ -2495,10 +2524,10 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         const uint4* bsrc = reinterpret_cast<const uint4*>(act + (size_t) srow[ur] * KD + 32 * uj);
         uint4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
         auto bstore = [&]() {   // this thread's 32 activations of the stage (4 chunks of 16 bytes), at their swizzled places
-            *reinterpret_cast<uint4*>(&bt[ur][8 * nh_sw(ur, 4 * uj)]) = b0;
-            *reinterpret_cast<uint4*>(&bt[ur][8 * nh_sw(ur, 4 * uj + 1)]) = b1;
-            *reinterpret_cast<uint4*>(&bt[ur][8 * nh_sw(ur, 4 * uj + 2)]) = b2;
-            *reinterpret_cast<uint4*>(&bt[ur][8 * nh_sw(ur, 4 * uj + 3)]) = b3;
+            *reinterpret_cast<uint4*>(bp(ur, 4 * uj)) = b0;
+            *reinterpret_cast<uint4*>(bp(ur, 4 * uj + 1)) = b1;
+            *reinterpret_cast<uint4*>(bp(ur, 4 * uj + 2)) = b2;
+            *reinterpret_cast<uint4*>(bp(ur, 4 * uj + 3)) = b3;
         };
         put(raw);
         bstore();
@@ -2524,8 +2553,8 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 for (int q = 0; q < 4; ++q) {
 #if STRATA_NAT_W12
                     const int kc = 2 * q + hi;   // the lane's 16-byte chunk of the row (k 16 q + 8 hi ..)
-                    auto ldb = [&](int r) { return nh_ld8(&bt[r][8 * nh_sw(r, kc)]); };
-                    auto lda = [&](int r) { return nh_ld8(&wt[r][8 * nh_sw(r, kc)]); };
+                    auto ldb = [&](int r) { return nh_ld8(bp(r, kc)); };
+                    auto lda = [&](int r) { return nh_ld8(wp(r, kc)); };
                     const nh_h8 B0 = ldb(64 * wn + l16), B1 = ldb(64 * wn + 16 + l16);
                     const nh_h8 B2 = ldb(64 * wn + 32 + l16), B3 = ldb(64 * wn + 48 + l16);
                     const nh_h8 A0 = lda(32 * wm + l16), A1 = lda(32 * wm + 16 + l16);
@@ -2545,14 +2574,23 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                     acc[1][3] = nh_wmma(A1, B3, acc[1][3]);
 #undef nh_wmma
                 }
+#if STRATA_NAT_W12
+                if constexpr (kNhCM) {   // (a chunk's 6 reads, then its 8 products: the compiler put all 24 reads first)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        __builtin_amdgcn_sched_group_barrier(0x100, 6, 0);
+                        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+                    }
+                }
+#endif
 #if STRATA_NH_COLSKIP
                 } else {
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
 #if STRATA_NAT_W12
                         const int kc = 2 * q + hi;
-                        const nh_h8 A0 = nh_ld8(&wt[32 * wm + l16][8 * nh_sw(32 * wm + l16, kc)]);
-                        const nh_h8 A1 = nh_ld8(&wt[32 * wm + 16 + l16][8 * nh_sw(32 * wm + 16 + l16, kc)]);
+                        const nh_h8 A0 = nh_ld8(wp(32 * wm + l16, kc));
+                        const nh_h8 A1 = nh_ld8(wp(32 * wm + 16 + l16, kc));
 #else
                         const nh_h16 A0 = nh_ld(&wt[32 * wm + l16][16 * q]), A1 = nh_ld(&wt[32 * wm + 16 + l16][16 * q]);
 #endif
@@ -2561,7 +2599,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                             if (nt < ncol) {
 #if STRATA_NAT_W12
                                 const int rn = 64 * wn + 16 * nt + l16;
-                                const nh_h8 Bn = nh_ld8(&bt[rn][8 * nh_sw(rn, kc)]);
+                                const nh_h8 Bn = nh_ld8(bp(rn, kc));
                                 acc[0][nt] = nh_wmma12(A0, Bn, acc[0][nt]);
                                 acc[1][nt] = nh_wmma12(A1, Bn, acc[1][nt]);
 #else
@@ -2576,6 +2614,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #endif
             }
             if (s + 1 < NS) {
+                if constexpr (DYN && STRATA_NH_PRIO > 0) __builtin_amdgcn_s_setprio(STRATA_NH_PRIO);
                 nw_barrier();
                 put(raw);
                 bstore();
@@ -2583,6 +2622,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                     load_raw(s + 2, raw);
                     b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
                 }
+                if constexpr (DYN && STRATA_NH_PRIO > 0) __builtin_amdgcn_s_setprio(0);
             }
         }
         if constexpr (GU) {
@@ -2689,6 +2729,20 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                     }
             }
         }
+        if constexpr (DYN) {   // the next item from the counter (items 0 .. gridDim.x - 1 are the blocks' first)
+            if (tid == 0) s_next = (int) gridDim.x + (int) atomicAdd(&g_nh_work[GU ? 0 : 1], 1u);
+            nw_barrier();
+            w = s_next;
+        } else {
+            w += gridDim.x;
+        }
+    }
+    if constexpr (DYN) {   // the last block out resets the counters for the next launch (every block's last take is done by then)
+        if (tid == 0 && atomicAdd(&g_nh_work[GU ? 2 : 3], 1u) == gridDim.x - 1) {
+            g_nh_work[GU ? 0 : 1] = 0;
+            g_nh_work[GU ? 2 : 3] = 0;
+            __threadfence();
+        }
     }
 #else
     (void) b; (void) geo; (void) tb; (void) act; (void) src; (void) out; (void) dm;
@@ -2696,11 +2750,11 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #endif
 }
 
-template <int T, bool GU, bool D16 = false>
+template <int T, bool GU, bool D16 = false, bool DYN = false>
 int nh_blocks_wgp() {
     static const int v = [] {
         hipFuncAttributes fa{};
-        if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16>)) != hipSuccess || fa.numRegs <= 0) {
+        if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, DYN>)) != hipSuccess || fa.numRegs <= 0) {
             (void) hipGetLastError();
             return 2;
         }
@@ -3967,7 +4021,13 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             _Float16* h16 = (_Float16*) ha;
             const bool d16_h = g_dm16_want;
             g_dm16_used = d16_h;
-#define STRATA_NH_GU(T) native_h11p_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr)
+            // sasasin (gfx12): the work items from a counter (native_h11p_kernel's DYN; STRATA_NH_DYN=0 keeps the fixed stride)
+            static const bool dyn = [] { const char* v = std::getenv("STRATA_NH_DYN"); return v == nullptr || v[0] != '0'; }();
+            const bool nh_dyn = dyn && d.w12;
+#define STRATA_NH_GU(T) do { \
+    if (nh_dyn) native_h11p_kernel<T, true, false, true><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh_blocks_wgp<T, true, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    else native_h11p_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+} while (0)
             switch (g.gu_type) {
                 case T_IQ2_XXS: STRATA_NH_GU(T_IQ2_XXS); break;
                 case T_IQ2_XS: STRATA_NH_GU(T_IQ2_XS); break;
@@ -3982,7 +4042,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             }
 #undef STRATA_NH_GU
 #define STRATA_NH_D(T) do { \
-    if (d16_h) native_h11p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    if (nh_dyn && d16_h) native_h11p_kernel<T, false, true, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    else if (nh_dyn) native_h11p_kernel<T, false, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    else if (d16_h) native_h11p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
     else native_h11p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
 } while (0)
             if (g.d_type == T_Q2_0) STRATA_NH_D(T_Q2_0);
