@@ -75,6 +75,7 @@ prefill の変更は、出力がビットまで同じものだけを gfx12 の�
 | `STRATA_PF_SKIPQ=1`（gfx12 の既定） | expert がすべて FP16 のカーネル（`STRATA_PF_F16=2`）に入る層で、int8 の活性値を作らない。入らない組が出たら止める guard 付き。出力は同じ | `c4cc8e2b2` |
 | `STRATA_PF_GEMM_SMALL=1` | dense の GEMM のうち、hipBLASLt がエンジンの中で負ける形（FP16 N 512／640 × K 2560、N 12288、BF16 N 512 × K 2560）だけを gfx12 の自前の WMMA カーネルにする。GEMM 全体で −21 ms、+0.3〜0.5%、KL 0.0009 | `75a70eac1` |
 | `STRATA_TOPK_SAMPLE=1` | 選択の top-k を、スコアを 1 回だけ読む版にする（CUDA 専用だったものを HIP でも使えるようにした）。選ぶセルは同じ。単体テストでは、文脈 328K で 0.61 → 0.45 ms、164K では変わらず。エンジンではまだ測っていない | `91db38b5b` |
+| `STRATA_NH_DYN=0`（gfx12 の既定は 1） | `STRATA_PF_F16=2` の expert のカーネル（`native_h11p_kernel`）で、LDS を塊ごとの並びにし（ビルドの `STRATA_NH12_CM`）、ブロックが仕事をカウンタから取る。`0` で固定の割り当てに戻す。単体テストの gate/up 3.09 → 2.68 ms、down 1.42 → 1.29 ms、18K（opt-in の 7 つ）3762 → 3806 tok/s。出力は同じ | `87f3fe9e0` |
 
 `build_engine.sh` は、`terminal/tools/hip` の hipBLASLt の調整表もエンジンと一緒に置くようにしました（`STRATA_HIPBLASLT_TABLE=on` で読む）。この PC の 18K prefill では速さは変わりませんでした。
 
