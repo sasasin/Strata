@@ -65,6 +65,21 @@ int main() {
     put("STRATA_GFX12_DEFAULTS", "0");
     apply_arch_defaults("gfx1201", false);
     CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") == nullptr);
+    // STRATA_SASASIN_OPTIN=1: off unless set, gfx12 only, the user's own value wins
+    unset("STRATA_SASASIN_OPTIN"); unset("STRATA_PF_F16"); unset("STRATA_PA_FAST");
+    CHECK(gfx12_sasasin_optin_env("gfx1201").empty());
+    put("STRATA_SASASIN_OPTIN", "1");
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_F16", "2"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_SELECT_QT", "2"));
+    CHECK(gfx12_sasasin_optin_env("gfx1100").empty());
+    put("STRATA_PA_FAST", "0");
+    apply_arch_defaults("gfx1201", false);
+    CHECK(std::string(std::getenv("STRATA_PF_F16")) == "2");
+    CHECK(std::string(std::getenv("STRATA_PA_FAST")) == "0");
+    unset("STRATA_SASASIN_OPTIN");
+    for (const auto& kv : gfx12_sasasin_optin_env("gfx1201")) unset(kv.first.c_str());
+    for (const char* k : {"STRATA_HC_UPMIX", "STRATA_PF_F16", "STRATA_PF_DM16", "STRATA_PA_FAST", "STRATA_HC_INJFUSE", "STRATA_PF_GEMM",
+                          "STRATA_PF_GEMM_WIDE", "STRATA_PF_GEMM_SMALL", "STRATA_SELECT_TERMS", "STRATA_SELECT_QT", "STRATA_VERIFY_DEVICE_HITS"}) unset(k);
     // the value-changing default (separate commit): gfx12 only, the same off switches, and the user's own setting wins
     unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
     CHECK(has(gfx12_value_changing_env("gfx1201", false), "STRATA_SELECT_WMMA", "1"));

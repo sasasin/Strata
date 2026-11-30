@@ -370,6 +370,19 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
             std::fprintf(stderr, "\n");
         }
     }
+    {   // STRATA_SASASIN_OPTIN=1: the everyday opt-in set (gfx12_extra.hpp); off unless set
+        std::vector<std::string> opt;
+        for (const auto& kv : gfx12_sasasin_optin_env(gcn_arch)) {
+            if (std::getenv(kv.first.c_str()) != nullptr) continue;
+            set_default(kv);
+            opt.push_back(kv.first + "=" + kv.second);
+        }
+        if (!opt.empty()) {
+            std::fprintf(stderr, "strata: gfx12 (RDNA4): STRATA_SASASIN_OPTIN=1 turns on (a switch you set is kept): ");
+            for (size_t i = 0; i < opt.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", opt[i].c_str() + 7);
+            std::fprintf(stderr, "\n");
+        }
+    }
     {   // gfx12 defaults that change the answers (gfx12_extra.hpp): the matrix-core QSA scorer from 28,672 tokens; its own line
         const auto vc = gfx12_value_changing_env(gcn_arch);
         bool any = false, kq = false;
