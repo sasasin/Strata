@@ -93,6 +93,25 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     return gfx12_exact_extra_env(gcn_arch, strata::qwen_defaults_026());
 }
 
+/// STRATA_SASASIN_OPTIN=1 (sasasin, 2026-11-30; off unless set): the everyday set of opt-ins whose first-token KL against
+/// the plain engine stays within tools/sasasin/README.md's bound (128K: <= 0.002 and top-1 8/8; an empty conversation:
+/// within the 0.0072 a restart moves it).  They change the rounding, so the set is never a default.  gfx12 only, and a
+/// variable the user sets is kept (NAME=0 drops one).  STRATA_VERIFY_DEVICE_HITS=1 also gives pcie_frac 0 when no
+/// --pcie-frac is passed (generate.cpp).  The combined measurements are in tools/sasasin/README.md.
+inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(const char* gcn_arch) {
+    std::vector<std::pair<std::string, std::string>> t;
+    if (!strata::kernels::gfx_arch_is_gfx12(gcn_arch)) return t;
+    const char* on = std::getenv("STRATA_SASASIN_OPTIN");
+    if (on == nullptr || on[0] != '1') return t;
+    for (const char* k : {"STRATA_HC_UPMIX", "STRATA_PF_DM16", "STRATA_PA_FAST", "STRATA_HC_INJFUSE", "STRATA_PF_GEMM",
+                          "STRATA_PF_GEMM_SMALL", "STRATA_SELECT_TERMS", "STRATA_VERIFY_DEVICE_HITS"})
+        t.push_back({k, "1"});
+    t.push_back({"STRATA_PF_F16", "2"});
+    t.push_back({"STRATA_PF_GEMM_WIDE", "2"});
+    t.push_back({"STRATA_SELECT_QT", "2"});
+    return t;
+}
+
 /// The value-changing defaults of gfx12 (see above).  `defaults026`: STRATA_DEFAULTS=026.
 inline std::vector<std::pair<std::string, std::string>> gfx12_value_changing_env(const char* gcn_arch, bool defaults026) {
     std::vector<std::pair<std::string, std::string>> t;
