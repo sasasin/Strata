@@ -96,10 +96,30 @@ opt-in の条件:
 - **測定の基準も一式付き:** `bench.py` と `kl_first.py` の比較元は、一式を付けた起動にそろえます。decode の窓の時間とメモリも一式付きで測ります。
 - **手を入れる場所:** 一式を付けると通らなくなる経路（int8 の expert カーネル `native_w11_kernel` など）は、もう詰めません。FP16 の経路（`native_h11p_kernel`、PCIe 転送との重なり）と、長い文脈の QSA の選択・attention を主に見ます。
 
-まだできていないこと:
+一式は `STRATA_SASASIN_OPTIN=1` の 1 つで入ります（2026-11-30、`gfx12_extra.hpp` の `gfx12_sasasin_optin_env`）。gfx12 だけで動き、利用者が設定した値は上書きしません（`NAME=0` で 1 つだけ外せます）。丸めが変わるので、既定にはしません。中身は次のとおりです。
 
-- 一式を 1 つのスイッチで入れる枠（`gfx12_exact_extra_env` と同じ形）は、まだ作っていません。それまでは、`--env` で 1 つずつ並べます。
-- 今の一式（下の prefill の表の opt-in と、decode の `--pcie-frac 0` など）を組み合わせて、Strata オリジナルと比べた KL と、decode を含めた測定は、まだ取り直していません。最後に測った組み合わせは「上の 6 つ + `STRATA_PF_GEMM=1 STRATA_PF_GEMM_WIDE=2`」の空の会話の KL 0.0046 で、そのあと既定と一式の中身が変わっています。
+- prefill: `STRATA_HC_UPMIX=1 STRATA_PF_F16=2 STRATA_PF_DM16=1 STRATA_PA_FAST=1 STRATA_HC_INJFUSE=1 STRATA_PF_GEMM=1 STRATA_PF_GEMM_WIDE=2 STRATA_PF_GEMM_SMALL=1`
+- 長い文脈: `STRATA_SELECT_TERMS=1 STRATA_SELECT_QT=2`
+- decode: `STRATA_VERIFY_DEVICE_HITS=1`（`--pcie-frac` を渡さないときは `pcie_frac 0` も兼ねる）
+
+起動引数で入れる `--pcie-frac 0 --adapt-async 0 --spec-min-p 0` は、Q38FN の preset に入れたままにします（下の測定では、スイッチなしの側にも付いています）。first-token KL は prefill の出力だけを見るので、decode の窓の中の丸めの違い（`STRATA_VERIFY_DEVICE_HITS=1` など）はこの KL では測れていません。
+
+組み合わせの測定（`bench/queue_optin1.sh`、エンジン `0.1.70.20261130231022`、Q38FN の preset、スイッチなしと交互）:
+
+| 項目 | スイッチなし | `STRATA_SASASIN_OPTIN=1` |
+|---|---:|---:|
+| first-token KL（128K の上、スイッチなしとの平均 / 最大） | | 0.00187 / 0.0059、最上位 8/8 |
+| first-token KL（空の会話） | 0.00013（起動し直し） | 0.0068 / 0.032、最上位 8/8 |
+| 空の会話の 18K（tok/s） | 2640〜2660 / 2526〜2538 | 3754〜3768 / 3737〜3770 |
+| 128K の上の 18K（163K / 181K / 199K、tok/s） | 2875 / 2847 / 2800、2857 / 2271 / 2244 | 3585 / 3554（1 回目の初回 3248）、3619 / 3603 / 3556 |
+| 選択の時間（163K / 199K） | 680 / 829 ms | 340 / 411 ms |
+| decode（ms/窓） | 25.83 / 25.09 | 25.85 / 25.21 |
+| VRAM の空き | 5258 MiB | 5256 MiB |
+| システム RAM の使用（`free`） | 55824 / 54299 MiB | 55699 / 55632 MiB |
+
+どちらも基準内（128K の上 0.002 以下で 8/8、空の会話 0.0072 以下）なので、外したものはありません。`STRATA_PF_GEMM_SMALL=0` で外した一式は、128K の上 0.00199、空の会話 0.0098 で、KL は下がらなかったので、一式に残しました。128K の上は 0.00187 で、基準の 0.002 にほぼ届いています。次に丸めの変わる変更を足すときは、ここが先に超えます。
+
+この回のスイッチなしの空の会話の 18K は、expert の gate/up が 2.7〜3.1 秒の遅い状態（sclk 2800 MHz 台）に入っていて、前の基準（3146〜3181）より遅く出ています。速さの差は、128K の上の速い回（2875 → 3619、+26%）で見てください。`STRATA_VERIFY_DEVICE_HITS` は起動ログの「turns on」に出ませんでした。たぶん、launch がすでに環境に入れていて、上書きしなかったためです（未確認）。
 
 ## 変更点
 
