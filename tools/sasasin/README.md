@@ -351,5 +351,6 @@ decode は「カーネルの数が多すぎる」のが問題でしたが、pref
 | HIP の環境変数（`HIP_FORCE_DEV_KERNARG`、`DEBUG_HIP_GRAPH_*` など） | カーネル 1 個あたりの時間は変わらない |
 | `STRATA_MEGAKERNEL` | z の重みが Q8_0 のモデル向けで、このモデル（Q6_K）では使われない。和の取り方も普通のカーネルと違う |
 | `--spec 5` | 遅くなった |
+| `ROC_ACTIVE_WAIT_TIMEOUT=1000`、`HIPBLASLT_TUNING_USER_MAX_WORKSPACE=268435456`（1 つずつと両方） | `0.1.70.20261201002108`、一式付きの Q38FN で 4 通りを交互に測定（`bench/queue_env1.sh`）。空の会話の 18K は速い回でどれも 3795〜3810 tok/s、decode は 25.0〜25.5 ms/窓、128K の上の 18K は 3575〜3648 tok/s で、差はどれも 0.2% 以内。VRAM の空きも同じ。128K の上の最初のロジットは、両方入れても 8/8 がバイト単位で同じ。遅い状態（sclk 2900 MHz 台）は設定に関係なく出た |
 
 gfx1201 では、CLR がすべての dispatch にシステム範囲の acquire を付けています（ROCm の `rocvirtual.cpp`、SWDEV-548770）。カーネルの起動を重くしている一因かもしれませんが、正しさのための対策とされているので、触っていません。
