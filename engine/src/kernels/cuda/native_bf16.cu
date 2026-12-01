@@ -141,15 +141,17 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
 // the same kernel for up to 8 activation rows - the weight row is read ONCE and every
 // token keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same warp
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
-template <int BLOCK_SIZE, int NT, bool EXACT_T = true, bool GRID_T = false>
-__global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
-                                          float* y_, int64_t ldy, int n_in, int n_tok, int fast) {
+// sasasin-rdna4: the kernel's body as a device function of the row it reads and the column it writes (the kernel below
+// calls it with its block's row; the _aux kernel adds one block for one more matrix's row, e.g. the shared expert's gate
+// riding in the router's launch: the same code per output, so each output is bitwise its own launch's)
+template <int BLOCK_SIZE, int NT, bool EXACT_T, bool GRID_T = false>
+__device__ __forceinline__ void bf16_f32_mmvf_multi_body(const float* x_, int64_t ldx, const uint16_t* __restrict__ row,
+                                                         float* y_, int64_t ldy, int col, int n_in, int n_tok, int fast) {
     const int token0 = GRID_T ? (int) blockIdx.y * NT : 0;
     const float* STRATA_PDL_RESTRICT x = x_ + (int64_t) token0 * ldx;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     float* STRATA_PDL_RESTRICT y = y_ + (int64_t) token0 * ldy;
     if constexpr (GRID_T) n_tok = min(NT, n_tok - token0);
     const int t = threadIdx.x;
-    const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     __shared__ float partials[NT][32];
     if (t < 32) {
@@ -233,7 +235,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
                         acc2 = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc2);
                         acc2 = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc2);
                     }
-                    mmvf_chk_note(acc[k], acc2, (int) blockIdx.x, t, n_in);
+                    mmvf_chk_note(acc[k], acc2, col, t, n_in);
                 }
             }
         }
@@ -271,7 +273,24 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
     if (t == 0)
 #pragma unroll
         for (int k = 0; k < NT; ++k)
-            if (EXACT_T || k < n_tok) y[(size_t) k * ldy + blockIdx.x] = acc[k];
+            if (EXACT_T || k < n_tok) y[(size_t) k * ldy + col] = acc[k];
+}
+
+template <int BLOCK_SIZE, int NT, bool EXACT_T = true, bool GRID_T = false>
+__global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
+                                          float* y_, int64_t ldy, int n_in, int n_tok, int fast) {
+    bf16_f32_mmvf_multi_body<BLOCK_SIZE, NT, EXACT_T, GRID_T>(x_, ldx, w + (size_t) blockIdx.x * n_in, y_, ldy, (int) blockIdx.x, n_in,
+                                                      n_tok, fast);
+}
+template <int BLOCK_SIZE, int NT>
+__global__ void bf16_f32_mmvf_multi_aux_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
+                                              float* y_, int64_t ldy, int n_in, int n_tok, int fast, int n_out,
+                                              const uint16_t* __restrict__ w_aux, float* y_aux, int64_t ldy_aux) {
+    if ((int) blockIdx.x < n_out)
+        bf16_f32_mmvf_multi_body<BLOCK_SIZE, NT, true>(x_, ldx, w + (size_t) blockIdx.x * n_in, y_, ldy, (int) blockIdx.x, n_in,
+                                                       n_tok, fast);
+    else
+        bf16_f32_mmvf_multi_body<BLOCK_SIZE, NT, true>(x_, ldx, w_aux, y_aux, ldy_aux, 0, n_in, n_tok, fast);
 }
 
 // S25 (STRATA_MMVF_ROWS=1): RPB output rows per block. Each block read its row's weights once but all T activation
@@ -1147,6 +1166,37 @@ static bool bf16_tc_enabled() {
     }
     return st > 0;
 #endif
+}
+
+// sasasin-rdna4: bf16_gemv_fp32_mmvf_multi of w (n_out rows) plus one more block for row 0 of w_aux into y_aux[k * ldy_aux],
+// where both calls would take bf16_f32_mmvf_multi_kernel<N, n_tok, true> (no STRATA_MMVF_ROWS, 2..6 tokens): each output is
+// computed by the same code as in its own launch, so bitwise the two launches.  false: nothing launched.
+bool bf16_gemv_fp32_mmvf_multi_aux1(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in,
+                                    int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux, int64_t ldy_aux, void* stream) {
+    static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
+    if (rows || n_tok < 2 || n_tok > 6 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || n_out <= 0 || x == nullptr ||
+        w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
+        n_in > std::numeric_limits<int>::max() || n_out >= std::numeric_limits<int>::max())
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int ni = (int) n_in, no = (int) n_out;
+#define STRATA_MMVF_A(N) case N: \
+    switch (n_tok) { \
+        case 2: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 2>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
+        case 3: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 3>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
+        case 4: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 4>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
+        case 5: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 5>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
+        default: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 6>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
+    } break
+    switch (mmvf_block_size(n_in)) {
+        STRATA_MMVF_A(32); STRATA_MMVF_A(64); STRATA_MMVF_A(96); STRATA_MMVF_A(128);
+        STRATA_MMVF_A(160); STRATA_MMVF_A(192); STRATA_MMVF_A(224); STRATA_MMVF_A(256);
+    }
+#undef STRATA_MMVF_A
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_aux1 launch: ") + cudaGetErrorString(result));
+    return true;
 }
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,

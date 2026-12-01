@@ -3726,9 +3726,16 @@ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 template<int NCOLS>
 void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
-                      cudaStream_t s) {
+                      cudaStream_t s, bool rows2 = false) {
     using F = SmallTraits<Q80Block, 8>;
     const dim3 threads(WARP, WARPS);
+    if (rows2) {   // sasasin-rdna4: launch_multi_n's two-row kernel, w2's blocks after w1's (n_out even)
+        if (s26_tsum_on())
+            native_mmvq_multi_kernel<F, NCOLS, WARPS, 2, true, true><<<unsigned(n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+        else
+            native_mmvq_multi_kernel<F, NCOLS, WARPS, 2, false, true><<<unsigned(n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+        return;
+    }
     if (s26_tsum_on())
         native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
     else
@@ -3744,18 +3751,29 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         return false;
     const auto& reg = q8_packed_registry();
     if (reg.count(w1) || reg.count(w2)) return false;
+    // which kernel each single call takes (launch_multi_n): the B6 rows (none here), one row a block, else two
+    if (b6_rows_mode() > 0) return false;
+    static const bool rows1_env = [] {
+        const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const bool one_row = rows1_env || q8_0_rows1<F>(n_in, n_out);
+    // sasasin-rdna4 STRATA_SASASIN_PAIR2 (on unless =0): the pair also where the calls take the two-row kernel
+    static const bool pair2 = [] { const char* v = std::getenv("STRATA_SASASIN_PAIR2"); return v == nullptr || v[0] != '0'; }();
+    const bool rows2 = !one_row;
+    if (rows2 && (!pair2 || (n_out & 1) != 0 || ncols >= 8)) return false;   // (8 columns: native_q8_0_mmvq may take the RDNA WMMA kernel)
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ncols) {
-        case 2: q8_0_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 3: q8_0_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 4: q8_0_pair_launch<4>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 5: q8_0_pair_launch<5>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 6: q8_0_pair_launch<6>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 7: q8_0_pair_launch<7>(a, b, x, y1, y2, n_in, n_out, s); break;
-        default: q8_0_pair_launch<8>(a, b, x, y1, y2, n_in, n_out, s); break;
+        case 2: q8_0_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s, rows2); break;
+        case 3: q8_0_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s, rows2); break;
+        case 4: q8_0_pair_launch<4>(a, b, x, y1, y2, n_in, n_out, s, rows2); break;
+        case 5: q8_0_pair_launch<5>(a, b, x, y1, y2, n_in, n_out, s, rows2); break;
+        case 6: q8_0_pair_launch<6>(a, b, x, y1, y2, n_in, n_out, s, rows2); break;
+        case 7: q8_0_pair_launch<7>(a, b, x, y1, y2, n_in, n_out, s, rows2); break;
+        default: q8_0_pair_launch<8>(a, b, x, y1, y2, n_in, n_out, s, rows2); break;
     }
     launch_check();
     return true;

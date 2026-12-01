@@ -421,7 +421,14 @@ __global__ void route_plan_publish(const float* __restrict__ logits, int32_t* __
             if (res == nullptr || id < 0 || id >= n_expert || res[id] < 0) any_miss = 1;
         }
         if (__syncthreads_or(any_miss)) {
-            for (int i = tid; i < nx; i += 256) x_out[i] = x[i];
+            // sasasin-rdna4: 16-byte stores when both ends allow it (the same values; the copy to the host's mapped page
+            // took 8 of the 19 us of this launch at 4 tokens as 4-byte stores, 4 as 16-byte ones)
+            if (((nx & 3) | (int) (reinterpret_cast<uintptr_t>(x) & 15) | (int) (reinterpret_cast<uintptr_t>(x_out) & 15)) == 0) {
+                for (int i = tid; i < nx / 4; i += 256)
+                    reinterpret_cast<float4*>(x_out)[i] = reinterpret_cast<const float4*>(x)[i];
+            } else {
+                for (int i = tid; i < nx; i += 256) x_out[i] = x[i];
+            }
             __threadfence_system();
         } else if (tid < kk) {
             __threadfence_system();
