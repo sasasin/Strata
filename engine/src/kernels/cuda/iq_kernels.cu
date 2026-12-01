@@ -6950,9 +6950,11 @@ __device__ __forceinline__ float rdna23_swiglu_prod(float gg, float uu) {
 #endif
 }
 
+// NOSTAGE (sasasin-rdna4 STRATA_SASASIN_GU_GRID=1): the i-quant grid is read from its global table (Split<TG>::load<false>)
+// instead of being copied into LDS by every block before its first barrier; the same table values, so the same outputs
 // SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
 // (only the rdna23_active() launch sets it). Never both in one instantiation.
-template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
+template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, bool NOSTAGE = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6968,7 +6970,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     const block_q8_1* STRATA_PDL_RESTRICT xq = xq_;
     block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
     using F = Fmt<TG>;
-    constexpr bool kHasGrid = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
+    constexpr bool kHasGrid = !NOSTAGE && (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
     static_assert(NT == 256 || (NT == 512 && !kHasGrid && TG != 40), "native_gu_fused_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     constexpr int kWarps = NT / 32, kPasses = 32 / kWarps;
     // Split-bank u32 grid (IQ2_XXS=512, IQ2_XS=1024, IQ2_S=2048); IQ3_XXS=512, IQ3_S=1024 with staged sign masks.
@@ -7005,7 +7007,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     auto wrow = [&](int i) -> const uint8_t* {   // i < 32: gate row r0 + i, else up row r0 + i - 32
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
-    constexpr bool kStageSplit = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
+    constexpr bool kStageSplit = !NOSTAGE && (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
@@ -7151,6 +7153,15 @@ bool gfx1151_exp8(int dev) {
     return false;
 #endif
 }
+// sasasin-rdna4 STRATA_SASASIN_GU_GRID: native_gu_fused_kernel reads the i-quant grid from global memory instead of copying
+// it into LDS in every block (the same values: native_expert_bench hashes equal on the Q38FN layers).  IQ2_S (on unless =0;
+// a 32-expert, 2-token call 86 -> 81.5 us, 40 x 1 86.1 -> 83.7 us on the R9700); IQ2_XXS only with =2 (no gain measured)
+int gu_grid_global_mode() {
+    static const int m = [] { const char* v = std::getenv("STRATA_SASASIN_GU_GRID"); return v == nullptr ? 1 : std::atoi(v); }();
+    return m;
+}
+bool gu_grid_global() { return gu_grid_global_mode() >= 1; }
+bool gu_grid_global16() { return gu_grid_global_mode() >= 2; }
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
@@ -7853,7 +7864,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: STRATA_GU_FUSED_PDL(14); break;
 #endif
-            case 16: STRATA_GU_FUSED_PDL(16); break;
+            case 16:
+                if (gu_grid_global16()) launch_pdl(native_gu_fused_kernel<16, 256, false, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                else STRATA_GU_FUSED_PDL(16);
+                break;
             case 17: STRATA_GU_FUSED_PDL(17); break;
             case 18: STRATA_GU_FUSED_PDL(18); break;
             case 19: STRATA_GU_FUSED_PDL(19); break;
@@ -7872,7 +7886,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 break;
             }
             case 42: STRATA_GU_FUSED_PDL(42); break;
-            default: STRATA_GU_FUSED_PDL(22); break;
+            default:
+                if (gu_grid_global()) launch_pdl(native_gu_fused_kernel<22, 256, false, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                else STRATA_GU_FUSED_PDL(22);
+                break;
         }
 #undef STRATA_GU_FUSED_PDL_512
 #undef STRATA_GU_FUSED_PDL
