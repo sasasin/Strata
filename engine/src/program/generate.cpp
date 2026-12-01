@@ -16998,6 +16998,10 @@ int main(int argc, char** argv) {
                 chain_rows = chain_st.best_rows;
                 return k;
             });
+        // STRATA_SASASIN_MTP_CUM=P (opt-in, spec/sasasin_window.hpp): the chain stops where the drafts' running product falls below P
+        strata::spec::SasasinCumChain cum_chain{strata::spec::sasasin_mtp_cum_p()};
+        if (!spec_cost && use_mtp && (cum_chain.p > 0.0 || strata::spec::sasasin_draft_ab_file()))
+            mtp.set_chain_rule([&](int idx, float pj) { return cum_chain.keep(idx, pj); });
         policy.set_sizes(lookup_size_mask(o));
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
         if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
@@ -19623,6 +19627,13 @@ int main(int argc, char** argv) {
                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
                 S_mtp = req_df2 ? S_mtp_wide : S_mtp_narrow;
                 S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
+                if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
+            }
+            if (strata::spec::sasasin_draft_ab_file()) {   // STRATA_SASASIN_DRAFT_AB (spec/sasasin_window.hpp): this request's rule
+                const int ab_cap = strata::spec::sasasin_draft_ab_read();
+                cum_chain.p = strata::spec::sasasin_mtp_cum_p();
+                const int base = use_df2 && o.draft_auto ? (req_df2 ? S_mtp_wide : S_mtp_narrow) : S_mtp_wide;
+                S_mtp = ab_cap >= 2 ? std::min(base, ab_cap) : base;
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
@@ -22442,6 +22453,16 @@ int main(int argc, char** argv) {
             // was not forced.  Both decode loops (the serial windows and --pipeline-windows 2) take the forced tokens.
             static const char* const fol_dir = [] { const char* d = std::getenv("STRATA_FOLLOW_DIR"); return d != nullptr && d[0] != '\0' ? d : nullptr; }();
             static const char* const dump_dir = [] { const char* d = std::getenv("STRATA_DUMP_TOKENS_DIR"); return d != nullptr && d[0] != '\0' ? d : nullptr; }();
+            // STRATA_SASASIN_DRAFT_TRACE=FILE (a diagnostic, off when unset): the prompt's ids once per request ("P n id..."), then one
+            // line per decode window ("W T a sfx first T_mtp verify_ms | window | verify argmax | MTP ranks 2-4 by depth | the drafts' probabilities"), for the offline
+            // draft simulator (tools/sasasin/draftsim).  STRATA_MTP_TOP2=1 fills the ranks column (the draft's per-step path, slower).
+            static std::FILE* const dtrace = [] { const char* f = std::getenv("STRATA_SASASIN_DRAFT_TRACE"); return f != nullptr && f[0] != '\0' ? std::fopen(f, "a") : nullptr; }();
+            if (dtrace != nullptr) {
+                std::fprintf(dtrace, "P %zu", ids.size());
+                for (int64_t t : ids) std::fprintf(dtrace, " %lld", (long long) t);
+                std::fputc('\n', dtrace);
+                std::fflush(dtrace);
+            }
             std::vector<int32_t> fol_keyed, dump_ids;
             char prompt_key[24] = "";
             if (fol_dir != nullptr || dump_dir != nullptr) {
@@ -23790,6 +23811,18 @@ int main(int argc, char** argv) {
                 if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
+                }
+                if (dtrace != nullptr) {
+                    std::fprintf(dtrace, "W %d %d %d %d %d %.3f |", T, a, from_sfx ? 1 : 0, first_window ? 1 : 0, T_mtp, std::chrono::duration<double, std::milli>(Clock::now() - tw0).count());
+                    for (int i = 0; i < T; ++i) std::fprintf(dtrace, " %d", (int) window[(size_t) i]);
+                    std::fputs(" |", dtrace);
+                    for (int i = 0; i < T; ++i) std::fprintf(dtrace, " %d", (int) outv[(size_t) i]);
+                    std::fputs(" |", dtrace);
+                    for (int i = 0; i + 1 < T_mtp && i < 8; ++i)
+                        std::fprintf(dtrace, " %d,%d,%d", (int) mtp.topk(i, 1), (int) mtp.topk(i, 2), (int) mtp.topk(i, 3));
+                    std::fputs(" |", dtrace);
+                    for (int i = 0; i + 1 < T_mtp && i < (int) dprob.size(); ++i) std::fprintf(dtrace, " %.4f", dprob[(size_t) i]);
+                    std::fputc('\n', dtrace);
                 }
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
