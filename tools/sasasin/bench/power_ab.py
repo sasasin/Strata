@@ -28,6 +28,12 @@ ARMS = {
     "compute": ("auto", 5),
     "high": ("high", 0),
 }
+CPU = "/sys/devices/system/cpu/cpu*/cpufreq"
+CPU_ARMS = {   # (scaling_governor, energy_performance_preference); "cpu" = this PC's settings
+    "cpu": ("powersave", "balance_performance"),
+    "cpuperf": ("performance", None),               # (the EPP follows the performance governor)
+    "cpuepp": ("powersave", "performance"),
+}
 
 
 def root(cmd: str) -> None:
@@ -41,7 +47,21 @@ def root(cmd: str) -> None:
     raise RuntimeError(f"no answer from tmux srv for: {cmd}")
 
 
+def set_cpu(name: str) -> None:
+    gov, epp = CPU_ARMS[name]
+    cmd = f"for f in {CPU}/scaling_governor; do echo {gov} > $f; done"
+    if epp:
+        cmd += f"; for f in {CPU}/energy_performance_preference; do echo {epp} > $f; done"
+    root(cmd)
+    g = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor").read_text().strip()
+    e = Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference").read_text().strip()
+    print(f"  arm {name}: governor {g}, epp {e}", flush=True)
+
+
 def set_arm(name: str) -> None:
+    if name in CPU_ARMS:
+        set_cpu(name)
+        return
     level, prof = ARMS[name]
     # the profile can only be chosen under auto (or manual); `high` pins the clocks itself
     root(f"echo auto > {DEV}/power_dpm_force_performance_level; echo {prof} > {DEV}/pp_power_profile_mode; "
@@ -71,6 +91,7 @@ def main() -> None:
                 print(f"round {r + 1} {name}: median {ms:.3f} ms/window, {statistics.mean(x['tps'] for x in rows):.1f} tok/s", flush=True)
     finally:
         set_arm("auto")
+        set_cpu("cpu")
     out = {k: {"ms_win_median": statistics.median(x["ms_win"] for x in v), "tps_mean": statistics.mean(x["tps"] for x in v),
                "rows": v} for k, v in res.items() if v}
     (HERE / "results" / f"{a.label}.json").write_text(json.dumps(out, indent=1))

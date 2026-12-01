@@ -161,6 +161,61 @@ prefill の変更は、出力がビットまで同じものだけを gfx12 の�
 
 `build_engine.sh` は、`terminal/tools/hip` の hipBLASLt の調整表もエンジンと一緒に置くようにしました（`STRATA_HIPBLASLT_TABLE=on` で読む）。この PC の 18K prefill では速さは変わりませんでした。
 
+### decode（ブランチ `sasasin-linux-x86_64-hip-rdna4-decode`、2026-12-01）
+
+どれも出力のビットを変えない変更です。gfx12 の既定で動き、環境変数で 1 つずつ外せます。
+
+| スイッチ（外し方） | 内容 | 確かめ方と効果 |
+|---|---|---|
+| （なし） | `route_plan_publish` の、CPU に渡す活性値のコピーを 16 バイト単位の書き込みにする | `route_publish_parity`（840 通り）。`--bench 4` で 1 層 19.7 → 15.5 µs |
+| `STRATA_GR_Q32_TSUM=0` | HC の up（`gr_up_q8_q32_kernel`）のトークンごとの和を、転置したバタフライ（`tsum`）1 回で取る | `fused_gr_bench` の出力ハッシュが T 1〜8 で同じ。1 回の読み出しが T=4 で −1.1 µs、T=8 で −14 µs |
+| `STRATA_SASASIN_SHFUSE=0` | shared expert のゲートの行をルーターの GEMV の起動に 1 ブロック足して計算し、gate と up を 1 回の起動にまとめ、sigmoid の掛け算を hits 込みの combine で行う | `shfuse_parity`（T 2〜6）。ルーターから combine までが 1 層 48.1 → 35.3 µs（T=4） |
+| `STRATA_SASASIN_SHQ=0` | shared expert が、HC の読み出しが書いた q8_1 の像をそのまま読む（量子化の起動を 1 つ省く） | `fused_gr_bench` で `native_quantize_q8_1` と同じバイトを確認 |
+| `STRATA_SASASIN_GU_GRID=0` | expert の gate/up（`native_gu_fused_kernel`）で、IQ2_S のグリッドを各ブロックが LDS に写さず、グローバルメモリから読む | `native_expert_bench` の出力ハッシュが同じ。32 expert × 2 トークンで 86 → 81.5 µs。IQ2_XXS は変わらないので `=2` のときだけ |
+
+`tools/sasasin/parity.sh` が、上の検査をすべて回します。
+
+エンジン `0.1.70.20261201002108`（変更前）と `0.1.70.20261201214129`（変更後）を、一式付きの Q38FN、GPU の expert キャッシュ 10700 で交互に 3 回ずつ測りました（`bench/queue_dec1.sh`）。
+
+| | ms/窓 | tok/s |
+|---|---:|---:|
+| 変更前 | 25.34 / 25.64 / 24.75 | 88.5 / 87.7 / 89.3 |
+| 変更後 | 24.73 / 24.55 / 24.52 | 91.0 / 90.8 / 92.1 |
+
+3 組とも変更後が速く、平均で ms/窓 −2.5%、tok/s +3.2% です。Strata オリジナル（0.1.70、79.5 tok/s）と比べると約 1.15 倍です。VRAM の空きは 4804 MiB で変わりません。prefill の 18K と 128K の上の KL は、この組み合わせではまだ測っていません。
+
+#### 目標（オリジナルの 3 倍）とハードウェアの上限
+
+AMD 公式の Radeon AI PRO R9700 の仕様は、64 CU、ブースト 2920 MHz、GDDR6 32 GB（256 bit、640 GB/s）、Infinity Cache 64 MB、FP16 行列 191 TFLOPS、INT8 行列 383 TOPS、PCIe 5.0 x16 です。この PC は Ryzen 9 3900XT（12 コア）、DDR4 60 GB、PCIe 4.0 x16 で、CPU の expert は DDR4 の帯域（約 40 GB/s）で決まります。
+
+1 窓（約 2.3 トークン）で GPU が読む重みは、dense が約 4.15 GB（GDN の qkv 956 MB、`ssm_out` 574 MB、出力ヘッド 497 MB、z 443 MB、QSA の q 295 MB、HC 638 MB、ルーター 240 MB、shared expert 240 MB など）、GPU の expert が約 2.5 GB です。640 GB/s で読むと約 10.4 ms で、これが下限です。オリジナルの 3 倍（約 238 tok/s）は、今の受理率（1 窓 2.29 トークン）では 1 窓 9.6 ms 以下が要り、下限を下回ります。3 倍に届くには、1 窓で確定するトークンを増やすか（下書き）、読むバイトを減らすか（量子化。KL が変わります）が要ります。
+
+今の 1 窓（約 25 ms）の内訳（`--profile` と rocprofv3 の時系列から）は次のとおりです。
+
+| 部分 | ms/窓 | 上限との差 |
+|---|---:|---|
+| GPU の expert（gate/up と down） | 約 5.3 | gate/up は IQ2 の展開で VALU が詰まり、約 400 GB/s |
+| HC（読み出し 96 回） | 約 4.2 | 帯域なら約 1.0。1 回 30 µs のうち、ほとんどが 2 つのカーネルの待ち時間 |
+| GDN と QSA の dense の GEMV | 約 6 | 大きいものは 500〜550 GB/s |
+| MTP の下書き | 約 3.0 | 下書きの head（Q6_K、106K トークン、223 MB）が 1 歩 367 µs で、1 窓 1.17 ms。帯域どおり |
+| CPU の expert の待ち | 約 1.3 | 窓の最初の層に偏る |
+| 起動の間隔（1 窓 約 1,360 カーネル） | 約 3 | |
+
+下書きの語彙は、今の 106K が英語とコード（`en` の 40.5K）と、日本語と中国語の漢字・かなのトークン 58.9K を含みます。英語とコードだけの使い方なら `en` にすると head の読みが 6 割減りますが、日本語の受理率が下がるので試していません。
+
+#### 試して効かなかったもの（decode）
+
+| 試したもの | 結果 |
+|---|---|
+| HIP Graph の中で、独立したカーネルを 2 本の枝に分けて並べる（`bench/micro/graphpar.hip`） | 1 カーネル 2.25 µs が 16.5 µs になった。gfx1201 のグラフでは枝の同時実行は使えない |
+| ルーターの top-10 を ballot と popcount の基数選択にする（`bench/micro/rpp.hip`） | ビットは同じだが 19.5 → 21.3 µs と遅い |
+| HC の up で、重みを前の段階より先に読む、全行の重みを先に持つ | 遅くなった（ATT では読み込みの待ちが順に並んでいた。レジスタが増えて悪化） |
+| HC の Q8_0 の 2 バイト読みを 4 バイト読みにする | 変わらない |
+| GPU の電力設定（`power_ab.py`、同じエンジンで交互） | auto 25.22、COMPUTE 25.36、high 29.18 ms/窓。high は 16% 遅い |
+| CPU のガバナー（powersave / performance、EPP performance） | 25.50 / 25.45 / 25.31 ms/窓。揺れの範囲 |
+
+測り方の注意: 同じエンジンのまま設定を交互に変えると、ms/窓の中央値の揺れは 0.05% ほどでした（起動し直す比較は ±1〜2%）。同じエンジン、同じ設定で起動し直すと、greedy の出力文も変わります。decode のビット一致は、エンジンの出力文では確かめられないので、部品のテストで確かめています。
+
 ## 測り方
 
 `tools/sasasin/bench/` に置いています。
