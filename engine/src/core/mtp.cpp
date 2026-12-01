@@ -750,24 +750,31 @@ bool MtpDrafter::top2_env() {
     return on;
 }
 
-// STRATA_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
-// the step just wrote (row 0), on the host.  Slow; only for measuring what a second branch would have caught.
-void MtpDrafter::record_top2(int j) {
+// STRATA_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's top kTopK candidates under the draft layer, from the head
+// logits the step just wrote (row `row`), on the host.  Slow (the per-step path, one copy a step); only for measuring what
+// other branches would have caught (tools/sasasin/draftsim).  A row whose argmax is not the draft records -1.
+void MtpDrafter::record_top2(int j, int row, int32_t drafted) {
     const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
     if ((int64_t) lg_host_.size() < nv) lg_host_.resize((size_t) nv);
-    if ((int) top2_.size() < max_t_) top2_.assign((size_t) max_t_, -1);
+    if ((int) top2_.size() < max_t_ * kTopK) top2_.assign((size_t) max_t_ * kTopK, -1);
     if (j < 0 || j >= max_t_) return;
-    if (cudaMemcpy(lg_host_.data(), head_logits_, (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        top2_[(size_t) j] = -1;
+    int32_t* out = top2_.data() + (size_t) j * kTopK;
+    for (int r = 0; r < kTopK; ++r) out[r] = -1;
+    if (cudaMemcpy(lg_host_.data(), head_logits_ + (size_t) row * (size_t) nv, (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
         return;
-    }
-    int64_t b1 = -1, b2 = -1;
+    int64_t b[kTopK];
+    for (int r = 0; r < kTopK; ++r) b[r] = -1;
     for (int64_t i = 0; i < nv; ++i) {
         const float v = lg_host_[(size_t) i];
-        if (b1 < 0 || v > lg_host_[(size_t) b1]) { b2 = b1; b1 = i; }
-        else if (b2 < 0 || v > lg_host_[(size_t) b2]) b2 = i;
+        int r = kTopK;
+        while (r > 0 && (b[r - 1] < 0 || v > lg_host_[(size_t) b[r - 1]])) --r;
+        if (r >= kTopK) continue;
+        for (int q = kTopK - 1; q > r; --q) b[q] = b[q - 1];
+        b[r] = i;
     }
-    top2_[(size_t) j] = b2 < 0 ? -1 : dhead_ != nullptr ? dvocab_host_[(size_t) b2] : (int32_t) b2;
+    auto id = [&](int64_t i) { return i < 0 ? -1 : dhead_ != nullptr ? dvocab_host_[(size_t) i] : (int32_t) i; };
+    if (id(b[0]) != drafted) return;
+    for (int r = 0; r < kTopK; ++r) out[r] = id(b[r]);
 }
 
 // ---- the prompt room (see the header): the 512 experts leave the device while a prompt is read, and come back
@@ -2071,7 +2078,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     int n = 0;
     const bool halo_pipe_minp = strata::core::halo_q4_active() && min_p > 0.0f && !cp && !chain_rule_ &&
                                 max_steps > 0 && !g_dt.on && !g_mp.on;
-    if ((min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ && max_steps > 0) {
+    if ((min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ && max_steps > 0 && !top2_env()) {
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -2147,6 +2154,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (dt) g_dt.wait0_ms += hms(tl);
         drafts[0] = ((volatile int32_t*) h_out_)[0];
         float pj = ((volatile float*) h_prob_)[0];
+        if (top2_env()) {
+            if ((int) top2_.size() < max_t_ * kTopK) top2_.assign((size_t) max_t_ * kTopK, -1);
+            std::fill(top2_.begin(), top2_.end(), -1);
+            record_top2(0, a, drafts[0]);
+            if (top2_[0] < 0) for (int r = 0; r < T && top2_[0] < 0; ++r) record_top2(0, r, drafts[0]);
+        }
         if (probs) probs[0] = pj;
         n = 1;
         for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
@@ -2165,6 +2178,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (dt) g_dt.waitj_ms += hms(tl);
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             pj = ((volatile float*) h_prob_)[j];
+            if (top2_env()) record_top2(j, 0, drafts[j]);
             if (probs) probs[j] = pj;
             ++n;
         }

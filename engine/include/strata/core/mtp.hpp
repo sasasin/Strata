@@ -86,7 +86,13 @@ public:
     bool draft_head_view(const NativeHead* head, const std::string& vocab_path, DraftHeadView& out) const;
     /// STRATA_MTP_TOP2=1 (diagnostic): draft j's runner-up token in the last draft() (-1 = unknown)
     static bool top2_env();
-    int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
+    int32_t top2(int j) const { return topk(j, 1); }
+    /// STRATA_MTP_TOP2: draft j's candidate of rank r (0 = the draft itself, 1 = the runner-up, up to kTopK - 1), -1 when unknown
+    static constexpr int kTopK = 4;
+    int32_t topk(int j, int r) const {
+        const size_t i = (size_t) j * kTopK + (size_t) r;
+        return j >= 0 && r >= 0 && r < kTopK && i < top2_.size() ? top2_[i] : -1;
+    }
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
 
@@ -330,7 +336,7 @@ private:
     const void* wq(const char* name, int& type) const;
     bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
     bool make_q4_head(std::string& err);
-    void record_top2(int j);
+    void record_top2(int j, int row, int32_t drafted);
     std::vector<int32_t> top2_, dvocab_host_;
     std::vector<float> lg_host_;
     // --pipeline-windows 2 (chain_launch)

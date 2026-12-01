@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <algorithm>
 
+#include "strata/spec/sasasin_window.hpp"
+
 namespace strata::spec {
 
 struct WindowRuleIn {
@@ -74,6 +76,8 @@ inline int choose_window(const WindowRuleIn& in) {
     int T = in.start;
     if (cost_window_applies(in.use_mtp, in.spec_cost, in.df2_active, in.first_window)) {
         T = std::clamp(in.chain_rows, 1, in.cap);
+    } else if (in.use_mtp && !in.df2_active && !in.first_window && in.dprob != nullptr && sasasin_mtp_cum_p() > 0.0) {
+        T = sasasin_cum_window(in.dprob, in.cap, sasasin_mtp_cum_p());   // STRATA_SASASIN_MTP_CUM (sasasin_window.hpp)
     } else if (in.draft_on && in.spec_min_p > 0.0 && in.dprob != nullptr) {
         T = 1;
         while (T < in.cap && in.dprob[T - 1] >= (float) in.spec_min_p) ++T;

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Decode A/B of draft vocabularies (--mtp-draft-vocab) on the Q38FN preset, one engine start per arm, alternately.
+"""Decode A/B of start settings on the Q38FN preset, one engine start per arm, alternately (draft vocabularies: --mtp-draft-vocab).
 
 Each start reads the arm's vocabulary file; decode runs bench.py's three English prompts and three Japanese ones
 (3 answers each, 256 tokens, greedy; runs 2-3 count; STRATA_DECODE_TIMING=1 gives the draft's ms a window), the GPU expert cache fixed (10700 slots) so the arms read the same
 windows.  Acceptance (accepted / drafted), tokens a window and ms a window come from the engine log.
 
 Usage: vocab_ab.py LABEL NAME=FILE NAME=FILE [--rounds 3]
+       vocab_ab.py LABEL --largs NAME="--set spec=5 ..." --largs NAME="..."   (any launch settings per arm)
 Results: results/LABEL.json and a summary per arm and language.
 """
 from __future__ import annotations
@@ -72,18 +73,23 @@ def summary(rows: list[dict]) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("label")
-    ap.add_argument("arms", nargs="+", help="NAME=FILE")
+    ap.add_argument("arms", nargs="*", help="NAME=FILE (a draft vocabulary per arm)")
+    ap.add_argument("--largs", action="append", default=[], help='NAME="launch args" per arm (instead of a vocabulary)')
     ap.add_argument("--rounds", type=int, default=3)
     a = ap.parse_args()
     arms = dict(x.split("=", 1) for x in a.arms)
+    extra = {k: v.split() for k, v in (x.split("=", 1) for x in a.largs)}
+    for k in extra:
+        arms.setdefault(k, "")
     res: dict[str, list] = {k: [] for k in arms}
     boots = {}
     for r in range(a.rounds):
         order = list(arms) if r % 2 == 0 else list(reversed(arms))
         for name in order:
-            boot = bench.start({"STRATA_SASASIN_OPTIN": "1", "STRATA_DECODE_TIMING": "1"},
-                               ["--set", f"mtp-draft-vocab={arms[name]}", "--set", "expert-cache=10700",
-                                "--set", "conversation-spill-mib=0"])
+            la = ["--set", "expert-cache=10700", "--set", "conversation-spill-mib=0", *extra.get(name, [])]
+            if arms[name]:
+                la += ["--set", f"mtp-draft-vocab={arms[name]}"]
+            boot = bench.start({"STRATA_SASASIN_OPTIN": "1", "STRATA_DECODE_TIMING": "1"}, la)
             boots[name] = [l for l in boot.splitlines() if "vocab" in l.lower()][:4]
             rows = run_prompts()
             for x in rows:
