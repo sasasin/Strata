@@ -163,19 +163,32 @@ prefill の変更は、出力がビットまで同じものだけを gfx12 の�
 
 ### decode（ブランチ `sasasin-linux-x86_64-hip-rdna4-decode`、2026-12-01）
 
-どれも出力のビットを変えない変更です。gfx12 の既定で動き、環境変数で 1 つずつ外せます。
+どれも出力のビットを変えない変更で、上の方針の条件 1〜4 を満たしたので、gfx12 の出力が変わらない既定の枠（`gfx12_exact_extra_env`）に入れました（`0.1.70.20261201221159`）。`STRATA_GFX12_DEFAULTS=0` でまとめて切れ、`NAME=0` で 1 つずつ外せます。利用者が設定した値は上書きしません。gfx12 以外では、どれも動きません。
 
-| スイッチ（外し方） | 内容 | 確かめ方と効果 |
+| スイッチ | 内容 | 確かめ方と効果 |
 |---|---|---|
-| （なし） | `route_plan_publish` の、CPU に渡す活性値のコピーを 16 バイト単位の書き込みにする | `route_publish_parity`（840 通り）。`--bench 4` で 1 層 19.7 → 15.5 µs |
-| `STRATA_GR_Q32_TSUM=0` | HC の up（`gr_up_q8_q32_kernel`）のトークンごとの和を、転置したバタフライ（`tsum`）1 回で取る | `fused_gr_bench` の出力ハッシュが T 1〜8 で同じ。1 回の読み出しが T=4 で −1.1 µs、T=8 で −14 µs |
-| `STRATA_SASASIN_SHFUSE=0` | shared expert のゲートの行をルーターの GEMV の起動に 1 ブロック足して計算し、gate と up を 1 回の起動にまとめ、sigmoid の掛け算を hits 込みの combine で行う | `shfuse_parity`（T 2〜6）。ルーターから combine までが 1 層 48.1 → 35.3 µs（T=4） |
-| `STRATA_SASASIN_SHQ=0` | shared expert が、HC の読み出しが書いた q8_1 の像をそのまま読む（量子化の起動を 1 つ省く） | `fused_gr_bench` で `native_quantize_q8_1` と同じバイトを確認 |
-| `STRATA_SASASIN_GU_GRID=0` | expert の gate/up（`native_gu_fused_kernel`）で、IQ2_S のグリッドを各ブロックが LDS に写さず、グローバルメモリから読む | `native_expert_bench` の出力ハッシュが同じ。32 expert × 2 トークンで 86 → 81.5 µs。IQ2_XXS は変わらないので `=2` のときだけ |
+| `STRATA_SASASIN_ROUTE_V4` | `route_plan_publish` の、CPU に渡す活性値のコピーを 16 バイト単位の書き込みにする | `route_publish_parity`（840 通り）。`--bench 4` で 1 層 19.7 → 15.5 µs |
+| `STRATA_GR_Q32_TSUM` | HC の up（`gr_up_q8_q32_kernel`）のトークンごとの和を、転置したバタフライ（`tsum`）1 回で取る | `fused_gr_bench` の出力ハッシュが T 1〜8 で同じ。1 回の読み出しが T=4 で −1.1 µs、T=8 で −14 µs |
+| `STRATA_SASASIN_SHFUSE`、`STRATA_SASASIN_PAIR2` | shared expert のゲートの行をルーターの GEMV の起動に 1 ブロック足して計算し、gate と up を 1 回の起動にまとめ（`PAIR2`）、sigmoid の掛け算を hits 込みの combine で行う | `shfuse_parity`（T 2〜6）。ルーターから combine までが 1 層 48.1 → 35.3 µs（T=4） |
+| `STRATA_SASASIN_SHQ` | shared expert が、HC の読み出しが書いた q8_1 の像をそのまま読む（量子化の起動を 1 つ省く） | `fused_gr_bench` で `native_quantize_q8_1` と同じバイトを確認 |
+| `STRATA_SASASIN_GU_GRID` | expert の gate/up（`native_gu_fused_kernel`）で、IQ2_S のグリッドを各ブロックが LDS に写さず、グローバルメモリから読む | `native_expert_bench` の出力ハッシュが同じ。32 expert × 2 トークンで 86 → 81.5 µs。IQ2_XXS は変わらないので、`=2` のときだけ IQ2_XXS にも使う |
 
 `tools/sasasin/parity.sh` が、上の検査をすべて回します。
 
-エンジン `0.1.70.20261201002108`（変更前）と `0.1.70.20261201214129`（変更後）を、一式付きの Q38FN、GPU の expert キャッシュ 10700 で交互に 3 回ずつ測りました（`bench/queue_dec1.sh`）。
+既定 ON の条件は、同じエンジン（`0.1.70.20261201221159`）で 6 つを `=0` で切った起動（OFF）と既定のまま（ON）を、一式付きの Q38FN で比べました（`bench/queue_dec2.sh`、`queue_dec3.sh`）。
+
+| 条件 | OFF | ON |
+|---|---|---|
+| 1. 部品のテスト | | 上の表のとおり（`parity.sh`） |
+| 2. 128K の上の最初のロジット | | 8/8 がバイト単位で同じ |
+| 3. 空の会話の 18K（tok/s） | 3746 / 3732 | 3747 / 3736 |
+| 3. 128K の上の 18K（163K / 181K / 199K、tok/s） | 3576 / 3555 / 3520、3565 / 3549 / 3508 | 3525 / 3505 / 3494、3557 / 3553 / 3510 |
+| 4. decode（ms/窓） | 25.83 / 25.02 | 24.62 / 24.76 |
+| 4. VRAM の空き | 5256 / 5256 / 5320 MiB | 5224 / 5256 / 5256 MiB |
+
+128K の上の 18K は、遅い状態（sclk 2900 MHz 台）に入らなかった回だけを並べています。1 組目は ON が約 1% 低く出ましたが、もう 1 組測ると同じでした。VRAM の空きは、どちらの側でも回ごとに 32〜64 MiB 揺れます。
+
+次の表は、変更前のエンジン `0.1.70.20261201002108` と、既定の枠に移す前の変更後のエンジン `0.1.70.20261201214129`（スイッチの中身は同じ）を、一式付きの Q38FN、GPU の expert キャッシュ 10700 で交互に 3 回ずつ測りました（`bench/queue_dec1.sh`）。
 
 | | ms/窓 | tok/s |
 |---|---:|---:|

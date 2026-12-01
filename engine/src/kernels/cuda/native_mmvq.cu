@@ -3758,8 +3758,8 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     const bool one_row = rows1_env || q8_0_rows1<F>(n_in, n_out);
-    // sasasin-rdna4 STRATA_SASASIN_PAIR2 (on unless =0): the pair also where the calls take the two-row kernel
-    static const bool pair2 = [] { const char* v = std::getenv("STRATA_SASASIN_PAIR2"); return v == nullptr || v[0] != '0'; }();
+    // sasasin-rdna4 STRATA_SASASIN_PAIR2=1 (the gfx12 exact defaults): the pair also where the calls take the two-row kernel
+    static const bool pair2 = [] { const char* v = std::getenv("STRATA_SASASIN_PAIR2"); return v != nullptr && v[0] == '1'; }();
     const bool rows2 = !one_row;
     if (rows2 && (!pair2 || (n_out & 1) != 0 || ncols >= 8)) return false;   // (8 columns: native_q8_0_mmvq may take the RDNA WMMA kernel)
     const auto* a = static_cast<const Q80Block*>(w1);
