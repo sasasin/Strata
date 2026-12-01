@@ -6786,10 +6786,11 @@ bool gfx1151_exp8(int dev) {
 #endif
 }
 // sasasin-rdna4 STRATA_SASASIN_GU_GRID: native_gu_fused_kernel reads the i-quant grid from global memory instead of copying
-// it into LDS in every block (the same values: native_expert_bench hashes equal on the Q38FN layers).  IQ2_S (on unless =0;
-// a 32-expert, 2-token call 86 -> 81.5 us, 40 x 1 86.1 -> 83.7 us on the R9700); IQ2_XXS only with =2 (no gain measured)
+// it into LDS in every block (the same values: native_expert_bench hashes equal on the Q38FN layers). 
+// a 32-expert, 2-token call 86 -> 81.5 us, 40 x 1 86.1 -> 83.7 us on the R9700): =1 IQ2_S (the gfx12 exact defaults),
+// =2 IQ2_XXS too (no gain measured)
 int gu_grid_global_mode() {
-    static const int m = [] { const char* v = std::getenv("STRATA_SASASIN_GU_GRID"); return v == nullptr ? 1 : std::atoi(v); }();
+    static const int m = [] { const char* v = std::getenv("STRATA_SASASIN_GU_GRID"); return v == nullptr ? 0 : std::atoi(v); }();
     return m;
 }
 bool gu_grid_global() { return gu_grid_global_mode() >= 1; }

@@ -1730,13 +1730,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                shared_expert_native_bf16_enabled();
 #endif
     };
-    // sasasin-rdna4 STRATA_SASASIN_SHFUSE (on unless =0): the same three fusions on the partial-residency path, where the
+    // sasasin-rdna4 STRATA_SASASIN_SHFUSE=1 (the gfx12 exact defaults): the same three fusions on the partial-residency path, where the
     // combine adds the GPU's hit rows (hits_in_combine below; every condition of it is required here, so the gated hits
     // combine is the one that runs): the shared expert's gate row rides in the router GEMV launch (one more block of the
     // same kernel), gate and up share one launch (native_mmvq_pair), the sigmoid scale moves into the combine.  Each output
     // is computed by the code of its own launch: bitwise.  2..6 rows (the router launch's instantiations).
     auto shfuse_on = [&](int n, int tb) {
-        static const bool env = [] { const char* v = std::getenv("STRATA_SASASIN_SHFUSE"); return v == nullptr || v[0] != '0'; }();
+        static const bool env = [] { const char* v = std::getenv("STRATA_SASASIN_SHFUSE"); return v != nullptr && v[0] == '1'; }();
         return env && !ar_on() && g_lfuse_gate() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 6 &&
                shared_expert_native_bf16_enabled() && fuse_hits_on() && !prof_on_ && !remote_opt_ &&
                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
@@ -3235,10 +3235,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
             try {
-                // sasasin-rdna4 STRATA_SASASIN_SHQ (on unless =0): where the HC read already wrote the MoE input's q8_1 image
+                // sasasin-rdna4 STRATA_SASASIN_SHQ=1 (the gfx12 exact defaults): where the HC read already wrote the MoE input's q8_1 image
                 // into nat_xq_ (q8_ffn; the same bytes as native_quantize_q8_1 of xm: fused_gr_bench checks it), the shared
                 // expert reads that image instead of quantizing xm again (a folded APR layer rewrites nat_xq_ after this)
-                static const bool shq_env = [] { const char* e = std::getenv("STRATA_SASASIN_SHQ"); return e == nullptr || e[0] != '0'; }();
+                static const bool shq_env = [] { const char* e = std::getenv("STRATA_SASASIN_SHQ"); return e != nullptr && e[0] == '1'; }();
                 const bool shq = shq_env && q8_ffn && !sh_fork && strata::kernels::cpu::expert_layout().native &&
                                  !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,

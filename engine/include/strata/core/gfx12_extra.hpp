@@ -87,6 +87,10 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     t.push_back({"STRATA_TOPK_GMAX", "1"});
     t.push_back({"STRATA_HC_COMBFUSE", "2"});
     t.push_back({"STRATA_PF_SKIPQ", "1"});
+    // sasasin decode (2026-12-01, tools/sasasin/README.md): the same outputs bit for bit (parity.sh), faster windows
+    for (const char* k : {"STRATA_SASASIN_ROUTE_V4", "STRATA_GR_Q32_TSUM", "STRATA_SASASIN_SHFUSE", "STRATA_SASASIN_PAIR2",
+                          "STRATA_SASASIN_SHQ", "STRATA_SASASIN_GU_GRID"})
+        t.push_back({k, "1"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {

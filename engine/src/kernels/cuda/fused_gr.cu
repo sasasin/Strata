@@ -4068,8 +4068,8 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 #if !STRATA_GR_FAST_BUILD
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
         static const int upg = [] { const char* v = std::getenv("STRATA_GR_Q32_G"); const int g = v ? std::atoi(v) : 1; return g == 2 || g == 4 || g == 8 ? g : 1; }();
-        // sasasin-rdna4: the transposed butterfly for the per-token sums (bitwise the same); STRATA_GR_Q32_TSUM=0: the T butterflies
-        static const bool q32_ts = [] { const char* v = std::getenv("STRATA_GR_Q32_TSUM"); return v == nullptr || v[0] != '0'; }();
+        // sasasin-rdna4 STRATA_GR_Q32_TSUM=1 (the gfx12 exact defaults): the transposed butterfly for the per-token sums (bitwise the same)
+        static const bool q32_ts = [] { const char* v = std::getenv("STRATA_GR_Q32_TSUM"); return v != nullptr && v[0] == '1'; }();
         if (q32_ts && upg == 2) gr_up_q8_q32_kernel<T, 2, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (q32_ts && upg == 1) gr_up_q8_q32_kernel<T, 1, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 2) gr_up_q8_q32_kernel<T, 2><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);

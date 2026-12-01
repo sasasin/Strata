@@ -27,6 +27,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -272,7 +273,7 @@ __global__ void route_plan_publish(const float* __restrict__ logits, int32_t* __
                                    float* __restrict__ weights_all, int n_tok,
                                    const int32_t* __restrict__ res, int n_expert, const uint8_t* cache_base,
                                    const unsigned long long* slot_off, long long blob, int32_t* __restrict__ pl, long long capx,
-                                   const float* __restrict__ x, int nx, float* x_out, int32_t* ids_out, uint32_t* seq) {
+                                   const float* __restrict__ x, int nx, float* x_out, int32_t* ids_out, uint32_t* seq, int v4) {
     const int tk = (int) threadIdx.y;
     if (tk < n_tok) {   // --- route_multi
         const float* logits_t = logits + (size_t) tk * 512;
@@ -421,9 +422,9 @@ __global__ void route_plan_publish(const float* __restrict__ logits, int32_t* __
             if (res == nullptr || id < 0 || id >= n_expert || res[id] < 0) any_miss = 1;
         }
         if (__syncthreads_or(any_miss)) {
-            // sasasin-rdna4: 16-byte stores when both ends allow it (the same values; the copy to the host's mapped page
+            // sasasin-rdna4 STRATA_SASASIN_ROUTE_V4=1 (v4; the gfx12 exact defaults): 16-byte stores when both ends allow it (the same values; the copy to the host's mapped page
             // took 8 of the 19 us of this launch at 4 tokens as 4-byte stores, 4 as 16-byte ones)
-            if (((nx & 3) | (int) (reinterpret_cast<uintptr_t>(x) & 15) | (int) (reinterpret_cast<uintptr_t>(x_out) & 15)) == 0) {
+            if (v4 && ((nx & 3) | (int) (reinterpret_cast<uintptr_t>(x) & 15) | (int) (reinterpret_cast<uintptr_t>(x_out) & 15)) == 0) {
                 for (int i = tid; i < nx / 4; i += 256)
                     reinterpret_cast<float4*>(x_out)[i] = reinterpret_cast<const float4*>(x)[i];
             } else {
@@ -478,12 +479,13 @@ void native_router_top10_multi_publish(const float* logits, int32_t* ids, float*
         !valid(ids, (size_t) n_tok * 10 * 4) || !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (fused publish) needs 1..8 tokens, a stream and aligned buffers");
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    static const int v4 = [] { const char* v = std::getenv("STRATA_SASASIN_ROUTE_V4"); return v != nullptr && v[0] == '1' ? 1 : 0; }();
     if (plan != nullptr)
         route_plan_publish<true><<<1, dim3(32, 8), 0, s>>>(logits, ids, weights, n_tok, res_layer, n_expert, cache_base, slot_off, blob,
-                                                           plan, capx, x, (int) nx, x_out, ids_out, d_seq);
+                                                           plan, capx, x, (int) nx, x_out, ids_out, d_seq, v4);
     else
         route_plan_publish<false><<<1, dim3(32, 8), 0, s>>>(logits, ids, weights, n_tok, res_layer, n_expert, cache_base, slot_off, blob,
-                                                            plan, capx, x, (int) nx, x_out, ids_out, d_seq);
+                                                            plan, capx, x, (int) nx, x_out, ids_out, d_seq, v4);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

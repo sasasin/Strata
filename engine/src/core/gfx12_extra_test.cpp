@@ -41,6 +41,9 @@ int main() {
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_HEAD_MIX_MULTI", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_TOPK_BATCH", "4"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_TOPK_GMAX", "1"));
+    for (const char* k : {"STRATA_SASASIN_ROUTE_V4", "STRATA_GR_Q32_TSUM", "STRATA_SASASIN_SHFUSE", "STRATA_SASASIN_PAIR2",
+                          "STRATA_SASASIN_SHQ", "STRATA_SASASIN_GU_GRID"})
+        CHECK(has(gfx12_exact_extra_env("gfx1201"), k, "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_HC_COMBFUSE", "2"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_PF_SKIPQ", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1200:xnack-"), "STRATA_HEAD_MIX_MULTI", "1"));
