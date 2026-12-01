@@ -66,5 +66,9 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream);
+// sasasin-rdna4: the multi-row launch of w plus one block for row 0 of w_aux (bitwise the two launches; 2..6 tokens, no
+// STRATA_MMVF_ROWS); false: nothing launched
+bool bf16_gemv_fp32_mmvf_multi_aux1(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in,
+                                    int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux, int64_t ldy_aux, void* stream);
 
 }  // namespace strata::kernels

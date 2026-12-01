@@ -2198,6 +2198,17 @@ __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return *(const u
 #else
 __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return __ldg(reinterpret_cast<const uint16_t*>(p)); }
 #endif
+// the 4 int8 values at an Q8_0 block's 2-byte aligned offset: on RDNA4 one unaligned 32-bit load (the same bytes; the
+// native_mmvq.cu load_int_b2 of #6526) instead of two 16-bit loads, which left the HC reads issue-bound on VMEM instructions
+__device__ __forceinline__ uint32_t q8_ld32(const uint8_t* p) {
+#if defined(__HIPCC__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    uint32_t v;
+    __builtin_memcpy(&v, reinterpret_cast<const uint16_t*>(p), sizeof(v));
+    return v;
+#else
+    return q8_ld16(p) | q8_ld16(p + 2) << 16;
+#endif
+}
 __device__ __forceinline__ uint32_t q8_smem_ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
 __device__ __forceinline__ float q8_half(uint32_t h) { return __half2float(__ushort_as_half((unsigned short) h)); }
 __device__ __forceinline__ float4 q8_four(uint32_t q, float d) {
@@ -2229,7 +2240,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
         for (int s = 0; s < Q8_SPB; ++s) {
             const uint8_t* blk = row + (4 * s + bl) * Q8B;
             dq[r][s] = q8_half(q8_ld16(blk));
-            q[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+            q[r][s] = q8_ld32(blk + 2 + 4 * sub);
         }
     }
     float ssp[T];
@@ -2345,7 +2356,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
             const int v = 4 * lane + 128 * s;
             if (v < LR) {
                 const uint8_t* blk = row + (v >> 5) * Q8B;
-                w[s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
+                w[s] = q8_four(q8_ld32(blk + 2 + (v & 31)), q8_half(q8_ld16(blk)));
             } else {
                 w[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -2398,7 +2409,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
 
 // STRATA_HC_Q8 on HIP gfx12: gr_up_q8_kernel with 32 columns / 512 threads a block, so a block owns a whole q8_1 group
 // (STRATA_QFUSE_HC: no counter, no fence; the same arithmetic per value as gr_up_q8_kernel)
-template <int T, int G = 1>
+template <int T, int G = 1, bool TS = false>
 __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, const float* __restrict__ part,
                                                            const float* __restrict__ ssg) {
     __shared__ __align__(16) float lo[T][LR];
@@ -2427,7 +2438,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
                 const int v = 4 * lane + 128 * s;
                 if (v < LR) {
                     const uint8_t* blk = row + (v >> 5) * Q8B;
-                    w[bf][gg][s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
+                    w[bf][gg][s] = q8_four(q8_ld32(blk + 2 + (v & 31)), q8_half(q8_ld16(blk)));
                 } else {
                     w[bf][gg][s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
@@ -2482,6 +2493,28 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
             const int c = r / Q32_COLS, dd = r - c * Q32_COLS, i = c * N + d0 + dd;
             float rv = rvA[bf][gg];
             float mine = 0.0f;
+            if constexpr (TS) {
+                // sasasin-rdna4 STRATA_GR_Q32_TSUM: the T per-token warp sums as one transposed butterfly (s26_tsum.cuh, the
+                // same additions in the same order as warp_sum per token), then token k's sum moved to lane k
+                constexpr int P = s26ts::pow2_ceil(T);
+                float acc[P];
+#pragma unroll
+                for (int k = 0; k < P; ++k) acc[k] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+#pragma unroll
+                    for (int s = 0; s < Q8_UPS; ++s) {
+                        const int v = 4 * lane + 128 * s;
+                        if (v < LR) {
+                            const float4 x = *reinterpret_cast<const float4*>(&lo[k][v]);
+                            acc[k] = fmaf(w[bf][gg][s].x, x.x, acc[k]); acc[k] = fmaf(w[bf][gg][s].y, x.y, acc[k]);
+                            acc[k] = fmaf(w[bf][gg][s].z, x.z, acc[k]); acc[k] = fmaf(w[bf][gg][s].w, x.w, acc[k]);
+                        }
+                    }
+                }
+                const float tv = s26ts::tsum<P>(acc, lane);
+                mine = __shfl_sync(0xffffffffu, tv, s26ts::tsum_lane<P>(lane < T ? lane : 0));
+            } else {
 #pragma unroll
             for (int k = 0; k < T; ++k) {
                 float acc = 0.0f;
@@ -2496,6 +2529,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
                 }
                 acc = warp_sum(acc);
                 if (lane == k) mine = acc;
+            }
             }
             if (lane < T) {
                 if (applyA[bf][gg]) {
@@ -2569,7 +2603,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
         for (int s = 0; s < Q8_SPB; ++s) {
             const uint8_t* blk = row + (4 * s + bl) * Q8B;
             dq[r][s] = q8_half(q8_ld16(blk));
-            q[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+            q[r][s] = q8_ld32(blk + 2 + 4 * sub);
         }
     }
     float ssp[P];
@@ -2696,7 +2730,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
             for (int s = 0; s < Q8_SPB; ++s) {
                 const uint8_t* blk = row + (4 * s + bl) * Q8B;
                 dq_pre[r][s] = q8_half(q8_ld16(blk));
-                q_pre[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+                q_pre[r][s] = q8_ld32(blk + 2 + 4 * sub);
             }
         }
     }
@@ -2743,7 +2777,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
                 for (int s = 0; s < Q8_SPB; ++s) {
                     const uint8_t* blk = row + (4 * s + bl) * Q8B;
                     dqs[s] = q8_half(q8_ld16(blk));
-                    qs[s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+                    qs[s] = q8_ld32(blk + 2 + 4 * sub);
                 }
             }
         }
@@ -2802,7 +2836,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
                 const int v = 4 * lane + 128 * s;
                 if (v < LR) {
                     const uint8_t* blk = row + (v >> 5) * Q8B;
-                    pq[qq][s] = q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16;
+                    pq[qq][s] = q8_ld32(blk + 2 + (v & 31));
                     pd[qq][s] = q8_half(q8_ld16(blk));
                 } else {
                     pq[qq][s] = 0u; pd[qq][s] = 0.0f;
@@ -2852,7 +2886,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
                 w[s] = v < LR ? q8_four(pq[PF ? qq : 0][s], pd[PF ? qq : 0][s]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             } else if (v < LR) {
                 const uint8_t* blk = row + (v >> 5) * Q8B;
-                w[s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
+                w[s] = q8_four(q8_ld32(blk + 2 + (v & 31)), q8_half(q8_ld16(blk)));
             } else {
                 w[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -2967,7 +3001,7 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : ((UCOLS >= 16 && T >= 
             const int v = 4 * lane + 128 * s;
             if (v < LR) {
                 const uint8_t* blk = row + (v >> 5) * Q8B;
-                w[s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
+                w[s] = q8_four(q8_ld32(blk + 2 + (v & 31)), q8_half(q8_ld16(blk)));
             } else {
                 w[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -3180,7 +3214,7 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_up_q8_split_v2_k
                 if (v < LR) {
                     const uint8_t* blk = row + (v >> 5) * Q8B;
                     dqs[s] = q8_half(q8_ld16(blk));
-                    qs[s] = q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16;
+                    qs[s] = q8_ld32(blk + 2 + (v & 31));
                 } else {
                     dqs[s] = 0.0f;
                     qs[s] = 0u;
@@ -4034,7 +4068,11 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 #if !STRATA_GR_FAST_BUILD
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
         static const int upg = [] { const char* v = std::getenv("STRATA_GR_Q32_G"); const int g = v ? std::atoi(v) : 1; return g == 2 || g == 4 || g == 8 ? g : 1; }();
-        if (upg == 2) gr_up_q8_q32_kernel<T, 2><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+        // sasasin-rdna4: the transposed butterfly for the per-token sums (bitwise the same); STRATA_GR_Q32_TSUM=0: the T butterflies
+        static const bool q32_ts = [] { const char* v = std::getenv("STRATA_GR_Q32_TSUM"); return v == nullptr || v[0] != '0'; }();
+        if (q32_ts && upg == 2) gr_up_q8_q32_kernel<T, 2, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+        else if (q32_ts && upg == 1) gr_up_q8_q32_kernel<T, 1, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+        else if (upg == 2) gr_up_q8_q32_kernel<T, 2><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 4) gr_up_q8_q32_kernel<T, 4><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 8) gr_up_q8_q32_kernel<T, 8><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else gr_up_q8_q32_kernel<T, 1><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);

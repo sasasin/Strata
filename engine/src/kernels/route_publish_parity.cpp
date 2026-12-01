@@ -35,7 +35,59 @@ template <typename T> std::vector<T> get(const T* d, size_t n) {
 template <typename T> void put(T* d, const std::vector<T>& h) { ck(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "H2D"); }
 }  // namespace
 
-int main() {
+// --bench [T]: the fused launch's time in a graph of 48 launches (one a layer), the activation published to mapped host
+// memory as in the engine (x_out, ids_out, seq), ~10% misses, with the plan
+int bench(int T) {
+    constexpr int NE = 512, K = 10, N = 2560, PLAN_INTS = 2048, L = 48;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    std::uniform_int_distribution<int> coin(0, 9);
+    cudaStream_t s;
+    ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+    float* logits = dev<float>((size_t) L * T * NE);
+    float* x = dev<float>((size_t) T * N);
+    int32_t* res = dev<int32_t>((size_t) L * NE);
+    uint8_t* cache = dev<uint8_t>(1);
+    int32_t* ids = dev<int32_t>((size_t) L * T * K);
+    float* w = dev<float>((size_t) L * T * K);
+    int32_t* plan = dev<int32_t>((size_t) L * PLAN_INTS);
+    float* x_out; int32_t* ids_out; uint32_t* seq;
+    ck(cudaHostAlloc((void**) &x_out, (size_t) T * N * 4, cudaHostAllocMapped), "host");
+    ck(cudaHostAlloc((void**) &ids_out, 4096, cudaHostAllocMapped), "host");
+    ck(cudaHostAlloc((void**) &seq, 64, cudaHostAllocMapped), "host");
+    std::vector<float> hl((size_t) L * T * NE);
+    for (auto& v : hl) v = nd(rng);
+    put(logits, hl);
+    std::vector<int32_t> hres((size_t) L * NE);
+    for (auto& r : hres) r = coin(rng) == 0 ? -1 : (int) (&r - hres.data()) % NE * 3 + 1;
+    put(res, hres);
+    const char* nomiss = std::getenv("RPP_NOMISS");
+    if (nomiss && nomiss[0] == '1') { for (auto& r : hres) r = r < 0 ? 7 : r; put(res, hres); }
+    cudaGraph_t g; cudaGraphExec_t ge;
+    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
+    for (int l = 0; l < L; ++l)
+        strata::kernels::native_router_top10_multi_publish(logits + (size_t) l * T * NE, ids + (size_t) l * T * K, w + (size_t) l * T * K, T,
+                                                           res + (size_t) l * NE, NE, cache, nullptr, 4096, plan + (size_t) l * PLAN_INTS,
+                                                           (long long) T * K, x, (int64_t) T * N, x_out, ids_out, seq, s);
+    ck(cudaStreamEndCapture(s, &g), "end");
+    ck(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "inst");
+    cudaEvent_t a, b;
+    cudaEventCreate(&a); cudaEventCreate(&b);
+    for (int i = 0; i < 5; ++i) ck(cudaGraphLaunch(ge, s), "launch");
+    ck(cudaStreamSynchronize(s), "sync");
+    const int it = 50;
+    cudaEventRecord(a, s);
+    for (int i = 0; i < it; ++i) ck(cudaGraphLaunch(ge, s), "launch");
+    cudaEventRecord(b, s);
+    cudaEventSynchronize(b);
+    float ms = 0;
+    cudaEventElapsedTime(&ms, a, b);
+    std::printf("route_publish bench T=%d: %.2f us a launch (48 in a graph, incl. the launch gap)\n", T, ms * 1e3 / (it * L));
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) return bench(argc > 2 ? std::atoi(argv[2]) : 4);
     constexpr int NE = 512, K = 10, N = 2560, TMAX = 8, PLAN_INTS = 2048;
     constexpr long long capx = (long long) TMAX * K;
     std::mt19937 rng(20261128);
