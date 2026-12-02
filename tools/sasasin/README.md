@@ -19,14 +19,14 @@
    ADD=1 tools/sasasin/build_engine.sh
    ```
 
-   バージョンは `<upstream の版>.<YYYYMMDDhhmmss>` になり、`strata components add-build` で `<版>-linux-x86_64-hip-local` として入ります。ビルドにはシステムの ROCm（`/opt/rocm`）を使い、実行時も同じものを読みます。
+   バージョンは `<upstream の版>.<YYYYMMDDhhmmss>` になり、`strata components add-build` で `<版>-linux-x86_64-hip-local` として入ります。ビルドにはシステムの ROCm（`/opt/rocm`）を使い、実行時も同じものを読みます。 モデルが動いている間は、登録だけされて使うエンジンは切り替わりません。`strata launch --stop` の後に `strata components use <フォルダ>` で選びます。
 3. 結果が変わっていないかを確かめます。
 
    ```bash
    tools/sasasin/parity.sh
    ```
 
-4. 性能が落ちていないかを確かめます（下の「測り方」）。
+4. 性能が落ちていないかを確かめます（下の「測り方」。新旧を交互に測る手順は `bench/queue_rebase1.sh` と `queue_rebase2.sh`）。
 5. エンジンは、リリース版と独自ビルドを、それぞれ新しい 3 つを目安に残します。実験中は検証済みの日用ビルドと比較に必要なビルドも残します。古いものは `strata components remove` で消します。消す前に、モデルの設定（`~/.local/share/strata/install/*.json`）の画像を読むプログラムのパスが、消すフォルダを指していないかを確かめてください。
 
 `strata update` を実行すると、使うエンジンが最新のリリース版に戻ります。そのあとは `strata components use <独自ビルドのフォルダ>` で選び直してください。
@@ -470,6 +470,28 @@ Q38FN の現行モデルファイル、1M コンテキスト、VRAM リザーブ
 | 新しいエンジン、`--pcie-frac 0`、`--spec-min-p 0` | 87.4 t/s | +6.7% |
 
 prefill は、この組み合わせではまだ測っていません。
+
+### `main` への rebase の前後（2026-12-02、`main` は `03bb4f48b`、upstream 0.1.72）
+
+日用ブランチの 56 コミットを `8db8753d5` の上から `03bb4f48b`（308 コミット先）の上に載せ直しました。衝突はなく、`git range-diff` で 56 コミットとも中身は同じでした。`parity.sh` は全項目一致です。
+
+旧エンジン `0.1.70.20261202024559` と新エンジン `0.1.72.20261202175712`（コミット `d63563098`）を、Q38FN の preset（一式あり）、キャッシュ 11015 枠、`conversation-spill-mib=0` で測りました。
+
+| 項目 | 旧 | 新 |
+|---|---|---|
+| decode 1 窓の時間（窓の幅を固定、`STRATA_SASASIN_MTP_CUM=0`、4 回の平均） | 21.52 ms（20.91〜22.09） | 21.44 ms（21.27〜21.64） |
+| decode の速さ（同上） | 93.8 tok/s（89.8〜98.5） | 96.0 tok/s（94.0〜98.0） |
+| decode 1 窓の時間（preset どおり、2 回） | 20.55、20.18 ms | 21.11、20.71 ms |
+| decode の速さ（preset どおり、2 回） | 99.2、98.4 tok/s | 96.5、93.7 tok/s |
+| 空の会話の 18K（速い状態の要求） | 約 3815 tok/s | 約 3815 tok/s |
+| 128K の上の 18K（2 回） | 3591、3589 tok/s | 3592、3589 tok/s |
+| 空き VRAM（空の会話の測定、2 回） | 5040、5040 MiB | 4940、5036 MiB |
+| decode の窓の出力（`kl_decode.py`、`STRATA_SASASIN_OPTIN=0`、4995 位置、短い文脈） | 比較元 | バイト単位で同じ |
+
+- preset どおりの 2 回ずつでは新しい方の窓が約 2.7% 遅く見えましたが、4 回ずつの測り直しでは差が出ませんでした。差は起動ごとの揺れの中です。
+- 空の会話の 18K の遅い状態（約 2830 tok/s）は、新旧どちらにも 1 回ずつ出ました。
+- 一式ありの出力と、128K の上の出力は、新旧で比べていません。
+- 測定の手順は `bench/queue_rebase1.sh`（交互の測定、KL、日用サーバーの起動し直し）と `bench/queue_rebase2.sh`（decode だけを 4 回ずつ）です。どちらも `TAG 旧の版 新の版` を渡します。
 
 ### prefill（18K トークン、チャンク 16384、`--set conversation-spill-mib=0`）
 
