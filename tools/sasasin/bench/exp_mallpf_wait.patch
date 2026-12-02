@@ -1,0 +1,233 @@
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index a379ed0e2..196bdf353 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -65,6 +65,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+                           src/kernels/cuda/gdn.cu
+                           src/kernels/cuda/qsa.cu
+                           src/kernels/cuda/elementwise.cu
++                          src/kernels/cuda/sasasin_mallpf.cu
+                           src/kernels/cuda/bf16_gemv.cu
+                           src/kernels/cuda/native_mmvq.cu
+                           src/kernels/cuda/native_bf16.cu
+diff --git a/engine/include/strata/kernels/sasasin_mallpf.hpp b/engine/include/strata/kernels/sasasin_mallpf.hpp
+new file mode 100644
+index 000000000..c3dcfd3b1
+--- /dev/null
++++ b/engine/include/strata/kernels/sasasin_mallpf.hpp
+@@ -0,0 +1,29 @@
++// include/strata/kernels/sasasin_mallpf.hpp - sasasin-linux-x86_64-hip-rdna4-hc: while the verify window waits for the CPU
++// experts' rows, read the NEXT layer's dense weights once so they sit in the Infinity Cache (64 MB on the R9700) when
++// the next layer reads them (opt-in STRATA_SASASIN_MALL_PF=1).
++//
++// The wait is copy_rows_from_mapped_after: its blocks spin on the CPU's flag, and the GPU's memory is idle meanwhile
++// (~46 us a layer on Q38FN at width 3).  This launch is that kernel with more blocks: the first `rows` blocks are the copy,
++// unchanged; the others read one dword a 128-byte line of the ranges, in order, and stop as soon as the CPU's flag is
++// there, so the wait does not grow by more than one round of their reads.  They write nothing, so the window's values
++// are the same bits.  The HC read of 3.5 MB takes ~5 us from the Infinity Cache against ~12 us from memory
++// (tools/sasasin/bench/micro/hcload.hip).
++#pragma once
++
++#include "strata/kernels/verify_kernels.hpp"   // L2PrefetchSet
++
++#include <cstdint>
++
++namespace strata::kernels {
++
++/// STRATA_SASASIN_MALL_PF=1 (0 or unset: off)
++bool sasasin_mall_pf_on();
++/// STRATA_SASASIN_MALL_PF_MIB (default 40): the most a layer's set takes, in the order the layer reads its weights
++long sasasin_mall_pf_mib();
++/// copy_rows_from_mapped_after, plus `pf_blocks` blocks (STRATA_SASASIN_MALL_PF_BLOCKS, default 96) reading `pf` while the
++/// flag is below `value`
++void copy_rows_from_mapped_after_pf(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
++                                    int64_t width, const int32_t* hit_rows, const int32_t* count, const L2PrefetchSet& pf,
++                                    void* stream);
++
++}  // namespace strata::kernels
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index c57c55f81..5b72120b7 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -74,6 +74,7 @@
+ #include "strata/kernels/sampler.hpp"
+ #include "strata/core/progress.hpp"
+ #include "strata/kernels/shared_expert.hpp"
++#include "strata/kernels/sasasin_mallpf.hpp"
+ #include "strata/kernels/verify_kernels.hpp"
+ #if defined(STRATA_HAVE_DFLASH2)
+ #include "strata/kernels/dflash2.hpp"
+@@ -1573,8 +1574,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #else
+     constexpr bool l2pf_cuda = true;
+ #endif
+-    if (l2pf_cuda && l2pf_env != 0 && G == 1 && !batch_rec_ && !prof_on_ && !ar_on()) {
+-        static const long l2pf_mib = [] { const char* e = std::getenv("STRATA_L2_PF_MIB"); return e != nullptr ? std::atol(e) : 0L; }();
++    // sasasin-rdna4 STRATA_SASASIN_MALL_PF=1 (kernels/sasasin_mallpf.hpp): the same per-layer sets, read on HIP by extra blocks
++    // of the CPU rows' wait (no side stream), capped at STRATA_SASASIN_MALL_PF_MIB
++    const bool mall_pf = strata::kernels::sasasin_mall_pf_on() && G == 1 && !batch_rec_ && !prof_on_ && !ar_on();
++    if ((l2pf_cuda && l2pf_env != 0 && G == 1 && !batch_rec_ && !prof_on_ && !ar_on()) || mall_pf) {
++        static const long l2pf_mib = [] { const char* e = std::getenv("STRATA_L2_PF_MIB"); return e != nullptr ? std::atol(e) : strata::kernels::sasasin_mall_pf_mib(); }();
+         l2pf.resize((size_t) g.n_layers);
+         std::vector<std::vector<std::pair<int, std::pair<const void*, uint64_t>>>> per((size_t) g.n_layers);
+         for (const auto& kv : wt.all()) {
+@@ -1614,8 +1618,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         static bool l2pf_said = false;
+         if (!l2pf_said) {
+             l2pf_said = true;
+-            std::fprintf(stderr, "strata: STRATA_L2_PF=%d: next-layer dense-weight L2 prefetch while the window waits for CPU experts (largest layer %.1f MiB%s)\n",
+-                         l2pf_env, (double) max_layer / 1048576.0, l2pf_mib > 0 ? ", capped" : "");
++            std::fprintf(stderr, "strata: %s: next-layer dense-weight %s while the window waits for CPU experts (largest layer %.1f MiB%s)\n",
++                         mall_pf ? "STRATA_SASASIN_MALL_PF=1" : "STRATA_L2_PF", mall_pf ? "reads into the Infinity Cache" : "L2 prefetch",
++                         (double) max_layer / 1048576.0, l2pf_mib > 0 ? ", capped" : "");
+         }
+     }
+     const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer;   // STRATA_SIDE_MIXER wins
+@@ -2884,7 +2889,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             stamp(l, 19, grp);
+             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+             stamp(l, 20, grp);
+-            if (!l2pf.empty() && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
++            if (!mall_pf && !l2pf.empty() && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
+                 ev_fork_ != nullptr && ev_join_ != nullptr) {
+                 note_prio_fork(cs);
+                 cudaEventRecord(ev_fork_, cs);
+@@ -2896,7 +2901,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
+             if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+             stamp(l, 23, grp);
+-            if (fuse_rows)
++            if (fuse_rows && mall_pf && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0)   // sasasin-rdna4: the next layer's reads ride the wait
++                strata::kernels::copy_rows_from_mapped_after_pf(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
++                                                                p_dst, p_counts + 1, l2pf[(size_t) (l + 1)], cs);
++            else if (fuse_rows)
+                 copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                             p_dst, p_counts + 1, cs);
+             else if (dec_batch)
+@@ -2948,7 +2956,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+             stamp(l, 22, grp);
+             }   // !skip_pcie_
+-            if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
++            if (!mall_pf && !l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
+                 ev_fork_ != nullptr && ev_join_ != nullptr) {
+                 // BW-5: the wait for the CPU's rows starts here: pull the next layer's dense weights into L2 meanwhile (the join
+                 // below the CPU rows is the one the shared expert's fork already uses)
+@@ -2974,6 +2982,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 stamp(l, 23, grp);
+                 if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
+                     remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
++                else if (fuse_rows && mall_pf && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0)   // sasasin-rdna4: + the next layer's reads
++                    strata::kernels::copy_rows_from_mapped_after_pf(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
++                                                                    p_dst, p_counts + 1, l2pf[(size_t) (l + 1)], cs);
+                 else if (fuse_rows)   // the wait folded into the copy's blocks
+                     copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                                 p_dst, p_counts + 1, cs);
+diff --git a/engine/src/kernels/cuda/sasasin_mallpf.cu b/engine/src/kernels/cuda/sasasin_mallpf.cu
+new file mode 100644
+index 000000000..e9693dc1f
+--- /dev/null
++++ b/engine/src/kernels/cuda/sasasin_mallpf.cu
+@@ -0,0 +1,102 @@
++// src/kernels/cuda/sasasin_mallpf.cu - see include/strata/kernels/sasasin_mallpf.hpp.
++#include "strata/kernels/sasasin_mallpf.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++
++namespace strata::kernels {
++
++namespace {
++constexpr unsigned kLine = 128;          // bytes a read covers (an L2 line)
++constexpr int kPfThreads = 128;          // the copy kernel's block size
++constexpr int kLinesPerRound = 2 * kPfThreads;   // 32 KB a block between two looks at the flag
++
++__device__ __forceinline__ void pf_pause() {
++#if defined(__HIP_PLATFORM_AMD__)
++    __builtin_amdgcn_s_sleep(2);
++#endif
++}
++
++// copy_rows_from_mapped_kernel (elementwise.cu) for blocks < rows; the reads for the others
++__global__ void __launch_bounds__(kPfThreads) copy_rows_pf_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
++                                                                 const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
++                                                                 const volatile uint32_t* wait_flag, uint32_t wait_value, int rows,
++                                                                 const L2PrefetchSet s, unsigned total_lines) {
++    if ((int) blockIdx.x < rows) {
++        const int row = blockIdx.x;
++        __shared__ int hit;
++        if (threadIdx.x == 0) {
++            while (*wait_flag < wait_value) pf_pause();
++            __threadfence_system();
++            int h = 0;
++            const int c = *count;
++            for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
++            hit = h;
++        }
++        __syncthreads();
++        float4* d = dst + (int64_t) row * row4;
++        if (hit) {
++            for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        } else {
++            const volatile float4* sr = src + (int64_t) row * row4;
++            for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(sr)[i];
++        }
++        return;
++    }
++    __shared__ int stop;
++    const unsigned pb = blockIdx.x - rows, npb = gridDim.x - rows;
++    uint32_t acc = 0;
++    for (unsigned base = pb * kLinesPerRound; base < total_lines; base += npb * kLinesPerRound) {
++        if (threadIdx.x == 0) stop = *wait_flag >= wait_value;
++        __syncthreads();
++        if (stop) break;
++#pragma unroll
++        for (int j = 0; j < kLinesPerRound / kPfThreads; ++j) {
++            const unsigned line = base + j * kPfThreads + threadIdx.x;
++            if (line < total_lines) {
++                int r = 0;
++                while (r + 1 < s.n && s.first_chunk[r + 1] <= line) ++r;
++                const unsigned long long a = s.ptr[r] + (unsigned long long) (line - s.first_chunk[r]) * kLine;
++                acc ^= *reinterpret_cast<const uint32_t*>(a);
++            }
++        }
++        __syncthreads();   // (stop is written again)
++    }
++    if (acc == 0x9e3779b9u && threadIdx.x == 1023) dst[0].x = 0.0f;   // never: keeps the reads
++}
++}  // namespace
++
++bool sasasin_mall_pf_on() {
++    static const bool on = [] { const char* e = std::getenv("STRATA_SASASIN_MALL_PF"); return e != nullptr && e[0] == '1'; }();
++    return on;
++}
++long sasasin_mall_pf_mib() {
++    static const long v = [] { const char* e = std::getenv("STRATA_SASASIN_MALL_PF_MIB"); return e != nullptr ? std::atol(e) : 40L; }();
++    return v;
++}
++
++void copy_rows_from_mapped_after_pf(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
++                                    int64_t width, const int32_t* hit_rows, const int32_t* count, const L2PrefetchSet& pf,
++                                    void* stream) {
++    if (rows <= 0) return;
++    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
++        std::fprintf(stderr, "copy_rows_from_mapped_after_pf: width must be a multiple of 4 and both pointers 16-byte aligned\n");
++        std::exit(1);
++    }
++    L2PrefetchSet s = pf;
++    unsigned total = 0;
++    for (int i = 0; i < s.n; ++i) {
++        s.first_chunk[i] = total;
++        total += (unsigned) ((s.bytes[i] + kLine - 1) / kLine);
++    }
++    s.first_chunk[s.n] = total;
++    static const int blocks_env = [] { const char* e = std::getenv("STRATA_SASASIN_MALL_PF_BLOCKS"); return e != nullptr ? std::atoi(e) : 96; }();
++    const int pfb = total > 0 ? std::max(1, std::min(blocks_env, 1024)) : 0;
++    copy_rows_pf_kernel<<<(unsigned) (rows + pfb), kPfThreads, 0, (cudaStream_t) stream>>>(
++        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value, (int) rows, s, total);
++}
++
++}  // namespace strata::kernels
