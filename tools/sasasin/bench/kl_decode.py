@@ -59,8 +59,18 @@ def engine_dir(v: str) -> pathlib.Path:
     return hits[0]
 
 
+def control_dir() -> pathlib.Path:
+    """The Terminal's folder in use (`strata update` moves it); its expert-profile.bin is the one the preset starts with."""
+    c = D / "components" / "control"
+    p = c / json.loads((c / "active.json").read_text())["folder"]
+    if not (p / "data" / "expert-profile.bin").is_file():
+        sys.exit(f"no data/expert-profile.bin in {p}")
+    return p
+
+
 def cmd_run(a) -> int:
     e = engine_dir(a.engine)
+    ctl = control_dir()
     OUT.mkdir(parents=True, exist_ok=True)
     wrap = OUT / "engine.sh"
     wrap.write_text('#!/bin/bash\n# the preset\'s K/V over quant_quality.py\'s fixed --kv fp16 (the last --kv wins)\n'
@@ -68,10 +78,10 @@ def cmd_run(a) -> int:
     wrap.chmod(0o755)
     args = ["--pack", f"{D}/Strata-data/packs/unsloth-ud-iq2_xs",
             "--native", f"{D}/Strata-data/models/unsloth-UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf",
-            "--expert-profile", f"{D}/components/control/0.1.70/data/expert-profile.bin", "--mtp", f"{D}/Strata-data/mtp/rt",
+            "--expert-profile", f"{ctl}/data/expert-profile.bin", "--mtp", f"{D}/Strata-data/mtp/rt",
             "--rope-scaling", "yarn", "--rope-scale", "4", "--adapt-async", "0", "--aux-cpus", "auto", "--mmap-experts",
             "--resident-budget-gib", "30", "--spec", str(a.spec), "--spec-min-p", "0", "--vram-reserve-mib", "5120"]
-    cfg = {"exe": str(wrap), "args": args, "cwd": f"{D}/components/control/0.1.70", "lib_dirs": [str(e)],
+    cfg = {"exe": str(wrap), "args": args, "cwd": str(ctl), "lib_dirs": [str(e)],
            "env": {"HSA_USERPTR_FOR_PAGED_MEM": "0", "GPU_PINNED_MIN_XFER_SIZE": "1048576"}}
     (OUT / f"{a.label}.config.json").write_text(json.dumps(cfg, indent=1))
     env = dict(os.environ, KLD_ENGINE=str(e), KLD_KV=a.kv)
