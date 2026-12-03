@@ -1639,6 +1639,93 @@ struct PrefillWarmer {
     }
 };
 
+// sasasin (STRATA_PF_ROCR_COPY=1, HIP only): the streamed experts' host-to-device copies straight through ROCr
+// (hsa_amd_memory_async_copy_on_engine) on SDMA engine 1, each ring slot's completion an hsa_signal the compute stream waits
+// for with hipStreamWaitValue64.  The HIP copy path (CLR 7.17 on gfx1201) assigns every stream's copies to engine 0 and
+// turns each copy's event record and cross-stream wait into queue packets whose cost depends on which hardware queue the
+// streams landed on: tools/sasasin/bench/micro/h2d.hip ran the same loop at 22.4 or 13.7 GB/s by stream creation order alone,
+// and h2d_mix.hip (the prompt path's pattern: groups of 32 copies, a consumer kernel per group) 19.6 GB/s on HIP against 24.1
+// on ROCr (22.4 / 26.4 without the consumer's work).  The same bytes into the same slots in the same order: the same bits.
+// ROCr is reached with dlopen / dlsym (the HIP runtime has loaded it already), so the build needs no new library.
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+}  // namespace strata::prefill (reopened below)
+#include <dlfcn.h>
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
+namespace strata::prefill {
+namespace rocr_copy {
+struct Api {
+    decltype(&hsa_iterate_agents) iterate_agents = nullptr;
+    decltype(&hsa_agent_get_info) agent_get_info = nullptr;
+    decltype(&hsa_signal_create) signal_create = nullptr;
+    decltype(&hsa_signal_destroy) signal_destroy = nullptr;
+    decltype(&hsa_signal_store_relaxed) signal_store_relaxed = nullptr;
+    decltype(&hsa_signal_load_relaxed) signal_load_relaxed = nullptr;
+    decltype(&hsa_signal_wait_scacquire) signal_wait_scacquire = nullptr;
+    decltype(&hsa_amd_signal_value_pointer) signal_value_pointer = nullptr;
+    decltype(&hsa_amd_memory_async_copy_on_engine) copy_on_engine = nullptr;
+    hsa_agent_t cpu{}, gpu{};
+    bool ok = false;
+};
+// the switch, read once: STRATA_PF_ROCR_COPY=1 (opt-in)
+inline bool wanted() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_ROCR_COPY"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+// ROCr's entry points and the CPU and GPU agents of `device` (matched by PCI bus/device/function); nullptr (and a line saying
+// why, once) when anything is missing
+inline const Api* api(int device) {
+    static Api a[16];
+    static int state[16] = {};   // 0 not tried, 1 ok, 2 failed
+    if (device < 0 || device >= 16) return nullptr;
+    if (state[device] == 1) return &a[device];
+    if (state[device] == 2) return nullptr;
+    state[device] = 2;
+    Api& x = a[device];
+    void* h = dlopen("libhsa-runtime64.so.1", RTLD_NOW | RTLD_NOLOAD);
+    if (h == nullptr) h = dlopen("libhsa-runtime64.so.1", RTLD_NOW);
+    auto sym = [&](auto& f, const char* name) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(h ? dlsym(h, name) : nullptr); return f != nullptr; };
+    bool ok = h != nullptr;
+    ok = ok && sym(x.iterate_agents, "hsa_iterate_agents") && sym(x.agent_get_info, "hsa_agent_get_info") &&
+         sym(x.signal_create, "hsa_signal_create") && sym(x.signal_destroy, "hsa_signal_destroy") &&
+         sym(x.signal_store_relaxed, "hsa_signal_store_relaxed") && sym(x.signal_load_relaxed, "hsa_signal_load_relaxed") &&
+         sym(x.signal_wait_scacquire, "hsa_signal_wait_scacquire") && sym(x.signal_value_pointer, "hsa_amd_signal_value_pointer") &&
+         sym(x.copy_on_engine, "hsa_amd_memory_async_copy_on_engine");
+    int bdf = -1;
+    {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) bdf = (prop.pciBusID << 8) | (prop.pciDeviceID << 3);
+        else (void) cudaGetLastError();
+    }
+    struct Find { const Api* a; int bdf; hsa_agent_t cpu{}, gpu{}; };
+    Find f{&x, bdf};
+    if (ok)
+        x.iterate_agents([](hsa_agent_t ag, void* d) -> hsa_status_t {
+            Find& f = *static_cast<Find*>(d);
+            hsa_device_type_t t{};
+            f.a->agent_get_info(ag, HSA_AGENT_INFO_DEVICE, &t);
+            if (t == HSA_DEVICE_TYPE_CPU && !f.cpu.handle) f.cpu = ag;
+            if (t == HSA_DEVICE_TYPE_GPU && !f.gpu.handle) {
+                uint32_t b = 0;
+                f.a->agent_get_info(ag, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_BDFID, &b);
+                if ((int) (b & ~7u) == f.bdf) f.gpu = ag;
+            }
+            return HSA_STATUS_SUCCESS;
+        }, &f);
+    ok = ok && f.cpu.handle && f.gpu.handle;
+    if (!ok) {
+        std::fprintf(stderr, "strata prefill: STRATA_PF_ROCR_COPY=1 is not used: %s\n",
+                     h == nullptr ? "libhsa-runtime64.so.1 not found" : bdf < 0 ? "the device's PCI address is unknown"
+                                                                       : "an ROCr entry point or agent is missing");
+        return nullptr;
+    }
+    x.cpu = f.cpu; x.gpu = f.gpu; x.ok = true;
+    state[device] = 1;
+    return &x;
+}
+}  // namespace rocr_copy
+#endif
+
 struct Prefill::Impl {
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
@@ -1780,6 +1867,25 @@ struct Prefill::Impl {
     std::unique_ptr<PrefillWarmer> warmer;   // STRATA_PREFILL_WARM=1: the per-layer walk's page warming
     std::vector<std::vector<int64_t>> warm_prev;   // per layer: the file-tier experts of the previous chunk
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    // STRATA_PF_ROCR_COPY: each ring slot's ROCr copy completion (1 while in flight, 0 done) and its value's address; the
+    // slots filled that way since the last drain (rocr_pending)
+    const rocr_copy::Api* rocr = nullptr;
+    hsa_signal_t rocr_sig[RING_MAX] = {};
+    uint64_t* rocr_val[RING_MAX] = {};
+    bool rocr_pending[RING_MAX] = {};
+    // every ROCr copy in flight has landed (host wait): before the copy stream is synchronized or the issuer is gone
+    void rocr_drain() {
+        if (rocr == nullptr) return;
+        for (int i = 0; i < RING_MAX; ++i)
+            if (rocr_pending[i]) {
+                rocr->signal_wait_scacquire(rocr_sig[i], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
+                rocr_pending[i] = false;
+            }
+    }
+#else
+    void rocr_drain() {}
+#endif
     bool stage_live[RING_MAX] = {};
     // the event that releases each ring slot: its own `used`, or - when an MMQ group is gathered in one launch - the
     // `used` of the last slot gathered with it, recorded once for all of them (a later record only waits longer)
@@ -2703,6 +2809,24 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
         if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (rocr_copy::wanted() && m.rocr == nullptr) {   // STRATA_PF_ROCR_COPY: one GPU-consumed signal per ring slot
+        const rocr_copy::Api* a = rocr_copy::api(m.device);
+        bool sok = a != nullptr;
+        for (int i = 0; sok && i < ring_cap(); ++i) {
+            volatile hsa_signal_value_t* vp = nullptr;
+            sok = a->signal_create(0, 1, &a->gpu, &m.rocr_sig[i]) == HSA_STATUS_SUCCESS &&
+                  a->signal_value_pointer(m.rocr_sig[i], &vp) == HSA_STATUS_SUCCESS;
+            m.rocr_val[i] = (uint64_t*) vp;
+        }
+        if (sok) {
+            m.rocr = a;
+            std::fprintf(stderr, "strata prefill: STRATA_PF_ROCR_COPY=1: the streamed experts go up through ROCr on SDMA engine 1\n");
+        } else if (a != nullptr) {
+            std::fprintf(stderr, "strata prefill: STRATA_PF_ROCR_COPY=1 is not used: the slot signals could not be made\n");
+        }
+    }
+#endif
     if (!m.stager) {
         m.stager = std::make_unique<Stager>();
         const int hw = (int) std::thread::hardware_concurrency();
@@ -3166,6 +3290,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }
+    m.rocr_drain();
     if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
         (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
         err = "prefill: relayout: the stream failed";
@@ -3214,7 +3339,7 @@ void Prefill::set_ring_room_active(bool on) {
 bool Prefill::idle(std::string& err) {
     Impl& m = *impl_;
     if ((m.cs && cudaStreamSynchronize(m.cs) != cudaSuccess) ||
-        (m.copy && cudaStreamSynchronize(m.copy) != cudaSuccess) ||
+        (m.rocr_drain(), m.copy && cudaStreamSynchronize(m.copy) != cudaSuccess) ||
         (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
         (void) cudaGetLastError();
         err = "prefill: the prompt path's streams failed";
@@ -5198,6 +5323,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (auto& r : rec_of) r.store(-1, std::memory_order_relaxed);
         std::atomic<size_t> a_rec{0};   // 1 + the last entry whose copied event is recorded
         int64_t iss_waits = 0, iss_dedup = 0;
+        // STRATA_PF_ROCR_COPY: this walk's copies through ROCr when every entry is a direct DMA from page-locked RAM (no
+        // stager job, whose buffer release rides on a HIP event) and the plain walk runs (no routed stream, no sparse or
+        // deduplicated copy events, whose bookkeeping assumes the HIP copy stream)
+        bool rocr_walk = false;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (threaded_issue && m.rocr != nullptr && !rs_on && !sparse_copied && !copy_wait_dedupe) {
+            rocr_walk = true;
+            for (const StreamEntry& en : seq) if (en.job >= 0) { rocr_walk = false; break; }
+        }
+#endif
         if (threaded_issue) {
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("strata-issue");
@@ -5260,6 +5395,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int rel = m.used_of[sl];
                         if (copy_wait_dedupe && strata::prefill::copy_wait_dedupe_ok(idx, m.ring, MMQ_GROUP, rel, prev_rel)) {
                             ++iss_dedup;
+                        } else if (rocr_walk) {   // the consumer gave the slot back: waited on the host (no HIP copy stream)
+                            while (cudaEventQuery(m.used[rel]) == cudaErrorNotReady) {
+                                if (a_stop.load(std::memory_order_acquire)) return;
+                                std::this_thread::yield();
+                            }
+                            ++iss_waits;
                         } else {
                             cudaStreamWaitEvent(m.copy, m.used[rel], 0);
                             ++iss_waits;
@@ -5268,6 +5409,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
                         prev_rel = -1;
                     }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                    if (rocr_walk) {   // en.job < 0 here: the page-locked RAM copy's address is its device address too
+                        m.rocr->signal_store_relaxed(m.rocr_sig[sl], 1);
+                        m.rocr_pending[sl] = true;
+                        if (m.rocr->copy_on_engine(m.stage_dev[sl], m.rocr->gpu, en.blob, m.rocr->cpu, bytes, 0, nullptr,
+                                                   m.rocr_sig[sl], HSA_AMD_SDMA_ENGINE_1, true) != HSA_STATUS_SUCCESS) {
+                            std::fprintf(stderr, "prefill: STRATA_PF_ROCR_COPY: the copy of layer %d expert %d failed\n", (int) en.l, (int) en.e);
+                            std::abort();
+                        }
+                        ++iss_dma;
+                    } else
+#endif
                     if (en.job < 0) {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                         ++iss_dma;
@@ -5277,7 +5430,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                         m.stager->issued_one(en.job, m.copy);
                     }
-                    if (!sparse_copied) cudaEventRecord(m.copied[sl], m.copy);
+                    if (!sparse_copied && !rocr_walk) cudaEventRecord(m.copied[sl], m.copy);
                     else if (strata::prefill::copy_event_due(idx, seq.size(), copy_event_every)) record(idx);
                     m.stage_live[sl] = true;
                     iss_ms += ms_since(th);
@@ -5297,6 +5450,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // (sparse_copied) on the first recorded entry at or after it.  That event's slot cannot be re-recorded before k
         // is given back (the issuer stays a ring ahead).
         auto wait_copied = [&](size_t k, size_t slot) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (rocr_walk) {   // one SDMA engine, in order: entry k's signal covers the entries before it
+                hipStreamWaitValue64(m.cs, m.rocr_val[slot], 0, hipStreamWaitValueEq, ~0ull);
+                return;
+            }
+#endif
             if (!sparse_copied) {
                 cudaStreamWaitEvent(m.cs, m.copied[slot], 0);
                 return;
@@ -5363,6 +5522,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                 a_stop.store(true, std::memory_order_release);
                 if (issuer.joinable()) issuer.join();
+                m.rocr_drain();
                 if (stream_all) m.stager->finish();
                 if (m.pp != nullptr && m.pp->s != nullptr) {
                     const core::OnDevice od(m.pp->dev);
@@ -8651,6 +8811,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
         if (issuer.joinable()) {
             issuer.join();
+            if (rocr_walk) m.rocr_drain();
             stats_.ms_experts_host += iss_ms;
             stats_.experts_streamed += iss_streamed;
             stats_.experts_dma += iss_dma;
@@ -8895,6 +9056,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         return false;
     }
     // (PR #121) an expert copy that failed on the copy stream surfaces here, not in the next request
+    m.rocr_drain();
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
@@ -10561,6 +10723,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    m.rocr_drain();
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;

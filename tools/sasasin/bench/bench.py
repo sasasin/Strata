@@ -98,7 +98,7 @@ def start(env: dict, largs: list[str]) -> str:
     subprocess.run(["strata", "launch", "--stop", "--preset", PRESET], capture_output=True)
     time.sleep(10)
     off = log_size()
-    full = dict(os.environ, STRATA_PREFILL_TIMING="1", **env)
+    full = {**os.environ, "STRATA_PREFILL_TIMING": "1", **env}   # env may set STRATA_PREFILL_TIMING=2
     r = subprocess.run(["timeout", "1500", "strata", "launch", "--preset", PRESET, "--no-tui", "--drafting", "auto", *largs],
                        env=full, capture_output=True, text=True)
     if r.returncode != 0:

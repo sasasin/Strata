@@ -53,7 +53,13 @@ int main(int argc, char** argv) {
     std::printf("  register %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     const int ring = 96;
     uint8_t* dev = nullptr; CK(hipMalloc(&dev, (size_t) ring * blob));
-    hipStream_t cp, cs, bs; CK(hipStreamCreateWithFlags(&cp, hipStreamNonBlocking)); CK(hipStreamCreateWithFlags(&cs, hipStreamNonBlocking)); CK(hipStreamCreateWithFlags(&bs, hipStreamNonBlocking));
+    // ORDER2=1: the streams made in the order cp, cp2, cs, bs (cp's copies ran at 13.7 instead of 22.4 GB/s on gfx1201, CLR 7.17);
+    // unset: cp, cs, bs, cp2
+    hipStream_t cp, cp2, cs, bs; CK(hipStreamCreateWithFlags(&cp, hipStreamNonBlocking));
+    if (getenv("ORDER2")) CK(hipStreamCreateWithFlags(&cp2, hipStreamNonBlocking));
+    CK(hipStreamCreateWithFlags(&cs, hipStreamNonBlocking)); CK(hipStreamCreateWithFlags(&bs, hipStreamNonBlocking));
+    if (!getenv("ORDER2")) CK(hipStreamCreateWithFlags(&cp2, hipStreamNonBlocking));
+    const bool two = getenv("TWO") != nullptr;   // TWO=1: even copies on one stream, odd ones on a second
     std::vector<hipEvent_t> copied(ring), used(ring);
     for (int i = 0; i < ring; ++i) { CK(hipEventCreateWithFlags(&copied[i], hipEventDisableTiming)); CK(hipEventCreateWithFlags(&used[i], hipEventDisableTiming)); }
     float4* bb = nullptr; size_t bn = (size_t) 1 << 26;   // 1 GiB of float4
@@ -66,14 +72,19 @@ int main(int argc, char** argv) {
         auto s = std::chrono::steady_clock::now();
         for (size_t k = 0; k < N; ++k) {
             const int sl = (int) (k % ring);
-            if (k >= (size_t) ring) CK(hipStreamWaitEvent(cp, used[sl], 0));
+            hipStream_t cp_ = two && (k & 1) ? cp2 : cp;
+            static const int every = getenv("EVERY") ? std::atoi(getenv("EVERY")) : 1;   // EVERY=n: the events on every n-th copy
+            const bool ev = getenv("NOEV") == nullptr && (k % every == (size_t) every - 1 || k + 1 == N);   // NOEV=1: no events
+            if (ev && k >= (size_t) ring) CK(hipStreamWaitEvent(cp_, used[sl], 0));
             const size_t b = (getenv("SEQ") ? k % nblobs : rng() % nblobs);
-            CK(hipMemcpyAsync(dev + (size_t) sl * blob, arena + b * blob, blob, hipMemcpyHostToDevice, cp));
-            CK(hipEventRecord(copied[sl], cp));
-            CK(hipStreamWaitEvent(cs, copied[sl], 0));
-            CK(hipEventRecord(used[sl], cs));
+            CK(hipMemcpyAsync(dev + (size_t) sl * blob, arena + b * blob, blob, hipMemcpyHostToDevice, cp_));
+            if (ev) {
+                CK(hipEventRecord(copied[sl], cp_));
+                CK(hipStreamWaitEvent(cs, copied[sl], 0));
+                CK(hipEventRecord(used[sl], cs));
+            }
         }
-        CK(hipStreamSynchronize(cp));
+        CK(hipStreamSynchronize(cp)); CK(hipStreamSynchronize(cp2));
         if (bb && hipStreamQuery(bs) == hipSuccess) std::printf("  (the busy kernel ended before the copies)\n");
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s).count();
         std::printf("  pass %d: %zu x %zu KB in %.1f ms: %.2f GB/s, %.1f us a blob\n", pass, N, blob >> 10, ms, N * (double) blob / ms / 1e6, ms * 1e3 / N);
