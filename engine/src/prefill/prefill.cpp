@@ -896,9 +896,17 @@ inline int ring_slots(size_t T) {
             const char* e = std::getenv("STRATA_GFX12_RING");
             return !(e != nullptr && e[0] == '0') && strata::kernels::qsa_prompt_attn_matrix_cores_gfx12();
         }();
-        if (!deeper || (int64_t) T >= 12288) return 96;
         const int64_t per = MAXBLOB();
         const int cap = per > 0 ? (int) std::max<int64_t>(96, (int64_t) (800u << 20) / per) : 96;
+        // sasasin (2026-12-04): chunks of 12288 and more take 256 slots too.  With the faster prompt kernels a layer's ~360 streamed
+        // experts (~21 ms of PCIe) no longer hide behind its 96-slot head start: R9700, Q38FN UD-IQ2_XS with STRATA_SASASIN_OPTIN=1,
+        // 18K prompt in 16384 + 1592, 2 interleaved rounds of 7 requests: ring 96 3505-3546 tok/s ("wait copy" ~714 ms), 192
+        // 3805-3843, 256 3937-3980 (wait copy 14 ms), 384 3931-3978; free VRAM the same (the ring is lent cache slots), the RAM
+        // copy's lend region 6.10 -> 6.43 GiB.  Staging depth only: the same products on the same values.
+        // STRATA_GFX12_RING_BIG=0 keeps 96 above 12288 (as before).
+        static const bool big = [] { const char* e = std::getenv("STRATA_GFX12_RING_BIG"); return !(e != nullptr && e[0] == '0'); }();
+        if (!deeper) return 96;
+        if ((int64_t) T >= 12288) return big ? std::min(cap, 256) : 96;
         return std::min(cap, (int64_t) T <= 6144 ? 256 : 192);
     }
 #endif
