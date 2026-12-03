@@ -134,6 +134,7 @@ bool ple_batch_enabled() {
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -898,13 +899,11 @@ inline int ring_slots(size_t T) {
         }();
         const int64_t per = MAXBLOB();
         const int cap = per > 0 ? (int) std::max<int64_t>(96, (int64_t) (800u << 20) / per) : 96;
-        // sasasin (2026-12-04): chunks of 12288 and more take 256 slots too.  With the faster prompt kernels a layer's ~360 streamed
-        // experts (~21 ms of PCIe) no longer hide behind its 96-slot head start: R9700, Q38FN UD-IQ2_XS with STRATA_SASASIN_OPTIN=1,
-        // 18K prompt in 16384 + 1592, 2 interleaved rounds of 7 requests: ring 96 3505-3546 tok/s ("wait copy" ~714 ms), 192
-        // 3805-3843, 256 3937-3980 (wait copy 14 ms), 384 3931-3978; free VRAM the same (the ring is lent cache slots), the RAM
-        // copy's lend region 6.10 -> 6.43 GiB.  Staging depth only: the same products on the same values.
-        // STRATA_GFX12_RING_BIG=0 keeps 96 above 12288 (as before).
-        static const bool big = [] { const char* e = std::getenv("STRATA_GFX12_RING_BIG"); return !(e != nullptr && e[0] == '0'); }();
+        // sasasin (2026-12-04, STRATA_GFX12_RING_BIG=1, opt-in): chunks of 12288 and more take 256 slots too.  It only helped
+        // under ROCP_TOOL_ATTACH=1 (the profiler's attach thread slows the expert copies: ring 96 3505-3546 tok/s with "wait copy"
+        // ~714 ms, 256 3937-3980 with 14 ms); a plain start (bench.py, chunk pinned at 16384) runs both at ~3,830-3,845 with ~218 ms
+        // of wait copy, and the RAM copy's lend region grows 6.10 -> 6.43 GiB.  So it stays off.  The same bits either way.
+        static const bool big = [] { const char* e = std::getenv("STRATA_GFX12_RING_BIG"); return e != nullptr && e[0] == '1'; }();
         if (!deeper) return 96;
         if ((int64_t) T >= 12288) return big ? std::min(cap, 256) : 96;
         return std::min(cap, (int64_t) T <= 6144 ? 256 : 192);
@@ -4277,6 +4276,11 @@ const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa pr
                                         "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep"};
 struct PfTimer {
     bool on = std::getenv("STRATA_PREFILL_TIMING") != nullptr;
+    // sasasin (diagnostic, STRATA_PREFILL_TIMING=2): the same totals also by (chunk, layer) bucket (`tag`, set by run_impl)
+    bool by_layer = [] { const char* e = std::getenv("STRATA_PREFILL_TIMING"); return e != nullptr && e[0] == '2'; }();
+    int tag = 0;
+    std::vector<int> tg;
+    std::vector<std::array<double, kPfCount>> tagged;
     std::vector<cudaEvent_t> ev;
     std::vector<int> ph;
     size_t used = 0;
@@ -4293,8 +4297,10 @@ struct PfTimer {
             cudaEventCreate(&e);
             ev.push_back(e);
             ph.push_back(0);
+            tg.push_back(0);
         }
         ph[used] = phase;
+        tg[used] = tag;
         cudaEventRecord(ev[used], s);
         ++used;
     }
@@ -4303,10 +4309,17 @@ struct PfTimer {
         if (!on || used < 2) return;
         for (size_t i = 0; i + 1 < used; ++i) {
             float t = 0.0f;
-            if (cudaEventElapsedTime(&t, ev[i], ev[i + 1]) == cudaSuccess) ms[ph[i]] += t;
+            if (cudaEventElapsedTime(&t, ev[i], ev[i + 1]) == cudaSuccess) {
+                ms[ph[i]] += t;
+                if (by_layer && tg[i] >= 0) {
+                    if ((size_t) tg[i] >= tagged.size()) tagged.resize((size_t) tg[i] + 1, std::array<double, kPfCount>{});
+                    tagged[(size_t) tg[i]][ph[i]] += t;
+                }
+            }
         }
         std::swap(ev[0], ev[used - 1]);
         std::swap(ph[0], ph[used - 1]);
+        std::swap(tg[0], tg[used - 1]);
         used = 1;
     }
     ~PfTimer() {
@@ -4661,6 +4674,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     bool chunk_think_state = loop_cd_in_thinking_;
 #endif
     for (int64_t c0 = 0; c0 < n; c0 += C) {
+        pt.tag = (int) ((c0 / std::max<int64_t>(C, 1)) * (g.n_layers + 1) + g.n_layers);   // STRATA_PREFILL_TIMING=2: outside the layers
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
         // waits for the later stages to read them)
@@ -5344,6 +5358,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (sidx > 0 && stop_in_chunk && should_stop && should_stop()) {
 #else
         for (int64_t l = LB; l < LE; ++l) {
+            pt.tag = (int) ((c0 / std::max<int64_t>(C, 1)) * (g.n_layers + 1) + l);   // STRATA_PREFILL_TIMING=2
             if (l > LB && stop_in_chunk && should_stop && should_stop()) {
 #endif
                 a_stop.store(true, std::memory_order_release);
@@ -8942,6 +8957,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::fprintf(stderr, "strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) %.0f ms, "
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);
+        if (pt.by_layer) {   // per chunk: the total and the copy waits; per layer: total, wait copy, gemm gate/up
+            const size_t per = (size_t) g.n_layers + 1;
+            for (size_t c = 0; c * per < pt.tagged.size(); ++c) {
+                double tot = 0, wc = 0, gu = 0;
+                std::string ll;
+                for (size_t l = 0; l < per && c * per + l < pt.tagged.size(); ++l) {
+                    const auto& a = pt.tagged[c * per + l];
+                    double t = 0;
+                    for (double v : a) t += v;
+                    tot += t; wc += a[kPfWaitCopy]; gu += a[kPfGemmGU];
+                    char lb[64];
+                    std::snprintf(lb, sizeof lb, " %zu:%.0f/%.0f/%.0f", l, t, a[kPfWaitCopy], a[kPfGemmGU]);
+                    ll += lb;
+                }
+                std::fprintf(stderr, "strata prefill timing: chunk %zu: %.0f ms, wait copy %.0f, gemm gate/up %.0f; layer:total/wait/gemm%s\n",
+                             c, tot, wc, gu, ll.c_str());
+            }
+            pt.tagged.clear();
+        }
         if (pe.on) {
             int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
             std::string pl;
