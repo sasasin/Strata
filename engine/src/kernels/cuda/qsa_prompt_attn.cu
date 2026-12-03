@@ -2261,7 +2261,22 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     };
     // all of a chunk's reads are issued before its compute (they were interleaved with the q.k WMMAs and the V
     // staging): 32K context, 2,048 queries, gfx1151, STRATA_PA_FAST=1: 12.49 -> 11.27 ms; the same bits
-    if constexpr (RPF) {
+    if constexpr (RPF && XV) {
+        // XV: chunk ci + 1's K / V reads are issued before chunk ci's compute (and chunk ci + 2's ids and page-table reads):
+        // the gathers of one chunk wait behind the WMMAs of the one before.  The same chunks in the same order: the same bits.
+        Chunk cur, nxt;
+        long long rb = -1;
+        if (n_chunks > 0) {
+            fetch(row_of(0), cur);
+            if (n_chunks > 1) rb = row_of(1);
+        }
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            if (ci + 1 < n_chunks) fetch(rb, nxt);
+            if (ci + 2 < n_chunks) rb = row_of(ci + 2);
+            chunk(cur);
+            cur = nxt;
+        }
+    } else if constexpr (RPF) {
         long long nrow = n_chunks > 0 ? row_of(0) : -1;
         for (int ci = 0; ci < n_chunks; ++ci) {
             Chunk d;
