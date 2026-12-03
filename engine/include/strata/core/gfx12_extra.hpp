@@ -91,6 +91,11 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     for (const char* k : {"STRATA_SASASIN_ROUTE_V4", "STRATA_GR_Q32_TSUM", "STRATA_SASASIN_SHFUSE", "STRATA_SASASIN_PAIR2",
                           "STRATA_SASASIN_SHQ", "STRATA_SASASIN_GU_GRID"})
         t.push_back({k, "1"});
+    // sasasin prefill (2026-12-04, tools/sasasin/README.md): the streamed experts' copies through ROCr on SDMA engine 1 (prefill.cpp
+    // rocr_copy): the same bytes into the same slots; 128K first-token logits byte for byte the same (8/8); R9700 Q38FN with
+    // STRATA_SASASIN_OPTIN=1: an empty conversation's 18K 3826-3842 -> 3918-3933 tok/s, the 18K on 163K-199K 3675 / 3655 / 3612 ->
+    // 3775 / 3757 / 3708, and none of 6 starts in the slow copy state (HIP copies: 2 of 6); decode ms per window and VRAM unchanged
+    t.push_back({"STRATA_PF_ROCR_COPY", "1"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {

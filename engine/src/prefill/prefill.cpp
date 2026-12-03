@@ -1581,7 +1581,7 @@ struct PrefillWarmer {
     }
 };
 
-// sasasin (STRATA_PF_ROCR_COPY=1, HIP only): the streamed experts' host-to-device copies straight through ROCr
+// sasasin (STRATA_PF_ROCR_COPY, HIP only; a gfx12 exact default, gfx12_extra.hpp, =0 turns it off): the streamed experts' host-to-device copies straight through ROCr
 // (hsa_amd_memory_async_copy_on_engine) on SDMA engine 1, each ring slot's completion an hsa_signal the compute stream waits
 // for with hipStreamWaitValue64.  The HIP copy path (CLR 7.17 on gfx1201) assigns every stream's copies to engine 0 and
 // turns each copy's event record and cross-stream wait into queue packets whose cost depends on which hardware queue the
@@ -1609,7 +1609,7 @@ struct Api {
     hsa_agent_t cpu{}, gpu{};
     bool ok = false;
 };
-// the switch, read once: STRATA_PF_ROCR_COPY=1 (opt-in)
+// the switch, read once: STRATA_PF_ROCR_COPY=1 (set by the gfx12 exact defaults, gfx12_extra.hpp; =0 turns it off)
 inline bool wanted() {
     static const bool on = [] { const char* e = std::getenv("STRATA_PF_ROCR_COPY"); return e != nullptr && e[0] == '1'; }();
     return on;
