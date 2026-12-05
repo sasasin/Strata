@@ -1,5 +1,6 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
+#include "strata/core/sasasin_fastload.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
@@ -626,6 +627,15 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
     if (register_first) {
         if (uint8_t* m = register_anon(bytes)) return m;
         return host_alloc(bytes);
+    }
+    // sasasin FASTLOAD: huge pages taken on several threads, then registered (12.4 GiB: ~7 s -> ~1 s on the R9700 box);
+    // the same zeroed bytes, mapped for the device as cudaHostAlloc's are.  A refusal falls back to cudaHostAlloc.
+    if (strata::core::sasasin_fastload_on()) {
+        if (uint8_t* m = strata::core::fastload_anon(bytes)) {
+            if (cudaHostRegister(m, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) return m;
+            (void) cudaGetLastError();
+            munmap(m, (size_t) bytes);
+        }
     }
     if (uint8_t* h = host_alloc(bytes)) return h;
     return register_anon(bytes);
