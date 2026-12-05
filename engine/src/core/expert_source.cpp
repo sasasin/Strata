@@ -2907,14 +2907,14 @@ void FileExpertSource::close_startup_direct() {
 }
 
 bool FileExpertSource::read_startup_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) const {
-    if (sdirect_.empty()) return false;
+    if (sdirect_.empty() && direct_.empty()) return false;
     thread_local std::vector<Fill> fills;
     fills.clear();
     for (size_t i = 0; i < n; ++i) {
         if (dst[i] == nullptr || layers[i] < 0 || experts[i] < 0 || layers[i] >= n_layers_ || experts[i] >= n_expert_) return false;
         fills.push_back({0, (int64_t) layers[i], (int64_t) experts[i], dst[i]});
     }
-    return fills.empty() || read_direct(fills.data(), fills.size(), &sdirect_);
+    return fills.empty() || read_direct(fills.data(), fills.size(), sdirect_.empty() ? nullptr : &sdirect_);
 }
 
 bool FileExpertSource::open_prompt_direct(std::string& why) {
@@ -4104,7 +4104,7 @@ bool FileExpertSource::pin_cache_complement(
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
     if (!cache.valid()) { err = "FileExpertSource: the GPU expert cache is not open"; return false; }
-    const bool onepass = deferred_cache_ != nullptr && deferred_cache_ == &cache && !sdirect_.empty() && direct_.empty();
+    const bool onepass = deferred_cache_ != nullptr && deferred_cache_ == &cache && (!sdirect_.empty() || !direct_.empty());
     if (cache.fills() != cache.resident() && !onepass) {
         err = "FileExpertSource: the GPU expert cache is not fully filled";
         return false;
@@ -4783,7 +4783,9 @@ bool FileExpertSource::pin_cache_complement(
     std::atomic<uint64_t> onepass_slots{0}, onepass_bytes{0};
     std::atomic<int> cached_layers{0};
     std::atomic<int> onepass_ids{0};
-    const int64_t pf_layers = onepass && !role_ptr_.empty() && !unmapped_ ? std::min<int64_t>(fastload_pf_layers().load(), n_layers_) : 0;
+    // (an unbuffered file tier's copy_from_files reads the drive: the cached layers need the mapping)
+    const int64_t pf_layers = onepass && !role_ptr_.empty() && !unmapped_ && direct_.empty()
+                                  ? std::min<int64_t>(fastload_pf_layers().load(), n_layers_) : 0;
     std::atomic<int64_t> next_cached{0};
     if (onepass) next_layer.store(pf_layers);   // the drive's layers; the cached ones go through next_cached
     uint64_t onepass_maxb = 0;
@@ -4833,7 +4835,7 @@ bool FileExpertSource::pin_cache_complement(
             uint64_t comp = 0;
             auto flush = [&]() -> bool {
                 if (batch.empty()) return true;
-                if (cached_layer || !read_direct(batch.data(), batch.size(), &sdirect_))
+                if (cached_layer || !read_direct(batch.data(), batch.size(), sdirect_.empty() ? nullptr : &sdirect_))
                     for (const Fill& f : batch)
                         if (!copy_from_files(f.layer, f.e, f.dst)) return false;
                 for (const Both& b2 : both) std::memcpy(b2.arena, b2.stage, (size_t) b2.n);

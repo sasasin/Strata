@@ -10798,7 +10798,7 @@ int main(int argc, char** argv) {
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             return strata::core::sasasin_fastload_on() && o.resident_cpu_experts && o.resident_pin && o.resident_budget > 0 &&
-                   !multi_gpu && !remote && !per_layer && srcp == &src && !src.unbuffered() && !nib::any_on();
+                   !multi_gpu && !remote && !per_layer && srcp == &src && !nib::any_on();
         }();
         if (!onepass && strata::core::sasasin_fastload_on() && strata::core::fastload_thp() && o.resident_budget > 0 && o.resident_pin) {
             uint64_t avail_kib = 0;
@@ -10829,9 +10829,10 @@ int main(int argc, char** argv) {
         bool fast_filled = false;
         strata::core::fastload_pf_stop().store(true);   // sasasin FASTLOAD: the start's expert prefetch ends where the fill begins
 #if defined(__linux__)
-        if (strata::core::sasasin_fastload_on() && !per_layer && srcp == &src && !src.unbuffered() && !nib::any_on()) {
+        if (strata::core::sasasin_fastload_on() && !per_layer && srcp == &src && !nib::any_on()) {
             std::string why;
-            if (!src.open_startup_direct(why)) {
+            // an unbuffered file tier reads through its own O_DIRECT fds already (read_startup_blobs takes them)
+            if (!src.unbuffered() && !src.open_startup_direct(why)) {
                 std::fprintf(stderr, "strata generate: FASTLOAD: the profile fill reads through the mapping (%s)\n", why.c_str());
             } else {
                 const auto& lay = strata::kernels::cpu::expert_layout();
