@@ -3612,6 +3612,10 @@ static void start_startup_prefetch(int argc, char** argv) {
         for (int t = 0; t < 8; ++t) pool.emplace_back(work);
         for (auto& t : pool) t.join();
         const double dense_s = pf_s();
+        {   // what fastload_drop_dense_cache() gives back when RAM is tight at the RAM copy (pin_cache_complement)
+            std::lock_guard<std::mutex> lk(strata::core::fastload_dense_mu());
+            for (const Range& r : ranges) strata::core::fastload_dense_ranges().push_back({r.path, r.a, r.b});
+        }
         // then the experts, whole layers in layer order, while the RAM left for everything else (MemAvailable less these
         // layers) stays above 24 GiB before the K/V host copy is allocated and 8 GiB after it; the one pass of the RAM
         // copy reads these layers from the page cache and drops them (STRATA_SASASIN_PREFETCH_EXPERTS=0: off)
