@@ -304,7 +304,7 @@ prefill の変更は、出力がビットまで同じものだけを gfx12 の�
 |---|---:|
 | Strata オリジナル（リリース版 0.1.73） | 86.1 秒 |
 | 変更前の日用ビルド（0.1.74.2） | 95.8 秒 |
-| 今（`STRATA_SASASIN_FASTLOAD` が gfx12 の既定、コントロールは下の 0.1.74.5） | 32.0 / 32.4 / 33.0 秒 |
+| 今（`STRATA_SASASIN_FASTLOAD` が gfx12 の既定、コントロールは 0.1.74.4 を複製した 0.1.74.5） | 32.0 / 32.4 / 33.0 秒 |
 
 測り方は `bench/startup.py`（`strata launch` を起動し、エンジンとサーバーのログの各行に起動からの秒数を付け、`/v1/chat/completions` が 200 を返すまで 0.2 秒ごとに要求を送る）です。どの回も、前の回を止めてから 5 秒後に起動しています。ページキャッシュの状態は回ごとに違います（エンジンが前の回の dense の分を残すことがあります）。
 
@@ -329,7 +329,7 @@ R9700 の仕様は、この README の decode の節にある AMD 公式の値�
 | 画像エンコーダとの並行起動 | エンジンは expert キャッシュの大きさを空き VRAM で決めるので、サーバーはエンコーダを先に起動していた。エンコーダをスレッドで起動してエンジンもすぐ起動し、エンジンはキャッシュの大きさを決める直前だけ待つ（`STRATA_START_GATE`、サーバーが作るファイル） | エンジンの開始 13.6 → 10.3 秒。待ち時間は 0.0 秒 |
 | コントロールの重複作業 | 1 回の launch で `rocminfo` を 39 回、エンジンのファイルの SHA-256 を 868 回計算していた。プローブの結果はプロセスの中で使い回し、照合済みの SHA-256 は path・大きさ・mtime・inode・ctime が同じなら使い回す（`~/.cache/strata/sha256-verified.json`、`STRATA_HASH_CACHE=0` で毎回読む）。GGUF のヘッダの解析（1.4 秒）も、シャードの path・大きさ・mtime ごとに保存する | エンジンの開始 10.3 → 5.3 秒 |
 
-コントロールの変更（`terminal/` の `serve/server.py`、`strata_control/engine_component.py`、`strata_control/split_engine.py`）は、インストール済みのコントロール 0.1.74.4 を複製した `~/.local/share/strata/components/control/0.1.74.5` に当てて使っています。`components/control/active.json` は 0.1.74.5 を指しています。元に戻すには `active.json` の `version` と `folder` を `0.1.74.4` に戻します（元のファイルは `bench/results/startup/control-active.json.orig`）。エンジンの実験版は `dev_engine.sh` で `0.1.74.9x`・`0.1.74.10x` の番号で入れています（`add-build` は版を 4 桁で切るので、日用の 0.1.74.2 と同じ名前になって入らないため）。
+コントロールの変更（`terminal/` の `serve/server.py`、`strata_control/engine_component.py`、`strata_control/split_engine.py`）は、インストール済みのコントロールを複製し、版を 1 つ上げたフォルダに当てて使っています。`strata update` で新しいコントロールが入ると、`active.json` がそちらを指し、この変更は効かなくなります。そのときは当て直します。今は 2026-12-05 に 0.1.75.0 を複製した `~/.local/share/strata/components/control/0.1.75.1` です（0.1.75.0 の 3 つのファイルは `main` と同じだったので、日用ブランチのファイルをそのまま写した。`VERSION` と `BUNDLE.json` の版を 0.1.75.1 にした）。`components/control/active.json` は 0.1.75.1 を指しています。元に戻すには `active.json` の `version` と `folder` を `0.1.75.0` に戻します（元のファイルは `bench/results/startup/control-active.json.0.1.75.0.orig`）。当て直した後、上のテストと `serve/` の画像エンコーダと split のテスト（計 221 件）が通りました。起動から最初の答えまでは 40.3 / 39.4 秒（エンジン `0.1.75.0`、`bench/startup.py`）で、エンジンの開始（6.1 秒）とエンコーダの待ち（0.0 秒）は前と同じでした。延びたのは 1 パスの読み込み（16 秒 → 22 秒）です。理由は確かめていません。エンジンの実験版は `dev_engine.sh` で `0.1.74.9x`・`0.1.74.10x` の番号で入れています（`add-build` は版を 4 桁で切るので、日用の 0.1.74.2 と同じ名前になって入らないため）。
 
 #### 確かめたこと
 
