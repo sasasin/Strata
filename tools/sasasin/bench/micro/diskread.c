@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
     blk = (size_t) (atof(argv[3]) * 1048576.0);
     len = (long long) (atof(argv[4]) * 1073741824.0);
     off0 = argc > 5 ? (long long) (atof(argv[5]) * 1073741824.0) : 0;
-    fd = open(argv[1], O_RDONLY | O_DIRECT);
+    fd = open(argv[1], O_RDONLY | (getenv("BUFFERED") ? 0 : O_DIRECT));
     if (fd < 0) { perror("open"); return 1; }
     pthread_t th[256];
     struct timespec a, b;
