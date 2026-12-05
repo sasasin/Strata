@@ -27,7 +27,7 @@
    ```
 
 4. 性能が落ちていないかを確かめます（下の「測り方」。新旧を交互に測る手順は `bench/queue_rebase1.sh` と `queue_rebase2.sh`）。
-5. エンジンは、リリース版と独自ビルドを、それぞれ新しい 3 つを目安に残します。実験中は検証済みの日用ビルドと比較に必要なビルドも残します。古いものは `strata components remove` で消します。消す前に、モデルの設定（`~/.local/share/strata/install/*.json`）の画像を読むプログラムのパスが、消すフォルダを指していないかを確かめてください。
+5. エンジンは、リリース版と独自ビルドを、それぞれ新しい 3 つを目安に残します。実験中は検証済みの日用ビルドと比較に必要なビルドも残します。古いものは `strata components remove` で消します。モデルの設定（`~/.local/share/strata/install/*.json`）の画像を読むプログラムのパス（`vision` の `exe` と `cpu_exe`）が古いフォルダを指していても、消してかまいません。サーバーは起動するときに、そのパスを使用中のエンジンのフォルダにある同じ名前のファイルに置き換えます（`serve/server_parts/http_api.py` の `with_current_reader`。Control 0.1.74.4 で確認）。置き換えるのは、設定の `exe` が `component:strata-engine` で、使用中のエンジンのフォルダにそのファイルがあるときです。置き換えたときは、ログに「belongs to an older engine」か「is not there any more」が出ます。
 
 `strata update` を実行すると、使うエンジンが最新のリリース版に戻ります。そのあとは `strata components use <独自ビルドのフォルダ>` で選び直してください。
 
