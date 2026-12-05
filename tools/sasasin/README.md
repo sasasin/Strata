@@ -27,7 +27,7 @@
    ```
 
 4. 性能が落ちていないかを確かめます（下の「測り方」。新旧を交互に測る手順は `bench/queue_rebase1.sh` と `queue_rebase2.sh`）。
-5. エンジンは、リリース版と独自ビルドを、それぞれ新しい 3 つを目安に残します。実験中は検証済みの日用ビルドと比較に必要なビルドも残します。古いものは `strata components remove` で消します。モデルの設定（`~/.local/share/strata/install/*.json`）の画像を読むプログラムのパス（`vision` の `exe` と `cpu_exe`）が古いフォルダを指していても、消してかまいません。サーバーは起動するときに、そのパスを使用中のエンジンのフォルダにある同じ名前のファイルに置き換えます（`serve/server_parts/http_api.py` の `with_current_reader`。Control 0.1.74.4 で確認）。置き換えるのは、設定の `exe` が `component:strata-engine` で、使用中のエンジンのフォルダにそのファイルがあるときです。置き換えたときは、ログに「belongs to an older engine」か「is not there any more」が出ます。
+5. エンジンは、リリース版と独自ビルドを、それぞれ新しい 3 つを目安に残します。実験中は検証済みの日用ビルドと比較に必要なビルドも残します。古いものは `strata components remove` で消します。画像を読むプログラムのことは気にせず消してかまいません。`strata launch` は起動のたびに起動の設定（`~/.local/state/strata/launch/<preset>.json`）を書き直します。その設定の画像を読むプログラムのパス（`vision` の `exe` と `cpu_exe`）は、リリース版のエンジンのフォルダを指します。サーバーは起動するときに、そのパスを使用中のエンジンのフォルダにある同じ名前のファイルに置き換えます（`serve/server_parts/http_api.py` の `with_current_reader`。Control 0.1.74.4 で確認）。置き換えるのは、設定の `exe` が `component:strata-engine` で、使用中のエンジンのフォルダにそのファイルがあるときです。2026-12-05 に 0.1.69 を消した後の Q38FN の起動では、設定のパスは 0.1.73 を指し、動いていたのは 0.1.74.2 の `strata-vision-hip` で、画像も読めました。`~/.local/share/strata/install/*.json` は古いセットアップの起動スクリプト（`run-*.sh`）用のファイルで、`strata launch` は読みません。
 
 `strata update` を実行すると、使うエンジンが最新のリリース版に戻ります。そのあとは `strata components use <独自ビルドのフォルダ>` で選び直してください。
 
