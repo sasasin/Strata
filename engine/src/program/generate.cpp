@@ -66,6 +66,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/pinned.hpp"
+#include "strata/core/sasasin_fastload.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -3541,6 +3542,164 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
 //   decode 2 to 3.6% and two expert slots, four normal ones did not even fix the starts.
 //   STRATA_HIP_QUEUE_PRIME unset: gfx1200 / gfx1201 on Linux only, "nn" (not when GPU_MAX_HW_QUEUES is 1 or 2, #3480); "0": off; any other string is a spec
 //   ('n' = a stream at the default priority, 'h' = at the highest) for experiments on other cards.
+#if defined(__linux__)
+// sasasin FASTLOAD (tools/sasasin/README.md "起動"): before the GPU runtime starts (~1.8 s) and the dense loads that follow
+// it, read the model's non-expert tensors (the dense projections, the head, the embedding: ~4.4 GiB of Qwen3.8's shard 2)
+// and the MTP draft files into the page cache on eight threads, so the loads that map them find their pages there instead
+// of faulting them in one at a time (~1.1 GB/s measured).  The experts (read by the fill and the RAM copy through O_DIRECT)
+// and the per-layer embedding table (read on demand) are left out.  Only the page cache changes; nothing reads these
+// buffers.  STRATA_SASASIN_FASTLOAD=0 turns it off.
+static void start_startup_prefetch(int argc, char** argv) {
+    if (const char* v = std::getenv("STRATA_SASASIN_FASTLOAD"); v != nullptr && v[0] == '0') return;
+    std::string native, mtp;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--native") == 0) native = argv[i + 1];
+        else if (std::strcmp(argv[i], "--mtp") == 0) mtp = argv[i + 1];
+    }
+    if (native.empty()) return;
+    std::thread([native, mtp] {
+        const auto th_t0 = std::chrono::steady_clock::now();
+        struct Range { std::string path; uint64_t a, b; };
+        std::vector<Range> ranges;
+        try {
+            for (const std::string& shard : strata::gguf_split_paths(native)) {
+                const strata::GgufFile g(shard);
+                std::vector<const strata::TensorInfo*> ts;
+                for (const auto& t : g.tensors()) ts.push_back(&t);
+                std::sort(ts.begin(), ts.end(), [](auto* x, auto* y) { return x->offset < y->offset; });
+                for (size_t i = 0; i < ts.size(); ++i) {
+                    const std::string& n = ts[i]->name;
+                    if (n.find("_exps") != std::string::npos || n.rfind("per_layer_token_embd", 0) == 0) continue;
+                    const uint64_t a = g.data_start() + ts[i]->offset;
+                    const uint64_t b = i + 1 < ts.size() ? g.data_start() + ts[i + 1]->offset : g.file_size();
+                    if (!ranges.empty() && ranges.back().path == shard && ranges.back().b == a) ranges.back().b = b;
+                    else ranges.push_back({shard, a, b});
+                }
+            }
+        } catch (const std::exception&) {
+            return;
+        }
+        if (!mtp.empty()) {
+            std::error_code ec;
+            for (const auto& f : std::filesystem::directory_iterator(mtp, ec))
+                if (f.is_regular_file(ec)) ranges.push_back({f.path().string(), 0, (uint64_t) f.file_size(ec)});
+        }
+        constexpr uint64_t kChunk = 8ull << 20;
+        struct Job { int fd; uint64_t a, n; };
+        std::vector<Job> jobs;
+        std::vector<int> fds;
+        for (const Range& r : ranges) {
+            const int fd = ::open(r.path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            fds.push_back(fd);
+            for (uint64_t at = r.a; at < r.b; at += kChunk) jobs.push_back({fd, at, std::min(kChunk, r.b - at)});
+        }
+        std::atomic<size_t> next{0};
+        auto work = [&] {
+            std::vector<uint8_t> buf(kChunk);
+            for (size_t j; (j = next.fetch_add(1)) < jobs.size();) {
+                uint64_t done = 0;
+                while (done < jobs[j].n) {
+                    const ssize_t r = ::pread(jobs[j].fd, buf.data(), (size_t) (jobs[j].n - done), (off_t) (jobs[j].a + done));
+                    if (r <= 0) break;
+                    done += (uint64_t) r;
+                }
+            }
+        };
+        const auto pf_t0 = th_t0;
+        auto pf_s = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - pf_t0).count(); };
+        std::vector<std::thread> pool;   // 8 threads: buffered reads through dm-crypt, 1.5 GB/s on 4 and 2.0 GB/s on 8 (R9700 box)
+        for (int t = 0; t < 8; ++t) pool.emplace_back(work);
+        for (auto& t : pool) t.join();
+        const double dense_s = pf_s();
+        {   // what fastload_drop_dense_cache() gives back when RAM is tight at the RAM copy (pin_cache_complement)
+            std::lock_guard<std::mutex> lk(strata::core::fastload_dense_mu());
+            for (const Range& r : ranges) strata::core::fastload_dense_ranges().push_back({r.path, r.a, r.b});
+        }
+        // then the experts, whole layers in layer order, while the RAM left for everything else (MemAvailable less these
+        // layers) stays above 24 GiB before the K/V host copy is allocated and 8 GiB after it; the one pass of the RAM
+        // copy reads these layers from the page cache and drops them (STRATA_SASASIN_PREFETCH_EXPERTS=0: off)
+        if (const char* v = std::getenv("STRATA_SASASIN_PREFETCH_EXPERTS"); v != nullptr && v[0] == '0') {
+            for (int fd : fds) ::close(fd);
+            return;
+        }
+        std::map<int, std::vector<Range>> per_layer;
+        try {
+            for (const std::string& shard : strata::gguf_split_paths(native)) {
+                const strata::GgufFile g(shard);
+                std::vector<const strata::TensorInfo*> ts;
+                for (const auto& t : g.tensors()) ts.push_back(&t);
+                std::sort(ts.begin(), ts.end(), [](auto* x, auto* y) { return x->offset < y->offset; });
+                for (size_t i = 0; i < ts.size(); ++i) {
+                    const std::string& n = ts[i]->name;
+                    if (n.rfind("blk.", 0) != 0 || n.find("_exps") == std::string::npos) continue;
+                    const int layer = std::atoi(n.c_str() + 4);
+                    const uint64_t a = g.data_start() + ts[i]->offset;
+                    const uint64_t b = i + 1 < ts.size() ? g.data_start() + ts[i + 1]->offset : g.file_size();
+                    per_layer[layer].push_back({shard, a, b});
+                }
+            }
+        } catch (const std::exception&) {
+            for (int fd : fds) ::close(fd);
+            return;
+        }
+        std::map<std::string, int> efd;
+        auto& stop = strata::core::fastload_pf_stop();
+        uint64_t ours = 0;   // bytes this prefetch put in the page cache (MemAvailable counts them as available)
+        for (const auto& [layer, rs] : per_layer) {
+            if (layer != strata::core::fastload_pf_layers().load()) break;   // whole layers from layer 0, none skipped
+            uint64_t need = 0;
+            for (const Range& r : rs) need += r.b - r.a;
+            for (;;) {
+                if (stop.load()) break;
+                // the RAM left for everything else: what is available less our own cached layers; above 8 GiB once
+                // the K/V host copy is allocated, above 24 GiB before (it takes ~12 GiB more)
+                const uint64_t floor = (strata::core::fastload_kv_done().load() ? 8ull : 24ull) << 30;
+                const uint64_t avail = strata::core::meminfo_bytes("MemAvailable");
+                if (avail > ours + floor + need) break;
+                if (strata::core::fastload_kv_done().load()) { stop.store(true); break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (stop.load()) break;
+            jobs.clear();
+            for (const Range& r : rs) {
+                auto it = efd.find(r.path);
+                if (it == efd.end()) {
+                    const int fd = ::open(r.path.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (fd < 0) break;
+                    fds.push_back(fd);
+                    it = efd.emplace(r.path, fd).first;
+                }
+                for (uint64_t at = r.a; at < r.b; at += kChunk) jobs.push_back({it->second, at, std::min(kChunk, r.b - at)});
+            }
+            next.store(0);
+            std::atomic<bool> cut{false};
+            auto lwork = [&] {
+                std::vector<uint8_t> buf(kChunk);
+                for (size_t j; !stop.load() && (j = next.fetch_add(1)) < jobs.size();) {
+                    uint64_t done = 0;
+                    while (done < jobs[j].n) {
+                        const ssize_t r = ::pread(jobs[j].fd, buf.data(), (size_t) (jobs[j].n - done), (off_t) (jobs[j].a + done));
+                        if (r <= 0) { cut.store(true); break; }
+                        done += (uint64_t) r;
+                    }
+                }
+            };
+            std::vector<std::thread> lp;
+            for (int t = 0; t < 8; ++t) lp.emplace_back(lwork);
+            for (auto& t : lp) t.join();
+            if (stop.load() || cut.load()) break;
+            ours += need;
+            strata::core::fastload_pf_layers().store(layer + 1);
+        }
+        for (int fd : fds) ::close(fd);
+        std::fprintf(stderr, "strata generate: FASTLOAD prefetch: the dense tensors and MTP files in %.1f s, then %d expert layers "
+                             "(%.2f GiB) by %.1f s\n", dense_s, strata::core::fastload_pf_layers().load(),
+                     (double) ours / 1073741824.0, pf_s());
+    }).detach();
+}
+#endif
+
 static void prime_hw_queues() {
     const char* env = std::getenv("STRATA_HIP_QUEUE_PRIME");
     if (env != nullptr && std::strcmp(env, "0") == 0) return;
@@ -4003,6 +4162,9 @@ int main(int argc, char** argv) {
 #endif
         }
     }
+#if defined(__linux__)
+    start_startup_prefetch(argc, argv);
+#endif
     prime_hw_queues();
 #endif
     Options o;
@@ -8116,6 +8278,7 @@ int main(int argc, char** argv) {
                                  "%.2f GiB of pinned RAM\n",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        strata::core::fastload_kv_done().store(true);   // sasasin FASTLOAD: the start's expert prefetch may use more RAM now
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -9480,6 +9643,21 @@ int main(int argc, char** argv) {
     bool wddm_discrete = false;
     int64_t post_cache_extra_b = 0;   // prefill_mib + mtp_bind + late_alloc_b (added to reserve + pipe_first)
     int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
+    // sasasin FASTLOAD: STRATA_START_GATE=<file> (set by a server that starts the picture reader beside the engine instead of
+    // before it): the expert cache is sized from the free VRAM, so wait here until the reader holds its memory (the server
+    // creates the file once the reader is up, or gave up on it).  At most STRATA_START_GATE_S seconds (default 300).
+    if (const char* gate = std::getenv("STRATA_START_GATE"); gate != nullptr && gate[0] != '\0') {
+        const char* gs = std::getenv("STRATA_START_GATE_S");
+        const double limit = gs != nullptr && std::atof(gs) > 0 ? std::atof(gs) : 300.0;
+        const auto g0 = std::chrono::steady_clock::now();
+        std::error_code gec;
+        while (!std::filesystem::exists(gate, gec) &&
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - g0).count() < limit)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::fprintf(stderr, "strata generate: waited %.1f s for the picture reader before sizing the expert cache (STRATA_START_GATE)%s\n",
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - g0).count(),
+                     std::filesystem::exists(gate, gec) ? "" : "; it did not say it was up, going on");
+    }
     if (o.expert_cache < 0) {
         // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
         if (g_warm_thr.joinable()) g_warm_thr.join();
@@ -10172,7 +10350,7 @@ int main(int argc, char** argv) {
         auto read_batch = [&](int64_t at) { src.prefetch_pairs(profile.data() + at, std::min<int64_t>(64, want - at)); };
         // mapped reads: advise the next `fill_ahead` pairs so their reads overlap; STRATA_FILL_AHEAD=0 turns it off
         int64_t fill_ahead = 0;
-        if (!per_layer && srcp == &src && !src.unbuffered()) {
+        if (!per_layer && srcp == &src && !src.unbuffered() && !strata::core::sasasin_fastload_on()) {
             const char* v = std::getenv("STRATA_FILL_AHEAD");
             fill_ahead = v == nullptr ? 256 : std::max(0, std::atoi(v));
             if (fill_ahead > 0 && !src.advise_pairs(profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
@@ -10189,7 +10367,195 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        for (int64_t i = 0; i < want; ++i) {
+#if defined(__linux__)
+        // sasasin FASTLOAD: while the fill waits on the drive, take the RAM the copy (pin_cache_complement, next) will want
+        // and give it back: the kernel reclaims the page cache and assembles huge pages now, on a background thread,
+        // instead of on the copy's critical path (24.7-26.7 GiB took 5-9 s there).  At most the RAM budget and never past
+        // MemAvailable less 8 GiB, so nothing is pushed to swap.  The memory is only touched (zeros) and unmapped.
+        struct PreReclaim {
+            std::thread th;
+            uint8_t* mem = nullptr;
+            uint64_t bytes = 0;
+            ~PreReclaim() {
+                if (th.joinable()) th.join();
+                if (mem != nullptr) munmap(mem, (size_t) bytes);
+            }
+        } prereclaim;
+        // sasasin FASTLOAD one pass (STRATA_SASASIN_ONEPASS, on with FASTLOAD; =0 off): the RAM copy (pin_cache_complement) reads
+        // the GPU cache's blobs in the same pass as its own and writes them into their slots (FileExpertSource::defer_cache_fill)
+        const bool onepass = [&] {
+            const char* v = std::getenv("STRATA_SASASIN_ONEPASS");
+            if (v != nullptr && v[0] == '0') return false;
+            bool remote = false;
+            for (const int r : o.expert_cache_remote) remote = remote || r > 0;
+            return strata::core::sasasin_fastload_on() && o.resident_cpu_experts && o.resident_pin && o.resident_budget > 0 &&
+                   !multi_gpu && !remote && !per_layer && srcp == &src && !nib::any_on();
+        }();
+        if (!onepass && strata::core::sasasin_fastload_on() && strata::core::fastload_thp() && o.resident_budget > 0 && o.resident_pin) {
+            uint64_t avail_kib = 0;
+            if (std::FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                char line[256];
+                while (std::fgets(line, sizeof line, mf))
+                    if (std::sscanf(line, "MemAvailable: %llu kB", (unsigned long long*) &avail_kib) == 1) break;
+                std::fclose(mf);
+            }
+            const uint64_t avail = avail_kib << 10, keep = 8ull << 30;
+            const uint64_t want = std::min<uint64_t>(o.resident_budget, avail > keep ? avail - keep : 0) >> 21 << 21;
+            if (want >= (1ull << 30)) {
+                prereclaim.bytes = want;
+                prereclaim.th = std::thread([&prereclaim] {
+                    void* m = mmap(nullptr, (size_t) prereclaim.bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (m == MAP_FAILED) { prereclaim.bytes = 0; return; }
+                    (void) madvise(m, (size_t) prereclaim.bytes, MADV_HUGEPAGE);
+                    strata::core::touch_pages_parallel((uint8_t*) m, 0, prereclaim.bytes, 4);
+                    prereclaim.mem = (uint8_t*) m;
+                });
+            }
+        }
+#endif
+        // sasasin FASTLOAD: the same pairs admitted in the same order (so the same slots), their blobs read 64 at a time
+        // through the startup's O_DIRECT fds on three threads into page-locked buffers, and copied up asynchronously
+        // (fill_slot: the blob and the 512-byte zero tail fill_slot_blocking writes).  The plain loop below otherwise,
+        // or if anything here fails (it then fills every pair again, the admitted ones keep their slots).
+        bool fast_filled = false;
+        strata::core::fastload_pf_stop().store(true);   // sasasin FASTLOAD: the start's expert prefetch ends where the fill begins
+#if defined(__linux__)
+        if (strata::core::sasasin_fastload_on() && !per_layer && srcp == &src && !nib::any_on()) {
+            std::string why;
+            // an unbuffered file tier reads through its own O_DIRECT fds already (read_startup_blobs takes them)
+            if (!src.unbuffered() && !src.open_startup_direct(why)) {
+                std::fprintf(stderr, "strata generate: FASTLOAD: the profile fill reads through the mapping (%s)\n", why.c_str());
+            } else {
+                const auto& lay = strata::kernels::cpu::expert_layout();
+                std::vector<int32_t> fl, fe, fslot;
+                fl.reserve((size_t) want); fe.reserve((size_t) want); fslot.reserve((size_t) want);
+                for (int64_t i = 0; i < want; ++i) {
+                    const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
+                    if (slot == strata::core::kNotResident) break;
+                    fl.push_back(profile[(size_t) i].first);
+                    fe.push_back(profile[(size_t) i].second);
+                    fslot.push_back(slot);
+                }
+                const size_t n = fl.size();
+                {   // read in file order (layer, expert): neighbouring blobs of a role merge into longer requests; each
+                    // blob still goes to the slot admit gave it above
+                    std::vector<size_t> ord(n);
+                    for (size_t i = 0; i < n; ++i) ord[i] = i;
+                    std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return fl[a] != fl[b] ? fl[a] < fl[b] : fe[a] < fe[b]; });
+                    std::vector<int32_t> l2(n), e2(n), s2(n);
+                    for (size_t i = 0; i < n; ++i) { l2[i] = fl[ord[i]]; e2[i] = fe[ord[i]]; s2[i] = fslot[ord[i]]; }
+                    fl.swap(l2); fe.swap(e2); fslot.swap(s2);
+                }
+                if (onepass && n > 0) {
+                    uint64_t fb = 0;
+                    for (size_t i = 0; i < n; ++i) fb += (uint64_t) lay.blob_bytes(fl[i]);
+                    src.defer_cache_fill(&xcache, fl, fe, fslot);
+                    prefilled = (int64_t) n;
+                    fill_bytes = fb;
+                    fast_filled = true;
+                    std::fprintf(stderr, "strata generate: FASTLOAD one pass: %zu slots admitted; their blobs are read with the RAM copy's\n", n);
+                }
+                constexpr size_t kBatch = 64;
+                constexpr int kBufs = 12, kReaders = 6;
+                uint64_t maxb = 0;
+                for (size_t i = 0; i < n; ++i) maxb = std::max<uint64_t>(maxb, (uint64_t) lay.blob_bytes(fl[i]));
+                const uint64_t buf_bytes = (kBatch * maxb + 4095) / 4096 * 4096;
+                const size_t nb = (n + kBatch - 1) / kBatch;
+                uint8_t* pin = n > 0 && !fast_filled ? strata::core::fastload_anon(buf_bytes * kBufs) : nullptr;
+                bool ok = pin != nullptr &&
+                          cudaHostRegister(pin, (size_t) (buf_bytes * kBufs), cudaHostRegisterPortable) == cudaSuccess;
+                if (!ok) (void) cudaGetLastError();
+                cudaStream_t fcs = nullptr;
+                cudaEvent_t fev[kBufs] = {};
+                ok = ok && cudaStreamCreateWithFlags(&fcs, cudaStreamNonBlocking) == cudaSuccess;
+                for (int b = 0; ok && b < kBufs; ++b) ok = cudaEventCreateWithFlags(&fev[b], cudaEventDisableTiming) == cudaSuccess;
+                if (ok && !fast_filled) {
+                    std::mutex mu;
+                    std::condition_variable cv;
+                    std::vector<int> ready(nb, 0);   // 1 read, -1 failed
+                    size_t freed = 0;                // batches whose buffers may be read into again
+                    std::atomic<size_t> next{0};
+                    std::atomic<bool> stop{false};
+                    auto reader = [&] {
+                        std::vector<uint8_t*> dst(kBatch);
+                        for (size_t b; (b = next.fetch_add(1)) < nb;) {
+                            {
+                                std::unique_lock<std::mutex> lk(mu);
+                                cv.wait(lk, [&] { return stop.load() || b < freed + kBufs; });
+                                if (stop.load()) return;
+                            }
+                            uint8_t* buf = pin + (size_t) (b % kBufs) * buf_bytes;
+                            const size_t a = b * kBatch, m = std::min(kBatch, n - a);
+                            uint64_t at = 0;
+                            for (size_t j = 0; j < m; ++j) {
+                                dst[j] = buf + at;
+                                at += (uint64_t) lay.blob_bytes(fl[a + j]);
+                            }
+                            const bool rok = src.read_startup_blobs(fl.data() + a, fe.data() + a, dst.data(), m);
+                            {
+                                std::lock_guard<std::mutex> lk(mu);
+                                ready[b] = rok ? 1 : -1;
+                            }
+                            cv.notify_all();
+                        }
+                    };
+                    std::vector<std::thread> rth;
+                    for (int t = 0; t < kReaders; ++t) rth.emplace_back(reader);
+                    uint64_t fb = 0;
+                    for (size_t b = 0; ok && b < nb; ++b) {
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait(lk, [&] { return ready[b] != 0; });
+                            if (ready[b] < 0) { ok = false; break; }
+                        }
+                        uint8_t* buf = pin + (size_t) (b % kBufs) * buf_bytes;
+                        const size_t a = b * kBatch, m = std::min(kBatch, n - a);
+                        uint64_t at = 0;
+                        for (size_t j = 0; ok && j < m; ++j) {
+                            const int64_t nbytes = (int64_t) lay.blob_bytes(fl[a + j]);
+                            ok = xcache.fill_slot(fslot[a + j], buf + at, fcs, err, nbytes);
+                            at += (uint64_t) nbytes;
+                        }
+                        fb += at;
+                        ok = ok && cudaEventRecord(fev[b % kBufs], fcs) == cudaSuccess;
+                        // the batch before this one is copied: its buffer can be read into again
+                        if (ok && b >= 1) ok = cudaEventSynchronize(fev[(b - 1) % kBufs]) == cudaSuccess;
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            freed = b;
+                        }
+                        cv.notify_all();
+                    }
+                    ok = ok && cudaStreamSynchronize(fcs) == cudaSuccess;
+                    stop.store(true);
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        freed = nb;
+                    }
+                    cv.notify_all();
+                    for (auto& t : rth) t.join();
+                    if (ok) {
+                        prefilled = (int64_t) n;
+                        fill_bytes = fb;
+                        fast_filled = true;
+                        src.set_slot_copy_ok(true);
+                    } else {
+                        (void) cudaGetLastError();
+                        std::fprintf(stderr, "strata generate: FASTLOAD: the fast profile fill failed (%s); filling again through the mapping\n",
+                                     err.c_str());
+                    }
+                }
+                if (fcs != nullptr) { (void) cudaStreamSynchronize(fcs); (void) cudaStreamDestroy(fcs); }
+                for (int b = 0; b < kBufs; ++b) if (fev[b] != nullptr) (void) cudaEventDestroy(fev[b]);
+                if (pin != nullptr) {
+                    (void) cudaHostUnregister(pin);
+                    (void) cudaGetLastError();
+                    munmap(pin, (size_t) (buf_bytes * kBufs));
+                }
+            }
+        }
+#endif
+        for (int64_t i = 0; !fast_filled && i < want; ++i) {
             if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
                 else read_batch(i);
@@ -10222,7 +10588,7 @@ int main(int argc, char** argv) {
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
         // (STRATA_EXPERT_NIBBLE: a converted slot holds 4-bit codes, not the blob's bytes - the 4-bit check below is its check)
-        if (prefilled > 0 && !nib::layer(profile[0].first).on &&
+        if (prefilled > 0 && !nib::layer(profile[0].first).on && !src.cache_fill_deferred() &&
             !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
                                 srcp->blob_stable(profile[0].first, profile[0].second), err,
                                 (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[0].first))) {
@@ -10251,7 +10617,7 @@ int main(int argc, char** argv) {
                              "slot 0 verified\n",
                      (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
                      fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
-        if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr) {
+        if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr && !src.cache_fill_deferred()) {
             // tests: the filled slots' checksum (each slot's blob read back and hashed, then the hashes in slot order)
             std::vector<std::pair<int32_t, int64_t>> sl;   // (slot, blob bytes)
             for (int64_t l = 0; l < g.n_layers; ++l)
@@ -11692,7 +12058,11 @@ int main(int argc, char** argv) {
         const uint64_t ram_reserve_mib = strata::core::prefill_ram_reserve_mib(
             std::getenv("STRATA_PREFILL_RAM_RESERVE_MIB"), o.resident_cpu_experts);
         if (avail_mib > 0 && avail_mib < pin_mib + extra_mib + ram_reserve_mib && !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
-            const int64_t next = strata::core::gfx12_chunk_step_down(cand);
+            // sasasin (STRATA_GFX12_CHUNK_20K=1): a step at 20480 between 32768 and 16384.  An 18K prompt is then one chunk instead of
+            // 16384 + a short one that streams every expert again (R9700, 64 GB, Q38FN: the guard refuses 32768 by ~1 GB and takes 20480).
+            static const bool step20k = [] { const char* e = std::getenv("STRATA_GFX12_CHUNK_20K"); return e != nullptr && e[0] == '1'; }();
+            const int64_t next = step20k && cand > 20480 && std::strcmp(o.prefill_raise_who, "gfx12") == 0 ? (int64_t) 20480
+                                                                                                          : strata::core::gfx12_chunk_step_down(cand);
             auto_ceiling = std::min<int64_t>(auto_ceiling, next);
             o.prefill_auto_max = std::min<int64_t>(o.prefill_auto_max, next);
             o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, next);
@@ -12482,6 +12852,13 @@ int main(int argc, char** argv) {
 #endif
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
+#if defined(__linux__)
+        if (strata::core::sasasin_fastload_on() && !src.unbuffered() && !src.startup_direct()) {   // sasasin FASTLOAD: the copy's reads unbuffered
+            std::string why;
+            if (!src.open_startup_direct(why))
+                std::fprintf(stderr, "strata generate: FASTLOAD: the RAM copy reads through the mapping (%s)\n", why.c_str());
+        }
+#endif
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -12510,6 +12887,46 @@ int main(int argc, char** argv) {
                              whole_err.c_str(), (double) src.resident_bytes() / 1073741824.0);
             else
                 err = whole_err + "; " + err;
+        }
+        // sasasin FASTLOAD one pass: the GPU cache's slots the RAM copy did not write (it failed or did not run) are written
+        // now, the plain way; then the checks the fill makes (slot 0 read back; STRATA_VERIFY_COMPLEMENT's checksum)
+        if (src.cache_fill_deferred()) {
+            std::string ferr;
+            std::fprintf(stderr, "strata generate: FASTLOAD one pass: the RAM copy did not fill the GPU cache; filling it now\n");
+            if (!src.fill_deferred_now(ferr)) {
+                std::fprintf(stderr, "strata generate: the profile fill failed: %s\n", ferr.c_str());
+                return 1;
+            }
+        }
+        if (strata::core::sasasin_fastload_on() && !profile.empty() && srcp == &src) {
+            std::string verr;
+            const int32_t s0 = xcache.slot_of(profile[0].first, profile[0].second);
+            if (s0 >= 0 && !nib::layer(profile[0].first).on &&
+                !xcache.verify_slot(s0, src.blob_stable(profile[0].first, profile[0].second), verr,
+                                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[0].first))) {
+                std::fprintf(stderr, "strata generate: %s\n", verr.c_str());
+                return 1;
+            }
+            if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr) {
+                std::vector<std::pair<int32_t, int64_t>> sl;
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        if (const int32_t sx = xcache.slot_of(l, e); sx >= 0)
+                            sl.emplace_back(sx, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l));
+                std::sort(sl.begin(), sl.end());
+                uint64_t h = strata::core::fnv1a64(nullptr, 0);
+                std::vector<uint8_t> hb;
+                for (const auto& [sx, nb] : sl) {
+                    hb.resize((size_t) nb);
+                    (void) cudaMemcpy(hb.data(), xcache.device_slot(sx), hb.size(), cudaMemcpyDeviceToHost);
+                    const uint64_t one = strata::core::fnv1a64(hb.data(), (uint64_t) hb.size());
+                    const int64_t v[2] = {(int64_t) sx, nb};
+                    h = strata::core::fnv1a64((const uint8_t*) v, sizeof v, h);
+                    h = strata::core::fnv1a64((const uint8_t*) &one, sizeof one, h);
+                }
+                std::fprintf(stderr, "strata generate: expert cache checksum %016llx (%zu slots, after the RAM copy)\n",
+                             (unsigned long long) h, sl.size());
+            }
         }
         // the startup reads are done: the view of experts.bin back, the file tier as chosen above
         bool startup_kept = false;
@@ -15596,6 +16013,18 @@ int main(int argc, char** argv) {
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
                               : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
                               : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
+        {   // sasasin-rdna4: a share that stays 0 for the engine's life (one GPU, no automatic / balanced / file-tier share):
+            // the window launches none of the PCIe share's kernels (STRATA_SKIP_PCIE_KERNELS=0 keeps them), and every
+            // request's pcie_frac is held at 0 below (the kernels that would compute it are not in the graph)
+            static const bool skip_env = [] { const char* v = std::getenv("STRATA_SKIP_PCIE_KERNELS"); return v == nullptr || v[0] != '0'; }();
+            const bool one_gpu = !multi_gpu && stages.empty() && !peer.valid() && !remote_opt && drive.d.remote_count == 0;
+            if (skip_env && one_gpu && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on() &&
+                !o.pcie_frac_auto) {
+                ver.set_skip_pcie_kernels(true);
+                std::fprintf(stderr, "strata serve: --pcie-frac 0: the verify window launches no PCIe-share kernels "
+                                     "(STRATA_SKIP_PCIE_KERNELS=0 keeps them)\n");
+            }
+        }
         if (fetch_off == nullptr && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
@@ -16986,6 +17415,10 @@ int main(int argc, char** argv) {
                 chain_rows = chain_st.best_rows;
                 return k;
             });
+        // STRATA_SASASIN_MTP_CUM=P (opt-in, spec/sasasin_window.hpp): the chain stops where the drafts' running product falls below P
+        strata::spec::SasasinCumChain cum_chain{strata::spec::sasasin_mtp_cum_p()};
+        if (!spec_cost && use_mtp && (cum_chain.p > 0.0 || strata::spec::sasasin_draft_ab_file()))
+            mtp.set_chain_rule([&](int idx, float pj) { return cum_chain.keep(idx, pj); });
         policy.set_sizes(lookup_size_mask(o));
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
         if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
@@ -19613,6 +20046,13 @@ int main(int argc, char** argv) {
                 S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
+            if (strata::spec::sasasin_draft_ab_file()) {   // STRATA_SASASIN_DRAFT_AB (spec/sasasin_window.hpp): this request's rule
+                const int ab_cap = strata::spec::sasasin_draft_ab_read();
+                cum_chain.p = strata::spec::sasasin_mtp_cum_p();
+                const int base = use_df2 && o.draft_auto ? (req_df2 ? S_mtp_wide : S_mtp_narrow) : S_mtp_wide;
+                S_mtp = ab_cap >= 2 ? std::min(base, ab_cap) : base;
+                if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
+            }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
@@ -22156,7 +22596,7 @@ int main(int argc, char** argv) {
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
-            drive.d.pcie_num = ver.device_hits_active() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+            drive.d.pcie_num = ver.device_hits_active() || ver.pcie_kernels_skipped() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
@@ -22430,6 +22870,16 @@ int main(int argc, char** argv) {
             // was not forced.  Both decode loops (the serial windows and --pipeline-windows 2) take the forced tokens.
             static const char* const fol_dir = [] { const char* d = std::getenv("STRATA_FOLLOW_DIR"); return d != nullptr && d[0] != '\0' ? d : nullptr; }();
             static const char* const dump_dir = [] { const char* d = std::getenv("STRATA_DUMP_TOKENS_DIR"); return d != nullptr && d[0] != '\0' ? d : nullptr; }();
+            // STRATA_SASASIN_DRAFT_TRACE=FILE (a diagnostic, off when unset): the prompt's ids once per request ("P n id..."), then one
+            // line per decode window ("W T a sfx first T_mtp verify_ms | window | verify argmax | MTP ranks 2-4 by depth | the drafts' probabilities"), for the offline
+            // draft simulator (tools/sasasin/draftsim).  STRATA_MTP_TOP2=1 fills the ranks column (the draft's per-step path, slower).
+            static std::FILE* const dtrace = [] { const char* f = std::getenv("STRATA_SASASIN_DRAFT_TRACE"); return f != nullptr && f[0] != '\0' ? std::fopen(f, "a") : nullptr; }();
+            if (dtrace != nullptr) {
+                std::fprintf(dtrace, "P %zu", ids.size());
+                for (int64_t t : ids) std::fprintf(dtrace, " %lld", (long long) t);
+                std::fputc('\n', dtrace);
+                std::fflush(dtrace);
+            }
             std::vector<int32_t> fol_keyed, dump_ids;
             char prompt_key[24] = "";
             if (fol_dir != nullptr || dump_dir != nullptr) {
@@ -23778,6 +24228,18 @@ int main(int argc, char** argv) {
                 if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
+                }
+                if (dtrace != nullptr) {
+                    std::fprintf(dtrace, "W %d %d %d %d %d %.3f |", T, a, from_sfx ? 1 : 0, first_window ? 1 : 0, T_mtp, std::chrono::duration<double, std::milli>(Clock::now() - tw0).count());
+                    for (int i = 0; i < T; ++i) std::fprintf(dtrace, " %d", (int) window[(size_t) i]);
+                    std::fputs(" |", dtrace);
+                    for (int i = 0; i < T; ++i) std::fprintf(dtrace, " %d", (int) outv[(size_t) i]);
+                    std::fputs(" |", dtrace);
+                    for (int i = 0; i + 1 < T_mtp && i < 8; ++i)
+                        std::fprintf(dtrace, " %d,%d,%d", (int) mtp.topk(i, 1), (int) mtp.topk(i, 2), (int) mtp.topk(i, 3));
+                    std::fputs(" |", dtrace);
+                    for (int i = 0; i + 1 < T_mtp && i < (int) dprob.size(); ++i) std::fprintf(dtrace, " %.4f", dprob[(size_t) i]);
+                    std::fputc('\n', dtrace);
                 }
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)

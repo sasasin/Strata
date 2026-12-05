@@ -1,0 +1,203 @@
+diff --git a/engine/src/prefill/moe_fused_iq.cu b/engine/src/prefill/moe_fused_iq.cu
+index cec462e31..1549982a7 100644
+--- a/engine/src/prefill/moe_fused_iq.cu
++++ b/engine/src/prefill/moe_fused_iq.cu
+@@ -616,6 +616,40 @@ struct LdTake {
+     __device__ __forceinline__ uint32_t h(const uint8_t*) { return pc[k++]; }
+     __device__ __forceinline__ uint32_t b(const uint8_t*) { return pc[k++]; }
+ };
++#if defined(__HIPCC__)
++// sasasin (gfx12, native_w11_kernel): load_unit_l's pieces by inline asm.  The compiler does not track these loads, so it
++// inserts no s_wait_loadcnt for them; the kernel waits itself (w12_wait) with a count of the loads it issued after them.
++// (With ordinary loads the waitcnt pass on gfx1201 waited for the next stage's loads inside the stage that issued them,
++// every stage: ATT showed the stage loop stalled on s_wait_loadcnt and on the barrier the slow waves held.)
++struct LdIssueA {
++    uint32_t* pc; int k;
++    __device__ __forceinline__ uint32_t h(const uint8_t* p) {
++        asm volatile("global_load_u16 %0, %1, off" : "=v"(pc[k++]) : "v"(p));
++        return 0;
++    }
++    __device__ __forceinline__ uint32_t b(const uint8_t* p) {
++        asm volatile("global_load_u8 %0, %1, off" : "=v"(pc[k++]) : "v"(p));
++        return 0;
++    }
++};
++// the pieces load_unit_l loads for a format (LdIssueA's k after it)
++__host__ __device__ constexpr int w12_pieces(int t) {
++    return t == T_IQ2_XXS || t == T_Q2_0 ? 5 : t == T_IQ2_XS ? 6 : t == T_IQ2_S || t == T_IQ3_XXS ? 7
++         : t == T_IQ3_S || t == T_IQ4_NL ? 9 : t == T_IQ4_XS ? 11 : 0;
++}
++template <int OFF> __device__ __forceinline__ uint64_t w12_ld64(const uint8_t* p) {
++    uint64_t v;
++    asm volatile("global_load_b64 %0, %1, off offset:%2" : "=v"(v) : "v"(p), "i"(OFF));
++    return v;
++}
++// s_wait_loadcnt N, tied to the registers that wait (none of them can be read before it).  One asm per register (an asm
++// statement takes no operand pack); after the first the others find the count already reached.
++template <int N, class R> __device__ __forceinline__ void w12_wait1(R& r) {
++    static_assert(N >= 0 && N < 64, "loadcnt");
++    asm volatile("s_wait_loadcnt %1" : "+v"(r) : "i"(N));
++}
++template <int N, class... R> __device__ __forceinline__ void w12_wait(R&... r) { (w12_wait1<N>(r), ...); }
++#endif
+ template <class L> __device__ __forceinline__ uint32_t lw(L& l, const uint8_t* p) {
+     const uint32_t lo = l.h(p);
+     const uint32_t hi = l.h(p + 2);
+@@ -1935,9 +1969,45 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
+             srow[tid] = GU ? src[r] : r;
+         }
+         uint32_t raw[raw_words(WT)] = {};
++        // sasasin (gfx12): the loads for the next stages are issued by inline asm and waited for by the kernel itself
++        // (W2P: the formats load_unit_l covers).  The weight bytes of stage s + 2 come in two passes (load_unit_l, as the
++        // CUDA NT = 256 instances do): the 16- and 8-bit pieces are loaded at the end of stage s and assembled into words
++        // at the end of stage s + 1, before its put.  The activations of stage s + 1 are loaded at the start of stage s
++        // and waited for at its end.  With ordinary loads the waitcnt pass waited for both inside the stage that issued
++        // them (ATT on gfx1201, IQ2_S gate/up: 17% of the time on s_wait_loadcnt in the stage loop and 24% on the stage
++        // barrier).  The loads are in order, so each wait counts the loads issued after the ones it needs:
++        //   the pieces of stage s + 1: then the activations of stage s + 1 (NB, if the wave computes) -> loadcnt <= NB
++        //   the activations of stage s + 1: then the pieces of stage s + 2 (NPC, if there is one) -> loadcnt <= NPC
++        // The same bytes in the same words and registers: the output bits do not change.  STRATA_W12_ONEPASS (a build
++        // switch) keeps the ordinary loads.
++#if !defined(STRATA_W12_ONEPASS)
++        constexpr bool W2P = STRATA_NAT_W12 && !B128 && !KQD256 && w12_pieces(WT) > 0;
++#else
++        constexpr bool W2P = false;
++#endif
++        constexpr int NPC = W2P ? w12_pieces(WT) : 1;
++        constexpr int NB = 2 * (5 + (has_min(WT) ? 1 : 0));   // the activation loads of a stage (w12_fetch)
++        uint32_t pc[NPC];
++        auto issue2 = [&](int s) {
++            if constexpr (W2P) { LdIssueA l{pc, 0}; uint32_t w5[5]; load_unit_l<WT>(l, unit(s), sub(s), w5); }
++        };
++        auto take2 = [&](int s) { if constexpr (W2P) { LdTake l{pc, 0}; load_unit_l<WT>(l, unit(s), sub(s), raw); } };
++        auto wait_pc = [&](auto n) {
++            if constexpr (W2P) {
++                constexpr int N = decltype(n)::value;
++                if constexpr (NPC == 5) w12_wait<N>(pc[0], pc[1], pc[2], pc[3], pc[4]);
++                else if constexpr (NPC == 6) w12_wait<N>(pc[0], pc[1], pc[2], pc[3], pc[4], pc[5]);
++                else if constexpr (NPC == 7) w12_wait<N>(pc[0], pc[1], pc[2], pc[3], pc[4], pc[5], pc[6]);
++                else if constexpr (NPC == 9) w12_wait<N>(pc[0], pc[1], pc[2], pc[3], pc[4], pc[5], pc[6], pc[7], pc[8]);
++                else w12_wait<N>(pc[0], pc[1], pc[2], pc[3], pc[4], pc[5], pc[6], pc[7], pc[8], pc[9], pc[10]);
++            }
++        };
+         load_unit<WT>(unit(0), sub(0), raw);
+         put(raw, 0);
+-        if (NS > 1) load_unit<WT>(unit(1), sub(1), raw);
++        if (NS > 1) {
++            if constexpr (W2P) issue2(1);
++            else load_unit<WT>(unit(1), sub(1), raw);
++        }
+         __syncthreads();                                          // srow
+         const bool on = 32 * wn < nrows;
+         const uint8_t* brow[2];
+@@ -1967,7 +2037,52 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
+                 else sm[nt] = make_float2(0.0f, 0.0f);
+             }
+         };
+-        if (on) fetch_b(0, bq, bx, bsum);
++        // (W2P) the same bytes as fetch_b, by inline asm into 64-bit registers: lq[nt][j] = q[nt][j], lx = x, ls = sm
++        // (declared where they are used, in the stage: they are not carried from one stage to the next)
++        auto w12_fetch = [&](int s, uint64_t (&lq)[2][4], uint64_t (&lx)[2], uint64_t (&ls)[2]) {
++            if constexpr (W2P) {
++#pragma unroll
++                for (int nt = 0; nt < 2; ++nt) {
++                    const uint8_t* pq = brow[nt] + s * AB + 8 * hi;
++                    const uint8_t* pb = brow[nt] + s * AB;
++                    lq[nt][0] = w12_ld64<0>(pq); lq[nt][1] = w12_ld64<16>(pq);
++                    lq[nt][2] = w12_ld64<32>(pq); lq[nt][3] = w12_ld64<48>(pq);
++                    lx[nt] = w12_ld64<64>(pb);
++                    if constexpr (has_min(WT)) ls[nt] = w12_ld64<72>(pb);
++                }
++            }
++        };
++        auto w12_wait_b = [&](auto n, uint64_t (&lq)[2][4], uint64_t (&lx)[2], uint64_t (&ls)[2]) {
++            if constexpr (W2P) {
++                constexpr int N = decltype(n)::value;
++                if constexpr (has_min(WT))
++                    w12_wait<N>(lq[0][0], lq[0][1], lq[0][2], lq[0][3], lq[1][0], lq[1][1], lq[1][2], lq[1][3], lx[0], lx[1], ls[0], ls[1]);
++                else
++                    w12_wait<N>(lq[0][0], lq[0][1], lq[0][2], lq[0][3], lq[1][0], lq[1][1], lq[1][2], lq[1][3], lx[0], lx[1]);
++            }
++        };
++        auto w12_take_b = [&](const uint64_t (&lq)[2][4], const uint64_t (&lx)[2], const uint64_t (&ls)[2]) {
++            if constexpr (W2P) {
++#pragma unroll
++                for (int nt = 0; nt < 2; ++nt) {
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) bq[nt][j] = nw_frag{(uint32_t) lq[nt][j], (uint32_t) (lq[nt][j] >> 32)};
++                    bx[nt] = __builtin_bit_cast(float2, lx[nt]);
++                    bsum[nt] = has_min(WT) ? __builtin_bit_cast(float2, ls[nt]) : make_float2(0.0f, 0.0f);
++                }
++            }
++        };
++        using Z = std::integral_constant<int, 0>;
++        if constexpr (W2P) {
++            if (on) {
++                uint64_t lq[2][4], lx[2], ls[2] = {0, 0};
++                w12_fetch(0, lq, lx, ls);                         // the last loads issued so far: wait for all
++                w12_wait_b(Z{}, lq, lx, ls);
++                w12_take_b(lq, lx, ls);
++            }
++        } else {
++            if (on) fetch_b(0, bq, bx, bsum);
++        }
+         for (int s = 0; s < NS; ++s) {
+ #ifndef STRATA_Q_TWOBAR
+             nw_barrier();                                         // stage s's weights are in buffer s & 1
+@@ -1976,7 +2091,12 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
+ #endif
+             nw_frag nbq[2][4];
+             float2 nbx[2], nbsum[2];
+-            if (on && s + 1 < NS) fetch_b(s + 1, nbq, nbx, nbsum);
++            uint64_t lq[2][4], lx[2], ls[2] = {0, 0};             // (W2P) stage s + 1's activations in flight
++            if constexpr (W2P) {
++                if (on && s + 1 < NS) w12_fetch(s + 1, lq, lx, ls);
++            } else {
++                if (on && s + 1 < NS) fetch_b(s + 1, nbq, nbx, nbsum);
++            }
+             if (on) {
+                 const int bf = s & 1;
+ #pragma unroll
+@@ -2023,20 +2143,36 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
+                 }
+             }
+             if (s + 1 < NS) {
++                if constexpr (W2P) {
++                    // stage s + 1's words from the pieces loaded a stage ago (after them: this stage's activation loads)
++                    if (on) wait_pc(std::integral_constant<int, NB>{});
++                    else wait_pc(Z{});
++                    take2(s + 1);
++                }
+                 put(raw, (s + 1) & 1);                            // the other buffer: its readers passed this barrier
+ #ifndef STRATA_Q_TWOBAR
+                 // (the next stage's first barrier orders these writes: nw_barrier waits for them explicitly)
+ #else
+                 __syncthreads();                                      // the writes of every thread are in LDS before the next stage reads them (#1180)
+ #endif
+-                if (s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+-                if (on) {
++                if constexpr (W2P) {
++                    if (s + 2 < NS) {
++                        issue2(s + 2);
++                        if (on) { w12_wait_b(std::integral_constant<int, NPC>{}, lq, lx, ls); w12_take_b(lq, lx, ls); }
++                    } else if (on) {
++                        w12_wait_b(Z{}, lq, lx, ls);
++                        w12_take_b(lq, lx, ls);
++                    }
++                } else {
++                    if (s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
++                    if (on) {
+ #pragma unroll
+-                    for (int nt = 0; nt < 2; ++nt) {
+-                        bx[nt] = nbx[nt];
+-                        bsum[nt] = nbsum[nt];
++                        for (int nt = 0; nt < 2; ++nt) {
++                            bx[nt] = nbx[nt];
++                            bsum[nt] = nbsum[nt];
+ #pragma unroll
+-                        for (int j = 0; j < 4; ++j) bq[nt][j] = nbq[nt][j];
++                            for (int j = 0; j < 4; ++j) bq[nt][j] = nbq[nt][j];
++                        }
+                     }
+                 }
+             }

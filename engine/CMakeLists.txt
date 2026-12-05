@@ -35,6 +35,14 @@ if(STRATA_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
+# sasasin-linux-x86_64-hip-rdna4: our own builds report <upstream version><suffix> (e.g. 0.1.70.20261128153000), so
+# `strata components add-build` files them under their own folder. Only generate.cpp reads STRATA_VERSION, so the suffix
+# goes to that one file and a new suffix does not rebuild the rest.
+set(STRATA_VERSION_SUFFIX "" CACHE STRING "appended to the engine version that strata --version prints, e.g. .20261128153000")
+if(STRATA_VERSION_SUFFIX)
+  set_property(SOURCE src/program/generate.cpp APPEND PROPERTY COMPILE_OPTIONS
+               "-USTRATA_VERSION" "-DSTRATA_VERSION=\"${PROJECT_VERSION}${STRATA_VERSION_SUFFIX}\"")
+endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code (release scripts keep the symbol files)
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
@@ -1088,4 +1096,20 @@ if(STRATA_BUILD_TESTS)
   message(STATUS "strata tests: ON - ${_strata_test_kinds}")
 else()
   message(STATUS "strata tests: OFF (STRATA_BUILD_TESTS=OFF)")
+endif()
+
+# sasasin-linux-x86_64-hip-rdna4: our own GPU parity checks (tools/sasasin), apart from the upstream test set
+option(STRATA_SASASIN_TESTS "build the sasasin-rdna4 GPU parity checks" OFF)
+if(STRATA_SASASIN_TESTS AND TARGET strata_kernels)
+  add_executable(shfuse_parity src/kernels/shfuse_parity.cpp)
+  target_include_directories(shfuse_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(shfuse_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(route_publish_parity src/kernels/route_publish_parity.cpp)
+  target_include_directories(route_publish_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(route_publish_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  if(NOT TARGET rope_parity)   # upstream's check of the fused per-head RMSNorm + rope (STRATA_NORM_ROPE on AMD), without the whole test set
+    add_executable(rope_parity src/kernels/rope_parity.cpp)
+    target_include_directories(rope_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(rope_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  endif()
 endif()

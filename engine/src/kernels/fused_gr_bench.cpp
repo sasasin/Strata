@@ -6,6 +6,7 @@
 // cold in the engine) and prints the per-stage split (norm / down / up) from the GPU stamps.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -282,8 +283,29 @@ int main(int argc, char** argv) {
                 n_.push_back((double) (p[1] - p[0])); d_.push_back((double) (p[2] - p[1])); u_.push_back((double) (p[3] - p[2]));
             }
             auto med = [](std::vector<double>& v) { std::sort(v.begin(), v.end()); return v[v.size() / 2] / 1e3; };
-            std::printf("COLD(%d sets) fast %d T %d | read %6.1f us (events) | stamps median: norm %5.1f down %5.1f up %5.1f us (incl. a stamp kernel each)\n",
-                        cold_sets, f, T, 1e3 * ms / iters, med(n_), med(d_), med(u_));
+            // sasasin: a hash of what the reads left (R in place, mixed, its q8_1 image, lo, rs, inject) to compare kernel variants bit for bit
+            unsigned long long hsh = 1469598103934665603ull;
+            auto hadd = [&](const void* dptr, size_t bytes) {
+                std::vector<unsigned char> h(bytes);
+                cudaMemcpy(h.data(), dptr, bytes, cudaMemcpyDeviceToHost);
+                for (unsigned char c : h) hsh = (hsh ^ c) * 1099511628211ull;
+            };
+            hadd(dR, (size_t) T * D * 4); hadd(dmix, (size_t) T * N * 4); hadd(dlo, (size_t) T * LR * 4);
+            hadd(drs, (size_t) T * HC * 4); hadd(dio, (size_t) T * HC * 4);
+            if (with_q) hadd(dqm, (size_t) T * (N / 32) * 36);
+            if (with_q && f == 2) {   // sasasin: the read's q8_1 image of mixed against native_quantize_q8_1 of mixed, byte for byte
+                uint8_t* qref;
+                cudaMalloc((void**) &qref, (size_t) T * (N / 32) * 36);
+                K::native_quantize_q8_1(dmix, qref, N, T, s);
+                cudaStreamSynchronize(s);
+                std::vector<unsigned char> a((size_t) T * (N / 32) * 36), b(a.size());
+                cudaMemcpy(a.data(), dqm, a.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(b.data(), qref, b.size(), cudaMemcpyDeviceToHost);
+                std::printf("q8_1 image of mixed vs native_quantize_q8_1: %s\n", a == b ? "same bytes" : "DIFFERENT");
+                cudaFree(qref);
+            }
+            std::printf("COLD(%d sets) fast %d T %d | read %6.1f us (events) | stamps median: norm %5.1f down %5.1f up %5.1f us (incl. a stamp kernel each) | hash %016llx\n",
+                        cold_sets, f, T, 1e3 * ms / iters, med(n_), med(d_), med(u_), hsh);
         }
     }
     std::printf("fused_gr_bench: %d differing\n", failures);

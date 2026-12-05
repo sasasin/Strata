@@ -24,8 +24,10 @@
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cfloat>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -259,6 +261,188 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
     if (lane < K) weights[lane] = w_raw / selected_sum;
 }
 #endif
+// sasasin-rdna4 STRATA_FUSE_ROUTE_PUBLISH: route_multi for up to 8 tokens, then (PLAN) resident_hits_plan_kernel, then
+// doorbell_publish_res_kernel, in one 256-thread block instead of three launches (on the R9700 a launch costs about 2 us
+// plus a 3.7 us dispatch gap).  Each phase is its kernel's code: the routing below is route_multi's line for line (warp y =
+// token y), the plan is resident_hits_plan_kernel's at NT = 256 (its prefix sums run in thread order, so the plan does not
+// depend on NT), the publish is doorbell_publish_res_kernel's with 256 threads.  route_publish_parity checks the outputs
+// against the three launches bit for bit.
+template <bool PLAN>
+__launch_bounds__(256, 1)
+__global__ void route_plan_publish(const float* __restrict__ logits, int32_t* __restrict__ ids_all,
+                                   float* __restrict__ weights_all, int n_tok,
+                                   const int32_t* __restrict__ res, int n_expert, const uint8_t* cache_base,
+                                   const unsigned long long* slot_off, long long blob, int32_t* __restrict__ pl, long long capx,
+                                   const float* __restrict__ x, int nx, float* x_out, int32_t* ids_out, uint32_t* seq, int v4) {
+    const int tk = (int) threadIdx.y;
+    if (tk < n_tok) {   // --- route_multi
+        const float* logits_t = logits + (size_t) tk * 512;
+        int32_t* ids = ids_all + (size_t) tk * 10;
+        float* weights = weights_all + (size_t) tk * 10;
+        const int lane = threadIdx.x;
+        float values[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) values[i] = logits_t[lane + i * 32];
+        __syncwarp();
+        float maximum = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
+        maximum = warp_max(maximum);
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }
+        const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            values[i] *= reciprocal;
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float selected = 0.0f, selected_sum = 0.0f;
+        for (int rank = 0; rank < 10; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < 16; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if ((expert & 31) == lane) {
+                values[expert / 32] = -INFINITY;
+                ids[rank] = expert;
+                selected_sum += best;
+            }
+            if (rank == lane) selected = best;
+        }
+        selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+        const float inverse_selected_sum = 1.0f / selected_sum;
+        if (lane < 10) weights[lane] = selected * inverse_selected_sum;
+    }
+    __syncthreads();
+    const int tid = (int) threadIdx.y * 32 + (int) threadIdx.x;
+    const int n = n_tok * 10, k = 10;
+    if constexpr (PLAN) {   // --- resident_hits_plan_kernel<256>
+        constexpr int NT = 256, NW = NT / 32;
+        __shared__ int32_t s_ids[NT];
+        __shared__ int32_t s_excl[NT];
+        __shared__ int32_t s_wsum[NW];
+        int32_t eid = -1;
+        int32_t slot = -1;
+        if (tid < n) {
+            eid = ids_all[tid];
+            slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+            s_ids[tid] = slot >= 0 ? eid : -1;
+        } else {
+            s_ids[tid] = -1;
+        }
+        __syncthreads();
+        int first_j = tid;
+        int rank_in_group = 0;
+        int count_same = 0;
+        const bool hit = (tid < n && slot >= 0);
+        if (hit) {
+            for (int j = 0; j < n; ++j) {
+                if (s_ids[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
+            }
+        }
+        const bool is_first = (hit && first_j == tid);
+        const int my_cnt = is_first ? count_same : 0;
+        const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[warp] = pref;
+        __syncthreads();
+        int32_t* counts = pl;
+        int32_t* start = pl + 4;
+        int32_t* dst = start + capx + 1;
+        int32_t* tok = dst + capx;
+        const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+        unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+        int32_t* start2 = pl + ptr_off + 4 * capx;
+        if (is_first) {
+            int tot = s_excl[tid];
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                if (w < warp) tot += s_wsum[w];
+            }
+            const int grp_idx = tot & 0xffff;
+            const int ent_start = tot >> 16;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = ent_start;
+        }
+        if (hit) {
+            const int fj_warp = first_j >> 5;
+            int fj_tot = s_excl[first_j];
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                if (w < fj_warp) fj_tot += s_wsum[w];
+            }
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = tid;
+            tok[out_idx] = tid / k;
+        }
+        if (tid == 0) {
+            int tot = 0;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) tot += s_wsum[w];
+            const int groups = tot & 0xffff;
+            const int entries = tot >> 16;
+            start[groups] = entries;
+            start2[0] = entries;
+            counts[0] = groups;
+            counts[1] = entries;
+            counts[2] = 0;
+        }
+        __syncthreads();
+    }
+    {   // --- doorbell_publish_res_kernel (k = the window's n entries)
+        const int kk = n;
+        int any_miss = 0;
+        if (tid < kk) {
+            const int32_t id = ids_all[tid];
+            ids_out[tid] = id;
+            if (res == nullptr || id < 0 || id >= n_expert || res[id] < 0) any_miss = 1;
+        }
+        if (__syncthreads_or(any_miss)) {
+            // sasasin-rdna4 STRATA_SASASIN_ROUTE_V4=1 (v4; the gfx12 exact defaults): 16-byte stores when both ends allow it (the same values; the copy to the host's mapped page
+            // took 8 of the 19 us of this launch at 4 tokens as 4-byte stores, 4 as 16-byte ones)
+            if (v4 && ((nx & 3) | (int) (reinterpret_cast<uintptr_t>(x) & 15) | (int) (reinterpret_cast<uintptr_t>(x_out) & 15)) == 0) {
+                for (int i = tid; i < nx / 4; i += 256)
+                    reinterpret_cast<float4*>(x_out)[i] = reinterpret_cast<const float4*>(x)[i];
+            } else {
+                for (int i = tid; i < nx; i += 256) x_out[i] = x[i];
+            }
+            __threadfence_system();
+        } else if (tid < kk) {
+            __threadfence_system();
+        }
+        __syncthreads();
+        if (tid == 0) {
+            *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+#if defined(__HIPCC__)  // #697: HIP only; on RDNA4 the volatile store alone can sit in L2 until the stream syncs
+            __threadfence_system();
+#endif
+        }
+    }
+}
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -284,6 +468,24 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
     route_multi<<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void native_router_top10_multi_publish(const float* logits, int32_t* ids, float* weights, int n_tok, const int32_t* res_layer,
+                                       int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                       int32_t* plan, long long capx, const float* x, int64_t nx, float* x_out, int32_t* ids_out,
+                                       uint32_t* d_seq, void* stream) {
+    if (!stream || n_tok < 1 || n_tok > 8 || nx > INT32_MAX || !valid(logits, (size_t) n_tok * 512 * 4) ||
+        !valid(ids, (size_t) n_tok * 10 * 4) || !valid(weights, (size_t) n_tok * 10 * 4))
+        throw std::invalid_argument("native router (fused publish) needs 1..8 tokens, a stream and aligned buffers");
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    static const int v4 = [] { const char* v = std::getenv("STRATA_SASASIN_ROUTE_V4"); return v != nullptr && v[0] == '1' ? 1 : 0; }();
+    if (plan != nullptr)
+        route_plan_publish<true><<<1, dim3(32, 8), 0, s>>>(logits, ids, weights, n_tok, res_layer, n_expert, cache_base, slot_off, blob,
+                                                           plan, capx, x, (int) nx, x_out, ids_out, d_seq, v4);
+    else
+        route_plan_publish<false><<<1, dim3(32, 8), 0, s>>>(logits, ids, weights, n_tok, res_layer, n_expert, cache_base, slot_off, blob,
+                                                            plan, capx, x, (int) nx, x_out, ids_out, d_seq, v4);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

@@ -148,7 +148,18 @@ int check(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T, u
     gm.bf16(in.d_lo16, in.d_wu, gated, T, D, LR);
     strata::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, gated, ref.mixed, ref.bf, T, st, ref.h);
     if (!strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, got.mixed, got.bf, got.h, T, st)) {
-        std::printf("FAIL T=%lld: gr_upmix refused (needs CUDA sm_80+)\n", (long long) T);
+#if defined(__HIPCC__)
+        // sasasin: the gfx12 port runs on chunks of 4096+ tokens only (below, the GEMM + mix it replaces is faster and
+        // the engine keeps it): its refusal there is the expected answer
+        int dev = 0;
+        cudaDeviceProp prop;
+        if (T < 4096 && cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName)) {
+            std::printf("skip T=%lld: gfx12 runs gr_upmix on 4096+ tokens only (refused, as expected)\n", (long long) T);
+            return 0;
+        }
+#endif
+        std::printf("FAIL T=%lld: gr_upmix refused (needs CUDA sm_80+, or gfx11 / gfx12 matrix cores)\n", (long long) T);
         return 1;
     }
     if (!ck(cudaStreamSynchronize(st), "run")) return 1;
@@ -253,9 +264,9 @@ int main(int argc, char** argv) {
             return 77;
         }
 #if defined(__HIPCC__)
-        cudaDeviceProp prop;   // HIP: the gfx11 matrix-core kernel (gr_upmix refuses every other architecture)
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)) {
-            std::printf("gr_upmix_parity: not a gfx11 device, skipped\n");
+        cudaDeviceProp prop;   // HIP: the gfx11 / gfx12 matrix-core kernels (gr_upmix refuses every other architecture)
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !(strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) || strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName))) {
+            std::printf("gr_upmix_parity: not a gfx11 or gfx12 device, skipped\n");
             return 77;
         }
 #else

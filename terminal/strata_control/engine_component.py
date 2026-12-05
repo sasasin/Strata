@@ -444,9 +444,83 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+_HASH_CACHE: dict | None = None                        # sasasin FASTLOAD: see _hash_cache_key
+
+
+def _hash_cache_file() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "strata" / "sha256-verified.json"
+
+
+def _hash_cache_key(path: Path, digest: str) -> str | None:
+    """sasasin FASTLOAD: a file whose recorded SHA-256 matched before, and whose path, size, modification time, inode and
+    change time (which a user cannot set back) are all the same now, is taken as matching again without reading it.  One
+    `strata launch` hashed the engines' files 868 times (3.6 s; the launch and then the server check the same files).
+    STRATA_HASH_CACHE=0 reads every file again."""
+    if os.environ.get("STRATA_HASH_CACHE") == "0":
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}|{st.st_ctime_ns}|{digest}"
+
+
+def _hash_cache_has(key: str | None) -> bool:
+    global _HASH_CACHE
+    if key is None:
+        return False
+    if _HASH_CACHE is None:
+        try:
+            data = json.loads(_hash_cache_file().read_text(encoding="utf-8"))
+            _HASH_CACHE = data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            _HASH_CACHE = {}
+    return key in _HASH_CACHE
+
+
+def _hash_cache_add(key: str | None) -> None:
+    global _HASH_CACHE
+    if key is None:
+        return
+    if _HASH_CACHE is None:
+        _hash_cache_has(key)
+    if len(_HASH_CACHE) >= 8192:
+        _HASH_CACHE.clear()
+    _HASH_CACHE[key] = 1
+    global _HASH_CACHE_DIRTY
+    if not _HASH_CACHE_DIRTY:                          # written once, when the process ends
+        _HASH_CACHE_DIRTY = True
+        import atexit
+        atexit.register(_hash_cache_save)
+
+
+_HASH_CACHE_DIRTY = False
+
+
+def _hash_cache_save() -> None:
+    try:
+        f = _hash_cache_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(_HASH_CACHE), encoding="utf-8")
+        os.replace(tmp, f)
+    except OSError:
+        pass
+
+
 def _hash_settled(path: Path, digest: str) -> str | None:
     """The file's SHA-256, read again once when the first read fails or differs: a file that was just unpacked or is
     being scanned by a virus checker can read short or locked for a moment, and a failure must not be kept (#3488)."""
+    key = _hash_cache_key(path, digest)
+    if _hash_cache_has(key):
+        return digest
+    actual = _hash_settled_read(path, digest)
+    if actual == digest:
+        _hash_cache_add(key)
+    return actual
+
+
+def _hash_settled_read(path: Path, digest: str) -> str | None:
     actual = None
     for attempt in range(2):
         try:
@@ -465,6 +539,7 @@ def _hash_settled(path: Path, digest: str) -> str | None:
 #: what made `strata launch` take seconds per key on a PC with a slow disk or a virus checker (#6278, #5940). A file that changed has another size or
 #: time and is read again; `full=True` (a start) never uses this.
 _HASHED_OK: set = set()
+_HASHED_FULL: set = set()                              # verify(full=True): (path, size, mtime, digest, inode, ctime) hashed in full in this process
 
 
 def verify(component: EngineComponent, *, full: bool = False) -> None:
@@ -490,6 +565,11 @@ def verify(component: EngineComponent, *, full: bool = False) -> None:
             seen = (str(target), info.st_size, info.st_mtime_ns, digest)
             if not full and seen in _HASHED_OK:
                 continue                           # the quick check a listing makes: this very file was read and matched a moment ago (#6278)
+            # sasasin FASTLOAD: a full check also takes a file this process has already hashed in full, unchanged since (the same
+            # path, size, time and inode); one `strata launch` hashed the engine files 877 times (1.6 s)
+            full_seen = (*seen, info.st_ino, info.st_ctime_ns)
+            if full and full_seen in _HASHED_FULL:
+                continue
             actual = _hash_settled(target, digest)
             if actual != digest:
                 raise IntegrityProblem(f"{rel} does not match its recorded SHA-256 (expected {digest[:12]}, "
@@ -497,6 +577,9 @@ def verify(component: EngineComponent, *, full: bool = False) -> None:
             if len(_HASHED_OK) >= 64:
                 _HASHED_OK.clear()
             _HASHED_OK.add(seen)
+            if len(_HASHED_FULL) >= 4096:
+                _HASHED_FULL.clear()
+            _HASHED_FULL.add(full_seen)
     if os.name != "nt" and not os.access(component.exe, os.X_OK):
         raise IntegrityProblem(f"{component.entrypoint} is not executable")
 
@@ -562,6 +645,9 @@ def save_backend(value, environ=None) -> Path | None:
     return path
 
 
+_PROBE_MEMO: dict = {}                                 # detect_backend: (tool, args) -> its CompletedProcess, for this process
+
+
 def detect_backend(environ=None) -> tuple[str | None, str]:
     """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
     already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
@@ -597,11 +683,17 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
         tool = nvidia_smi_path() if command[0] == "nvidia-smi" else shutil.which(command[0])
         if not tool:
             continue
-        try:
-            done = subprocess.run([tool, *command[1:]], capture_output=True, timeout=8, text=True, errors="replace",
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.SubprocessError):
-            continue
+        # sasasin FASTLOAD: one `strata launch` asked this 39 times (rocminfo each time, 0.04-0.7 s under load); the cards do
+        # not change while a process runs, so the first answer is kept for the process
+        key = (tool, *command[1:])
+        done = _PROBE_MEMO.get(key)
+        if done is None:
+            try:
+                done = subprocess.run([tool, *command[1:]], capture_output=True, timeout=8, text=True, errors="replace",
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.SubprocessError):
+                continue
+            _PROBE_MEMO[key] = done
         if done.returncode == 0 and (done.stdout or "").strip():
             if backend == "hip" and "gfx" not in done.stdout:
                 continue

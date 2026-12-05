@@ -57,6 +57,9 @@ bool p1a_used();
 bool p1a_takes_pair(int gu_type, int d_type);
 /// STRATA_PF_F16=2 on gfx11 WMMA targets (gfx1100..gfx1151): 128-token pair FP16 WMMA kernel (native_h11p_kernel).
 bool h11p_wanted();
+// sasasin (opt-in STRATA_PF_SKIPQ=1): skip a layer's int8 activations when its experts all take native_h11p_kernel (guarded)
+bool skipq_wanted();
+void set_xa_skipped(bool on);
 bool h11p_takes_pair(int gu_type, int d_type);
 /// (CUDA, STRATA_PF_FUSED_TQ=1) a Hadamard-folded down for the next experts_native calls of a trellis pair: the gate/up writes H as FP32
 /// into the first n_ff floats of each row's own down-output row in `dm` (no other buffer), which is rotated there (y = H_128 (signs * h) /

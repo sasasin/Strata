@@ -7,6 +7,44 @@
 //                            instead of one gr_read per token (#3264, bsorensen110).  R9700 (p620, IQ3_S, serve, static residency,
 //                            8 interleaved pairs, A/A beside it): json_extract +0.82% (6/8 pairs), agent +0.63% (6/8), code_py -0.96%
 //                            (3/8; that prompt's A/A moves +-3.5% a pair), greedy ids identical in 16/16 and 15/16 request sets.
+//   STRATA_TOPK_BATCH=2  (sasasin, 2026-11-29) the prompt path's QSA top-k (block_topk_wide_kernel, contexts past 135K cells) loads its
+//                            scores eight at a time and gathers its candidates into LDS on the third radix pass, so the fourth pass and the
+//                            count read those: 4 reads of the scores instead of 6, the same ids (qsa_topk_parity, STRATA_TOPK_CHECK in the
+//                            engine).  The decode windows keep the batched loads only (the gathering moved their logits; open, see
+//                            tools/sasasin/HANDOFF-prefill.md).  R9700 (Q38FN UD-IQ2_XS, 18K turns of an agent conversation on a cached 145K
+//                            context): 2767 -> 2794 tok/s (+1.0%), the selection 926 -> 866 ms; first-token logits on that context byte for
+//                            byte the same (8/8); an empty conversation's 18K, decode ms per window and VRAM unchanged.
+//   (2026-11-29 evening) STRATA_TOPK_BATCH=3: the emit from the candidates too (3 reads of the scores; pairwise lists of
+//                            at most 128 tied / 1,024 selected blocks, the count and emit otherwise), and the decode windows
+//                            gather too (their ids checked against the reference in the graphs: 336 calls, none differ).
+//                            128K: 2794 -> 2808 tok/s, the selection 867 -> 829 ms; logits byte for byte (8/8, the GPU
+//                            expert cache's size fixed: it follows the free memory at each start and moves the bits).
+//   (2026-11-30) STRATA_TOPK_BATCH=4: block_topk_two_kernel, two reads of the scores: the first counts the key's top 13
+//                            bits (8,192 bins) and the second gathers the threshold's bin and the ones above it into LDS
+//                            (about 630 blocks a query here, 3,072 fit), the digits after it from LDS; parallel digit
+//                            searches.  The same threshold and emit: the same ids (qsa_topk_parity: 6 score shapes, 12
+//                            calls of the engine's own scores).  STRATA_TOPK_GMAX=1 with it: the WMMA scorer also writes the
+//                            largest key of every 8 blocks at the end of each score row (past the blocks the call reaches;
+//                            no memory of its own), and a 256-thread kernel (block_topk_gm_kernel, up to 131,072 blocks) reads
+//                            only the ~513 groups at or above the bound they give: about 1/8 of the scores, four queries a
+//                            WGP instead of two.  Its queries that do not fit go to block_topk_two_kernel: the same ids.
+//                            R9700 (Q38FN, 18K turns of an agent conversation, 2 runs each): on a cached 163K / 181K / 199K
+//                            context the selection 826 / 912 / 996 -> 711 / 791 / 875 ms (=4) -> 678 / 751 / 830 ms (=4 +
+//                            GMAX), 2812 / 2775 / 2731 -> 2881 / 2842 / 2792 tok/s; on 287K-323K 2502 -> 2595 tok/s (+3.7%).
+//                            First-token logits on 128K byte for byte the same (8/8, both); the decode windows' ids against
+//                            the reference (STRATA_TOPK_DEBUG, 264 calls) the same; an empty conversation's 18K, decode ms per
+//                            window and VRAM unchanged.
+//   STRATA_HC_COMBFUSE=1  (sasasin, 2026-11-29) the MoE combine of FP16 expert rows (moe_combine16) inside the hyper-connection write +
+//                            next norm (gr_combine_write_norm_rs): bo is neither written nor read back; the same bits (STRATA_HC_COMBFUSE_CHECK).
+//                            Acts only where the expert rows are FP16 (the opt-in STRATA_PF_DM16=1).  R9700 (Q38FN, with the prefill opt-ins):
+//                            18K on a cached 145K context 3152 -> 3168 tok/s (+0.5%), an empty conversation's 18K 3692 -> 3690 (unchanged),
+//                            first-token logits byte for byte the same (8/8), decode and VRAM unchanged.
+//                            (2026-11-29 evening) =2: 1,024 threads a token (the combined row once into LDS, the four rows at
+//                            once on 256 threads each, block_sum's tree per row): the same bits (STRATA_HC_COMBFUSE_CHECK);
+//                            the write 455 -> 441 ms, an empty conversation's 18K 3712 -> 3727 tok/s, logits 8/8.
+//   STRATA_PF_SKIPQ=1  (sasasin, 2026-11-29) no int8 activations in a layer whose expert groups all take the FP16 kernel
+//                            (the opt-in STRATA_PF_F16=2): nothing reads them; a group that falls to the int8 kernels stops
+//                            the engine instead (guard).  An empty conversation's 18K 3712 -> 3737 tok/s, logits 8/8.
 //
 // Changes the answers (needs the owner's yes; this is the separate, droppable commit):
 //   STRATA_SELECT_WMMA=1 + STRATA_SELECT_ALT_MIN_TOKENS=28672   the gfx12 matrix-core QSA block scorer (already in the engine as an opt-in) for
@@ -45,10 +83,46 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     if (off != nullptr && off[0] == '0') return t;
     if (defaults026) return t;
     t.push_back({"STRATA_HEAD_MIX_MULTI", "1"});
+    t.push_back({"STRATA_TOPK_BATCH", "4"});
+    t.push_back({"STRATA_TOPK_GMAX", "1"});
+    t.push_back({"STRATA_HC_COMBFUSE", "2"});
+    t.push_back({"STRATA_PF_SKIPQ", "1"});
+    // sasasin decode (2026-12-01, tools/sasasin/README.md): the same outputs bit for bit (parity.sh), faster windows
+    for (const char* k : {"STRATA_SASASIN_ROUTE_V4", "STRATA_GR_Q32_TSUM", "STRATA_SASASIN_SHFUSE", "STRATA_SASASIN_PAIR2",
+                          "STRATA_SASASIN_SHQ", "STRATA_SASASIN_GU_GRID"})
+        t.push_back({k, "1"});
+    // sasasin prefill (2026-12-04, tools/sasasin/README.md): the streamed experts' copies through ROCr on SDMA engine 1 (prefill.cpp
+    // rocr_copy): the same bytes into the same slots; 128K first-token logits byte for byte the same (8/8); R9700 Q38FN with
+    // STRATA_SASASIN_OPTIN=1: an empty conversation's 18K 3826-3842 -> 3918-3933 tok/s, the 18K on 163K-199K 3675 / 3655 / 3612 ->
+    // 3775 / 3757 / 3708, and none of 6 starts in the slow copy state (HIP copies: 2 of 6); decode ms per window and VRAM unchanged
+    t.push_back({"STRATA_PF_ROCR_COPY", "1"});
+    // sasasin startup (2026-12-05, tools/sasasin/README.md "起動"): the GPU cache and the RAM copy filled in one O_DIRECT pass,
+    // huge-page pinned memory, the start prefetch (sasasin_fastload.hpp): the same bytes in the same slots and the same RAM copy
+    // (checksums), 128K first-token logits byte for byte the same (8/8); R9700 Q38FN launch -> first answer 95.8 s -> ~34 s
+    t.push_back({"STRATA_SASASIN_FASTLOAD", "1"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {
     return gfx12_exact_extra_env(gcn_arch, strata::qwen_defaults_026());
+}
+
+/// STRATA_SASASIN_OPTIN=1 (sasasin, 2026-11-30; off unless set): the everyday set of opt-ins whose first-token KL against
+/// the plain engine stays within tools/sasasin/README.md's bound (128K: <= 0.002 and top-1 8/8; an empty conversation:
+/// within the 0.0072 a restart moves it).  They change the rounding, so the set is never a default.  gfx12 only, and a
+/// variable the user sets is kept (NAME=0 drops one).  STRATA_VERIFY_DEVICE_HITS=1 also gives pcie_frac 0 when no
+/// --pcie-frac is passed (generate.cpp).  The combined measurements are in tools/sasasin/README.md.
+inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(const char* gcn_arch) {
+    std::vector<std::pair<std::string, std::string>> t;
+    if (!strata::kernels::gfx_arch_is_gfx12(gcn_arch)) return t;
+    const char* on = std::getenv("STRATA_SASASIN_OPTIN");
+    if (on == nullptr || on[0] != '1') return t;
+    for (const char* k : {"STRATA_HC_UPMIX", "STRATA_PF_DM16", "STRATA_PA_FAST", "STRATA_HC_INJFUSE", "STRATA_PF_GEMM",
+                          "STRATA_PF_GEMM_SMALL", "STRATA_SELECT_TERMS", "STRATA_VERIFY_DEVICE_HITS"})
+        t.push_back({k, "1"});
+    t.push_back({"STRATA_PF_F16", "2"});
+    t.push_back({"STRATA_PF_GEMM_WIDE", "2"});
+    t.push_back({"STRATA_SELECT_QT", "2"});
+    return t;
 }
 
 /// The value-changing defaults of gfx12 (see above).  `defaults026`: STRATA_DEFAULTS=026.
