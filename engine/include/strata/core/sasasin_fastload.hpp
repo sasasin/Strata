@@ -11,6 +11,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <thread>
@@ -56,6 +59,27 @@ inline void touch_pages_parallel(uint8_t* p, uint64_t a, uint64_t b, int threads
     for (int t = 1; t < threads; ++t) pool.emplace_back(run, (uint64_t) t);
     run(0);
     for (auto& t : pool) t.join();
+}
+
+/// The start's expert prefetch (generate.cpp start_startup_prefetch): it reads whole layers of the experts into the page cache, in
+/// layer order, while the engine starts; fastload_pf_layers() is how many layers it has read in full.  The RAM copy's one pass
+/// reads those layers from the page cache and drops them after (FileExpertSource::pin_cache_complement).  fastload_pf_stop()
+/// ends it (the one pass starts); fastload_kv_done() says the K/V host copy is allocated (until then it keeps more RAM free).
+inline std::atomic<int>& fastload_pf_layers() { static std::atomic<int> v{0}; return v; }
+inline std::atomic<bool>& fastload_pf_stop() { static std::atomic<bool> v{false}; return v; }
+inline std::atomic<bool>& fastload_kv_done() { static std::atomic<bool> v{false}; return v; }
+
+/// A /proc/meminfo field in bytes (0 when it cannot be read).
+inline uint64_t meminfo_bytes(const char* key) {
+    uint64_t v = 0;
+    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        const size_t n = std::strlen(key);
+        while (std::fgets(line, sizeof line, f))
+            if (std::strncmp(line, key, n) == 0 && line[n] == ':') { v = std::strtoull(line + n + 1, nullptr, 10) << 10; break; }
+        std::fclose(f);
+    }
+    return v;
 }
 
 inline int fastload_threads() {

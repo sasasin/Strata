@@ -3571,7 +3571,7 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
 #if defined(__linux__)
 // sasasin FASTLOAD (tools/sasasin/README.md "起動"): before the GPU runtime starts (~1.8 s) and the dense loads that follow
 // it, read the model's non-expert tensors (the dense projections, the head, the embedding: ~4.4 GiB of Qwen3.8's shard 2)
-// and the MTP draft files into the page cache on four threads, so the loads that map them find their pages there instead
+// and the MTP draft files into the page cache on eight threads, so the loads that map them find their pages there instead
 // of faulting them in one at a time (~1.1 GB/s measured).  The experts (read by the fill and the RAM copy through O_DIRECT)
 // and the per-layer embedding table (read on demand) are left out.  Only the page cache changes; nothing reads these
 // buffers.  STRATA_SASASIN_FASTLOAD=0 turns it off.
@@ -3584,6 +3584,7 @@ static void start_startup_prefetch(int argc, char** argv) {
     }
     if (native.empty()) return;
     std::thread([native, mtp] {
+        const auto th_t0 = std::chrono::steady_clock::now();
         struct Range { std::string path; uint64_t a, b; };
         std::vector<Range> ranges;
         try {
@@ -3631,10 +3632,92 @@ static void start_startup_prefetch(int argc, char** argv) {
                 }
             }
         };
-        std::vector<std::thread> pool;
-        for (int t = 0; t < 4; ++t) pool.emplace_back(work);
+        const auto pf_t0 = th_t0;
+        auto pf_s = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - pf_t0).count(); };
+        std::vector<std::thread> pool;   // 8 threads: buffered reads through dm-crypt, 1.5 GB/s on 4 and 2.0 GB/s on 8 (R9700 box)
+        for (int t = 0; t < 8; ++t) pool.emplace_back(work);
         for (auto& t : pool) t.join();
+        const double dense_s = pf_s();
+        // then the experts, whole layers in layer order, while the RAM left for everything else (MemAvailable less these
+        // layers) stays above 24 GiB before the K/V host copy is allocated and 8 GiB after it; the one pass of the RAM
+        // copy reads these layers from the page cache and drops them (STRATA_SASASIN_PREFETCH_EXPERTS=0: off)
+        if (const char* v = std::getenv("STRATA_SASASIN_PREFETCH_EXPERTS"); v != nullptr && v[0] == '0') {
+            for (int fd : fds) ::close(fd);
+            return;
+        }
+        std::map<int, std::vector<Range>> per_layer;
+        try {
+            for (const std::string& shard : strata::gguf_split_paths(native)) {
+                const strata::GgufFile g(shard);
+                std::vector<const strata::TensorInfo*> ts;
+                for (const auto& t : g.tensors()) ts.push_back(&t);
+                std::sort(ts.begin(), ts.end(), [](auto* x, auto* y) { return x->offset < y->offset; });
+                for (size_t i = 0; i < ts.size(); ++i) {
+                    const std::string& n = ts[i]->name;
+                    if (n.rfind("blk.", 0) != 0 || n.find("_exps") == std::string::npos) continue;
+                    const int layer = std::atoi(n.c_str() + 4);
+                    const uint64_t a = g.data_start() + ts[i]->offset;
+                    const uint64_t b = i + 1 < ts.size() ? g.data_start() + ts[i + 1]->offset : g.file_size();
+                    per_layer[layer].push_back({shard, a, b});
+                }
+            }
+        } catch (const std::exception&) {
+            for (int fd : fds) ::close(fd);
+            return;
+        }
+        std::map<std::string, int> efd;
+        auto& stop = strata::core::fastload_pf_stop();
+        uint64_t ours = 0;   // bytes this prefetch put in the page cache (MemAvailable counts them as available)
+        for (const auto& [layer, rs] : per_layer) {
+            if (layer != strata::core::fastload_pf_layers().load()) break;   // whole layers from layer 0, none skipped
+            uint64_t need = 0;
+            for (const Range& r : rs) need += r.b - r.a;
+            for (;;) {
+                if (stop.load()) break;
+                // the RAM left for everything else: what is available less our own cached layers; above 8 GiB once
+                // the K/V host copy is allocated, above 24 GiB before (it takes ~12 GiB more)
+                const uint64_t floor = (strata::core::fastload_kv_done().load() ? 8ull : 24ull) << 30;
+                const uint64_t avail = strata::core::meminfo_bytes("MemAvailable");
+                if (avail > ours + floor + need) break;
+                if (strata::core::fastload_kv_done().load()) { stop.store(true); break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (stop.load()) break;
+            jobs.clear();
+            for (const Range& r : rs) {
+                auto it = efd.find(r.path);
+                if (it == efd.end()) {
+                    const int fd = ::open(r.path.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (fd < 0) break;
+                    fds.push_back(fd);
+                    it = efd.emplace(r.path, fd).first;
+                }
+                for (uint64_t at = r.a; at < r.b; at += kChunk) jobs.push_back({it->second, at, std::min(kChunk, r.b - at)});
+            }
+            next.store(0);
+            std::atomic<bool> cut{false};
+            auto lwork = [&] {
+                std::vector<uint8_t> buf(kChunk);
+                for (size_t j; !stop.load() && (j = next.fetch_add(1)) < jobs.size();) {
+                    uint64_t done = 0;
+                    while (done < jobs[j].n) {
+                        const ssize_t r = ::pread(jobs[j].fd, buf.data(), (size_t) (jobs[j].n - done), (off_t) (jobs[j].a + done));
+                        if (r <= 0) { cut.store(true); break; }
+                        done += (uint64_t) r;
+                    }
+                }
+            };
+            std::vector<std::thread> lp;
+            for (int t = 0; t < 8; ++t) lp.emplace_back(lwork);
+            for (auto& t : lp) t.join();
+            if (stop.load() || cut.load()) break;
+            ours += need;
+            strata::core::fastload_pf_layers().store(layer + 1);
+        }
         for (int fd : fds) ::close(fd);
+        std::fprintf(stderr, "strata generate: FASTLOAD prefetch: the dense tensors and MTP files in %.1f s, then %d expert layers "
+                             "(%.2f GiB) by %.1f s\n", dense_s, strata::core::fastload_pf_layers().load(),
+                     (double) ours / 1073741824.0, pf_s());
     }).detach();
 }
 #endif
@@ -8475,6 +8558,7 @@ int main(int argc, char** argv) {
                                  "%.2f GiB of pinned RAM\n",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        strata::core::fastload_kv_done().store(true);   // sasasin FASTLOAD: the start's expert prefetch may use more RAM now
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -10743,6 +10827,7 @@ int main(int argc, char** argv) {
         // (fill_slot: the blob and the 512-byte zero tail fill_slot_blocking writes).  The plain loop below otherwise,
         // or if anything here fails (it then fills every pair again, the admitted ones keep their slots).
         bool fast_filled = false;
+        strata::core::fastload_pf_stop().store(true);   // sasasin FASTLOAD: the start's expert prefetch ends where the fill begins
 #if defined(__linux__)
         if (strata::core::sasasin_fastload_on() && !per_layer && srcp == &src && !src.unbuffered() && !nib::any_on()) {
             std::string why;

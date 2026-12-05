@@ -4781,6 +4781,11 @@ bool FileExpertSource::pin_cache_complement(
     const bool slot_copy = sasasin_fastload_on() && slot_copy_ok_ && !onepass;
     std::mutex onepass_mu;                     // fill_slot's counter is not atomic
     std::atomic<uint64_t> onepass_slots{0}, onepass_bytes{0};
+    std::atomic<int> cached_layers{0};
+    std::atomic<int> onepass_ids{0};
+    const int64_t pf_layers = onepass && !role_ptr_.empty() && !unmapped_ ? std::min<int64_t>(fastload_pf_layers().load(), n_layers_) : 0;
+    std::atomic<int64_t> next_cached{0};
+    if (onepass) next_layer.store(pf_layers);   // the drive's layers; the cached ones go through next_cached
     uint64_t onepass_maxb = 0;
     for (uint64_t b : layer_blob_bytes_) onepass_maxb = std::max(onepass_maxb, b);
     auto onepass_worker = [&]() {
@@ -4803,17 +4808,32 @@ bool FileExpertSource::pin_cache_complement(
         std::vector<Both> both;
         std::vector<int32_t> eslot((size_t) n_expert_, -1);
         std::string ferr;
+        // the layers the start's prefetch put in the page cache are copied by the first thread while the others keep the
+        // drive busy with the rest (all threads on the cached layers first left the drive idle for seconds)
+        const bool front = onepass_ids.fetch_add(1) == 0;
         for (;;) {
-            const int64_t layer = next_layer.fetch_add(1);
+            int64_t layer = -1;
+            if (front) {
+                layer = next_cached.fetch_add(1);
+                if (layer >= pf_layers) layer = next_layer.fetch_add(1);
+            } else {
+                layer = next_layer.fetch_add(1);
+                if (layer >= n_layers_) {
+                    const int64_t c = next_cached.fetch_add(1);
+                    layer = c < pf_layers ? c : n_layers_;
+                }
+            }
             if (layer >= n_layers_ || failed.load()) break;
             const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
             std::fill(eslot.begin(), eslot.end(), -1);
             for (const auto& [e, slot] : deferred_[(size_t) layer]) if (e >= 0 && e < n_expert_) eslot[(size_t) e] = slot;
+            // the start's prefetch read this layer into the page cache: copy it from the mapping, then give the pages back
+            const bool cached_layer = layer < pf_layers;
             size_t staged = 0;
             uint64_t comp = 0;
             auto flush = [&]() -> bool {
                 if (batch.empty()) return true;
-                if (!read_direct(batch.data(), batch.size(), &sdirect_))
+                if (cached_layer || !read_direct(batch.data(), batch.size(), &sdirect_))
                     for (const Fill& f : batch)
                         if (!copy_from_files(f.layer, f.e, f.dst)) return false;
                 for (const Both& b2 : both) std::memcpy(b2.arena, b2.stage, (size_t) b2.n);
@@ -4864,6 +4884,23 @@ bool FileExpertSource::pin_cache_complement(
                 }
             }
             if (!failed.load() && !flush()) fail("FileExpertSource: FASTLOAD one pass: a read or a slot's copy failed (" + ferr + ")");
+#if defined(__linux__)
+            if (cached_layer) {
+                const long pg = sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096;
+                for (int r = 0; r < 3; ++r) {
+                    const size_t i = (size_t) (3 * layer + r);
+                    const Map& m = maps_[(size_t) role_file_[i]];
+                    const uint64_t off = (uint64_t) (role_ptr_[i] - m.base);
+                    const uint64_t len = role_bytes_[i] * (uint64_t) n_expert_;
+                    const uint64_t a = (off + (uint64_t) pg - 1) / (uint64_t) pg * (uint64_t) pg, b = (off + len) / (uint64_t) pg * (uint64_t) pg;
+                    if (b <= a) continue;
+                    (void) madvise((void*) (m.base + a), (size_t) (b - a), MADV_DONTNEED);
+                    const int ffd = m.fd >= 0 ? m.fd : (size_t) role_file_[i] < sdirect_.size() ? (int) (intptr_t) sdirect_[(size_t) role_file_[i]] : -1;
+                    if (ffd >= 0) (void) posix_fadvise(ffd, (off_t) a, (off_t) (b - a), POSIX_FADV_DONTNEED);
+                }
+                cached_layers.fetch_add(1);
+            }
+#endif
             const int64_t done = layers_done.fetch_add(1) + 1;
             if (done % 8 == 0 || done == n_layers_)
                 std::fprintf(stderr, "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s; one pass: "
@@ -4992,8 +5029,10 @@ bool FileExpertSource::pin_cache_complement(
             (void) cudaGetLastError();
             fail("FileExpertSource: FASTLOAD one pass: the GPU cache's copies failed");
         } else {
-            std::fprintf(stderr, "FileExpertSource: FASTLOAD one pass: %llu GPU cache slots (%.2f GiB) written from the same reads\n",
-                         (unsigned long long) onepass_slots.load(), (double) onepass_bytes.load() / 1073741824.0);
+            std::fprintf(stderr, "FileExpertSource: FASTLOAD one pass: %llu GPU cache slots (%.2f GiB) written from the same reads; "
+                                 "%d of %lld layers came from the start's prefetch (page cache)\n",
+                         (unsigned long long) onepass_slots.load(), (double) onepass_bytes.load() / 1073741824.0,
+                         cached_layers.load(), (long long) n_layers_);
             deferred_cache_ = nullptr;
             deferred_.clear();
         }
