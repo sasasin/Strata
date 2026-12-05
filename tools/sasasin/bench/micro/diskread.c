@@ -22,6 +22,7 @@ static void* work(void* arg) {
         long long at = atomic_fetch_add(&next, (long long) blk);
         if (at >= len) break;
         if (getenv("RANDOM_STRIDE")) at = (at / blk) * (long long) atoi(getenv("RANDOM_STRIDE")) * blk % (40LL << 30);
+        if (getenv("READAHEAD")) { if (readahead(fd, off0 + at, blk) != 0) { perror("readahead"); break; } continue; }
         ssize_t r = pread(fd, buf, blk, off0 + at);
         if (r <= 0) { perror("pread"); break; }
     }
@@ -35,7 +36,7 @@ int main(int argc, char** argv) {
     blk = (size_t) (atof(argv[3]) * 1048576.0);
     len = (long long) (atof(argv[4]) * 1073741824.0);
     off0 = argc > 5 ? (long long) (atof(argv[5]) * 1073741824.0) : 0;
-    fd = open(argv[1], O_RDONLY | (getenv("BUFFERED") ? 0 : O_DIRECT));
+    fd = open(argv[1], O_RDONLY | (getenv("BUFFERED") || getenv("READAHEAD") ? 0 : O_DIRECT));
     if (fd < 0) { perror("open"); return 1; }
     pthread_t th[256];
     struct timespec a, b;
