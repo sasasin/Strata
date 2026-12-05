@@ -31,6 +31,71 @@
 
 `strata update` を実行すると、使うエンジンが最新のリリース版に戻ります。そのあとは `strata components use <独自ビルドのフォルダ>` で選び直してください。
 
+### コントロールの当て直し（`strata update` の後）
+
+日用ブランチは、エンジンのほかにコントロール（`strata` コマンドとサーバーの Python）も変えています（下の「起動」の節）。変えたのは次の 3 つのファイルです。
+
+- `terminal/serve/server.py`（画像エンコーダとエンジンの並行起動）
+- `terminal/strata_control/engine_component.py`（GPU の調査結果と照合済み SHA-256 の使い回し）
+- `terminal/strata_control/split_engine.py`（GGUF のヘッダの解析結果の保存）
+
+`strata update` で新しいコントロールが入ると、`~/.local/share/strata/components/control/active.json` がそのフォルダを指すので、この変更は効かなくなります。エンジンはそのまま動きますが、起動は 8 秒ほど遅くなります（0.1.74 での計測で、エンジンの開始が 13.6 秒から 5.3 秒になったのが、このコントロールの変更の分です）。そのため、エンジンをビルドし直すのとは別に、次の作業が要ります。例は、2026-12-05 に 0.1.75.0 が入ったときのものです。
+
+1. 入ったコントロールの版を確かめ、元の `active.json` を残します。
+
+   ```bash
+   C=~/.local/share/strata/components/control
+   cat $C/active.json
+   cp $C/active.json tools/sasasin/bench/results/startup/control-active.json.0.1.75.0.orig
+   ```
+
+2. フォルダを複製し、版を 1 つ上げます。`VERSION` と `BUNDLE.json` の `version` を書き換え、`active.json` の `sha256` はそのままにします。
+
+   ```bash
+   cp -a $C/0.1.75.0 $C/0.1.75.1
+   echo 0.1.75.1 > $C/0.1.75.1/VERSION
+   sed -i 's/"version": "0.1.75.0"/"version": "0.1.75.1"/' $C/0.1.75.1/BUNDLE.json
+   ```
+
+3. 日用ブランチの変更を当てます。入った 3 つのファイルが `main` と同じなら、日用ブランチのファイルをそのまま写せます。違うときは、`main` との差分だけを当てます。
+
+   ```bash
+   for f in serve/server.py strata_control/engine_component.py strata_control/split_engine.py; do
+     git show main:terminal/$f | cmp -s - $C/0.1.75.1/$f && echo "same as main: $f" || echo "DIFFERS from main: $f"
+   done
+   # すべて同じとき
+   for f in serve/server.py strata_control/engine_component.py strata_control/split_engine.py; do cp terminal/$f $C/0.1.75.1/$f; done
+   # 違うものがあるとき（当たらない箇所は手で直す）
+   git diff main sasasin-linux-x86_64-hip-rdna4 -- terminal/serve/server.py terminal/strata_control/engine_component.py terminal/strata_control/split_engine.py | (cd $C/0.1.75.1 && patch -p2)
+   ```
+
+4. `active.json` の `version` と `folder` を新しいフォルダに向けます。
+
+   ```bash
+   sed -i 's/"version": "0.1.75.0", "folder": "0.1.75.0"/"version": "0.1.75.1", "folder": "0.1.75.1"/' $C/active.json
+   strata --version   # build 0.1.75.1 と出る
+   ```
+
+5. テストを回します。前回は計 221 件が通りました。
+
+   ```bash
+   python -m pytest terminal/tests/terminal/test_engine_component.py terminal/tests/terminal/test_split_engine_flag.py terminal/tests/terminal/test_vision_gate_rule.py
+   ```
+
+   `serve/` の画像エンコーダと split のテストも回します。
+
+6. Claude Code から計る場合は、先に `.pyc` を作ります。入ったコントロールには `.pyc` がありません。普通の端末では最初の launch で作られますが、Claude Code のシェルには `PYTHONDONTWRITEBYTECODE=1` が入っているので作られず、毎回のコンパイルで起動が約 1 秒遅く出ます。
+
+   ```bash
+   env -u PYTHONDONTWRITEBYTECODE $C/0.1.75.1/python/bin/python3 -m compileall -q -j 8 $C/0.1.75.1
+   ```
+
+7. 日用ブランチのエンジンを使うよう選び直し（上の段落）、`bench/startup.py` で起動の時間を測ります。前の値（下の「起動」の節の表）より遅いときは、まず他のプログラムのメモリ（Firefox など）とスワップを確かめます。
+
+元に戻すには、`active.json` を手順 1 で残したファイルに戻します。
+
+エンジンの独自ビルドを `dev_engine.sh` で入れるときは、画像を読むプログラムを写す元（`DAILY`、既定は 0.1.75.0 のフォルダ）が残っているかも確かめます。古いリリースのフォルダを消したときは、`DAILY=<残っているエンジンのフォルダ>` を付けて実行します。
+
 ### 常駐カーネルの開発ブランチ
 
 検証済みの日用コミット `7941da19f` から分岐します。upstream の修正が必要になったときや実装の区切りで、一時ブランチに採用したい `main` のコミットを merge します。日用側で追加した修正は、必要なコミットを個別に取り込みます。マージ前後のビルドで parity と性能を確認し、通った一時ブランチの先端まで長期ブランチを fast-forward します。測定したコミットの履歴が追えるよう、長期ブランチは rebase しません。
@@ -331,7 +396,7 @@ R9700 の仕様は、この README の decode の節にある AMD 公式の値�
 | コントロールの重複作業 | 1 回の launch で `rocminfo` を 39 回、エンジンのファイルの SHA-256 を 868 回計算していた。プローブの結果はプロセスの中で使い回し、照合済みの SHA-256 は path・大きさ・mtime・inode・ctime が同じなら使い回す（`~/.cache/strata/sha256-verified.json`、`STRATA_HASH_CACHE=0` で毎回読む）。GGUF のヘッダの解析（1.4 秒）も、シャードの path・大きさ・mtime ごとに保存する | エンジンの開始 10.3 → 5.3 秒 |
 | dense と MTP のページキャッシュを返す | 1 パスの開始で、RAM コピーを取った後に残る RAM が 10 GiB を切るときだけ、先読みした dense のテンソルと MTP のファイルのページキャッシュ（約 5〜6.6 GiB）を別スレッドで `posix_fadvise(DONTNEED)` で返す（`fastload_drop_dense_cache`、`STRATA_SASASIN_DROP_DENSE=0` で返さない）。どちらも GPU に載った後で、プロセスが割り当てているページは落ちない。余裕があるときに返すと、1 パスが約 1 秒遅くなった（4 組とも）。返した回も、RAM コピーと GPU キャッシュのチェックサム（1844734f4e08977a、2a0446238705676d）は同じ | 他のプログラムが 4 GiB 使っているとき 33.2 / 35.3 → 32.7 / 32.3 秒、compact_stall 約 2000 → 0〜93。余裕があるときは返さないので同じ（31.2 / 30.9 → 30.9 / 31.5 秒） |
 
-コントロールの変更（`terminal/` の `serve/server.py`、`strata_control/engine_component.py`、`strata_control/split_engine.py`）は、インストール済みのコントロールを複製し、版を 1 つ上げたフォルダに当てて使っています。`strata update` で新しいコントロールが入ると、`active.json` がそちらを指し、この変更は効かなくなります。そのときは当て直します。今は 2026-12-05 に 0.1.75.0 を複製した `~/.local/share/strata/components/control/0.1.75.1` です（0.1.75.0 の 3 つのファイルは `main` と同じだったので、日用ブランチのファイルをそのまま写した。`VERSION` と `BUNDLE.json` の版を 0.1.75.1 にした）。`components/control/active.json` は 0.1.75.1 を指しています。元に戻すには `active.json` の `version` と `folder` を `0.1.75.0` に戻します（元のファイルは `bench/results/startup/control-active.json.0.1.75.0.orig`）。当て直した後、上のテストと `serve/` の画像エンコーダと split のテスト（計 221 件）が通りました。当て直した直後の起動は 40.3 / 39.4 秒（エンジン `0.1.75.0`）で、1 パスの読み込みが 16 秒から 22 秒に延びていました。原因は 2 つで、どちらもエンジンのコードではありませんでした。1 つは Firefox で、エンジンの開始時に他のプログラムが使っているメモリが 6.6 GiB から 10.5 GiB に増え（スワップも 3 GB 使用）、1 パスの最後の 3 分の 1 が直接回収と huge page のコンパクションで止まっていました（compact_stall 2929 回）。Firefox を止めると 33.8 秒に戻りました。この状態でも止まらないように、上の表の「dense と MTP のページキャッシュを返す」を入れました（`STRATA_SASASIN_FASTLOAD_THP=0` で huge page をやめる手も試したが、38.6 秒で遅い）。もう 1 つは `.pyc` で、`strata update` で入ったコントロールには `.pyc` が 1 つもありません。普通の端末では最初の launch で作られますが、Claude Code のシェルには `PYTHONDONTWRITEBYTECODE=1` が入っていて作られず、毎回コンパイルしていました（エンジンの開始が約 1 秒遅い）。計測の前に `env -u PYTHONDONTWRITEBYTECODE <control>/python/bin/python3 -m compileall -q -j 8 <control>` で作ります。作った後のエンジンの開始は 3.0 秒です。エンジンの実験版は `dev_engine.sh` で `0.1.74.9x`・`0.1.74.10x`・`0.1.75.10x` の番号で入れています（`add-build` は版を 4 桁で切るので、日用のビルドと同じ名前になって入らないため）。画像を読むプログラムは、ステージに無ければ `DAILY`（既定は 0.1.75.0 のフォルダ）から写します。
+コントロールの変更（`terminal/` の `serve/server.py`、`strata_control/engine_component.py`、`strata_control/split_engine.py`）は、インストール済みのコントロールを複製し、版を 1 つ上げたフォルダに当てて使っています。`strata update` で新しいコントロールが入ると、`active.json` がそちらを指し、この変更は効かなくなります。そのときは、上の「コントロールの当て直し」の手順で当て直します。今は 2026-12-05 に 0.1.75.0 を複製した `~/.local/share/strata/components/control/0.1.75.1` です（0.1.75.0 の 3 つのファイルは `main` と同じだったので、日用ブランチのファイルをそのまま写した。`VERSION` と `BUNDLE.json` の版を 0.1.75.1 にした）。`components/control/active.json` は 0.1.75.1 を指しています。元に戻すには `active.json` の `version` と `folder` を `0.1.75.0` に戻します（元のファイルは `bench/results/startup/control-active.json.0.1.75.0.orig`）。当て直した後、上のテストと `serve/` の画像エンコーダと split のテスト（計 221 件）が通りました。当て直した直後の起動は 40.3 / 39.4 秒（エンジン `0.1.75.0`）で、1 パスの読み込みが 16 秒から 22 秒に延びていました。原因は 2 つで、どちらもエンジンのコードではありませんでした。1 つは Firefox で、エンジンの開始時に他のプログラムが使っているメモリが 6.6 GiB から 10.5 GiB に増え（スワップも 3 GB 使用）、1 パスの最後の 3 分の 1 が直接回収と huge page のコンパクションで止まっていました（compact_stall 2929 回）。Firefox を止めると 33.8 秒に戻りました。この状態でも止まらないように、上の表の「dense と MTP のページキャッシュを返す」を入れました（`STRATA_SASASIN_FASTLOAD_THP=0` で huge page をやめる手も試したが、38.6 秒で遅い）。もう 1 つは `.pyc` で、`strata update` で入ったコントロールには `.pyc` が 1 つもありません。普通の端末では最初の launch で作られますが、Claude Code のシェルには `PYTHONDONTWRITEBYTECODE=1` が入っていて作られず、毎回コンパイルしていました（エンジンの開始が約 1 秒遅い）。計測の前に `env -u PYTHONDONTWRITEBYTECODE <control>/python/bin/python3 -m compileall -q -j 8 <control>` で作ります。作った後のエンジンの開始は 3.0 秒です。エンジンの実験版は `dev_engine.sh` で `0.1.74.9x`・`0.1.74.10x`・`0.1.75.10x` の番号で入れています（`add-build` は版を 4 桁で切るので、日用のビルドと同じ名前になって入らないため）。画像を読むプログラムは、ステージに無ければ `DAILY`（既定は 0.1.75.0 のフォルダ）から写します。
 
 #### 確かめたこと
 
