@@ -4621,6 +4621,21 @@ bool FileExpertSource::pin_cache_complement(
                     // the steps below.
                     late_register = true;
                     lock_off = bytes;   // nothing locked now; after the copy
+                    // when less than 10 GiB would be left after the copy, the dense tensors' and MTP files' page cache goes back
+                    // first (on a thread: ~0.6 s for 5 GiB): otherwise the last third of the copy stalls in direct reclaim and
+                    // huge-page compaction (2026-12-05, ~4 GiB more taken by other programs: 16 -> 22 s).  With more room the
+                    // drop only slowed the copy (~1 s, 4 of 4 pairs), so it is left alone then (sasasin_fastload.hpp)
+                    uint64_t a = 0;
+                    if (available_memory_bytes(a) && a < bytes + (10ull << 30)) {
+                        std::thread([] {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            if (const uint64_t freed = fastload_drop_dense_cache(); freed > 0)
+                                std::fprintf(stderr, "FileExpertSource: FASTLOAD: %.2f GiB of the dense tensors' and MTP files' page cache "
+                                                     "given back in %.1f s (RAM is tight; STRATA_SASASIN_DROP_DENSE=0 keeps it)\n",
+                                             (double) freed / 1073741824.0,
+                                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                        }).detach();
+                    }
                 } else if (paced) {
                     // #1250: the pages are taken in 1 GiB steps by ordinary page faults (which reclaim file cache as
                     // they need to), each only while the RAM available (the cgroup's room included) stays above the

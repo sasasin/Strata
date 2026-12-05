@@ -16,11 +16,15 @@
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace strata::core {
@@ -69,6 +73,21 @@ inline std::atomic<int>& fastload_pf_layers() { static std::atomic<int> v{0}; re
 inline std::atomic<bool>& fastload_pf_stop() { static std::atomic<bool> v{false}; return v; }
 inline std::atomic<bool>& fastload_kv_done() { static std::atomic<bool> v{false}; return v; }
 
+/// The file ranges the start prefetch read for the dense tensors and the MTP files (path, begin, end), published once
+/// that part is read.  fastload_drop_dense_cache() gives their page cache back when the one pass starts with less than
+/// 10 GiB of RAM left after the copy (FileExpertSource::pin_cache_complement): by then the dense tensors and the drafter
+/// are on the card, and the copy needs the room (2026-12-05: with ~4 GiB more taken by other programs, the last third
+/// of the one pass stalled in direct reclaim and huge-page compaction, 16 -> 22 s).  Pages still mapped by this process are not dropped, so nothing it reads
+/// changes; a later read of a dropped page reads the file again.  STRATA_SASASIN_DROP_DENSE=0 keeps them.
+struct FastloadRange { std::string path; uint64_t a, b; };
+inline std::mutex& fastload_dense_mu() { static std::mutex m; return m; }
+inline std::vector<FastloadRange>& fastload_dense_ranges() { static std::vector<FastloadRange> v; return v; }
+
+#if defined(__linux__)
+/// -> bytes of page cache given back (Cached before less after; 0 when nothing was done).
+inline uint64_t fastload_drop_dense_cache();
+#endif
+
 /// A /proc/meminfo field in bytes (0 when it cannot be read).
 inline uint64_t meminfo_bytes(const char* key) {
     uint64_t v = 0;
@@ -96,6 +115,25 @@ inline uint8_t* fastload_anon(uint64_t bytes) {
     if (fastload_thp()) (void) madvise(m, (size_t) bytes, MADV_HUGEPAGE);
     touch_pages_parallel((uint8_t*) m, 0, bytes, fastload_threads());
     return (uint8_t*) m;
+}
+
+inline uint64_t fastload_drop_dense_cache() {
+    if (const char* v = std::getenv("STRATA_SASASIN_DROP_DENSE"); v != nullptr && v[0] == '0') return 0;
+    std::vector<FastloadRange> rs;
+    {
+        std::lock_guard<std::mutex> lk(fastload_dense_mu());
+        rs.swap(fastload_dense_ranges());
+    }
+    if (rs.empty()) return 0;
+    const uint64_t before = meminfo_bytes("Cached");
+    for (const FastloadRange& r : rs) {
+        const int fd = ::open(r.path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        (void) ::posix_fadvise(fd, (off_t) r.a, (off_t) (r.b - r.a), POSIX_FADV_DONTNEED);
+        ::close(fd);
+    }
+    const uint64_t after = meminfo_bytes("Cached");
+    return before > after ? before - after : 0;
 }
 #endif
 
