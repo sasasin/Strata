@@ -144,7 +144,41 @@ GIB = 1 << 30
 
 
 def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
-    """The facts the rule needs from the GGUF set whose first shard is named (all shards of the -0000N-of-0000M set are read)."""
+    """The facts the rule needs from the GGUF set whose first shard is named (all shards of the -0000N-of-0000M set are read).
+    sasasin FASTLOAD: kept in a small file beside the user's cache, keyed by every shard's path, size and modification time
+    (parsing the tokenizer arrays of the headers took 1.4 s of each `strata launch`); a changed shard is read again."""
+    import hashlib
+    import json
+    import os
+    first = pathlib.Path(first_shard)
+    shards = [first]
+    m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", first.name)
+    if m:
+        shards = [first.with_name(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, int(m.group(3)) + 1)]
+    try:
+        stamp = "|".join(f"{p.resolve()}:{p.stat().st_size}:{p.stat().st_mtime_ns}" for p in shards)
+        cache = (pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "strata" / "scan_model"
+                 / (hashlib.sha256(stamp.encode()).hexdigest()[:32] + ".json"))
+    except OSError:
+        cache = None
+    if cache is not None:
+        try:
+            return ModelFacts(**json.loads(cache.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            pass
+    facts = _scan_model(first)
+    if cache is not None:
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(dataclasses.asdict(facts)), encoding="utf-8")
+            os.replace(tmp, cache)
+        except OSError:
+            pass
+    return facts
+
+
+def _scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
     from tools.gguf_reader import GGUFFile
 
     first = pathlib.Path(first_shard)

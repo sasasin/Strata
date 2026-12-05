@@ -10107,6 +10107,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
         lazy = a.lazy or cfg.get("lazy_load") is True
+        vision_thread, vision_box, vision_gate = None, {}, None
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
         if cfg.get("vision"):
@@ -10129,8 +10130,31 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
-            vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                            env=vision_env(cfg, env), lazy=lazy)
+            vlog = appendlog.open_append(cfg["log"]) if cfg.get("log") else None
+            # sasasin FASTLOAD (tools/sasasin/README.md): the picture reader starts on a thread beside the engine instead of
+            # before it; the engine sizes its expert cache from the free VRAM, so it waits at that step until the reader is
+            # up (STRATA_START_GATE, a file this thread creates when the reader is up or failed).  STRATA_VISION_PARALLEL=0:
+            # the reader first, as before.
+            if (not lazy and vcfg.get("elastic") is not True and os.environ.get("STRATA_VISION_PARALLEL", "1") != "0"
+                    and not layer_split_of(cfg) and len(gpu_list(cfg)) <= 1):
+                vision_gate = Path(tempfile.mkdtemp(prefix="strata-gate-")) / "vision-up"
+                env["STRATA_START_GATE"] = str(vision_gate)
+
+                def _vision_bg(vcfg=vcfg, vlog=vlog, venv=vision_env(cfg, env), gate=vision_gate):
+                    try:
+                        vision_box["v"] = Vision(vcfg, log=vlog, env=venv, lazy=lazy)
+                    except BaseException as e:            # noqa: BLE001 - raised again once the engine is up
+                        vision_box["e"] = e
+                    finally:
+                        try:
+                            gate.touch()
+                        except OSError:
+                            pass
+
+                vision_thread = threading.Thread(target=_vision_bg, name="vision-start", daemon=True)
+                vision_thread.start()
+            else:
+                vision = Vision(vcfg, log=vlog, env=vision_env(cfg, env), lazy=lazy)
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
         from serve import replicas as rp
@@ -10195,7 +10219,29 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         elif split:
             engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
         else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            try:
+                engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            except BaseException:
+                if vision_thread is not None:
+                    vision_thread.join()
+                    if vision_box.get("v") is not None:
+                        vision_box["v"].shutdown()
+                raise
+        if vision_thread is not None:                   # the reader that started beside the engine
+            vision_thread.join()
+            if "e" in vision_box:
+                try:
+                    engine.close()
+                except Exception:                       # noqa: BLE001
+                    pass
+                raise vision_box["e"]
+            vision = vision_box["v"]
+            env.pop("STRATA_START_GATE", None)          # a restarted engine sizes its cache at once
+            try:
+                vision_gate.unlink()
+                vision_gate.parent.rmdir()
+            except OSError:
+                pass
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
