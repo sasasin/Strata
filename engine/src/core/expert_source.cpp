@@ -8,6 +8,7 @@
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
+#include "strata/core/sasasin_fastload.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -1750,6 +1751,8 @@ void FileExpertSource::close() {
     direct_.clear();
     for (void* h : pdirect_) close_direct(h);
     pdirect_.clear();
+    for (void* h : sdirect_) close_direct(h);
+    sdirect_.clear();
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
         // the buffers' last copies end before they are freed (#1237)
@@ -2836,6 +2839,84 @@ bool FileExpertSource::open_direct(std::string& why) {
 #endif
 }
 
+void FileExpertSource::defer_cache_fill(ExpertCache* cache, const std::vector<int32_t>& layers, const std::vector<int32_t>& experts,
+                                        const std::vector<int32_t>& slots) {
+    deferred_.assign((size_t) std::max<int64_t>(n_layers_, 0), {});
+    for (size_t i = 0; i < layers.size() && i < experts.size() && i < slots.size(); ++i)
+        if (layers[i] >= 0 && layers[i] < n_layers_) deferred_[(size_t) layers[i]].emplace_back(experts[i], slots[i]);
+    deferred_cache_ = cache;
+}
+
+bool FileExpertSource::fill_deferred_now(std::string& err) {
+    if (deferred_cache_ == nullptr) return true;
+    uint64_t maxb = 0;
+    for (uint64_t b : layer_blob_bytes_) maxb = std::max(maxb, b);
+    std::vector<uint8_t> buf((size_t) maxb);
+    for (int64_t l = 0; l < (int64_t) deferred_.size(); ++l)
+        for (const auto& [e, slot] : deferred_[(size_t) l]) {
+            uint8_t* dst = buf.data();
+            const int32_t ll = (int32_t) l;
+            if (!read_startup_blobs(&ll, &e, &dst, 1) && !copy_from_files(l, e, dst)) {
+                err = "FileExpertSource: a GPU cache expert could not be read";
+                return false;
+            }
+            if (!deferred_cache_->fill_slot_blocking(slot, dst, err, (int64_t) layer_blob_bytes_[(size_t) l])) return false;
+        }
+    deferred_cache_ = nullptr;
+    deferred_.clear();
+    return true;
+}
+
+bool FileExpertSource::open_startup_direct(std::string& why) {
+#if defined(__linux__)
+    if (base_ == nullptr || paths_.empty()) { why = "no expert files open"; return false; }
+    if (!sdirect_.empty()) return true;
+    for (const std::string& path : paths_) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        if (fd < 0) {
+            why = "cannot open " + path + " with O_DIRECT (" + std::strerror(errno) + ")";
+            for (void* d : sdirect_) close_direct(d);
+            sdirect_.clear();
+            return false;
+        }
+        sdirect_.push_back((void*) (intptr_t) fd);
+    }
+    // the first blob both ways: a file system that reads O_DIRECT wrong keeps the mapped reads
+    if (n_layers_ > 0 && n_expert_ > 0 && !layer_blob_bytes_.empty()) {
+        const uint64_t nb = layer_blob_bytes_[0];
+        std::vector<uint8_t> probe((size_t) nb), ref((size_t) nb);
+        const Fill f{0, 0, 0, probe.data()};
+        const bool read_ok = read_direct(&f, 1, &sdirect_);
+        const bool ref_ok = copy_from_files(0, 0, ref.data());
+        if (!read_ok || !ref_ok || std::memcmp(probe.data(), ref.data(), (size_t) nb) != 0) {
+            why = "the O_DIRECT read of blob (0, 0) failed or differed from the mapping";
+            close_startup_direct();
+            return false;
+        }
+    }
+    return true;
+#else
+    why = "Linux only";
+    return false;
+#endif
+}
+
+void FileExpertSource::close_startup_direct() {
+    for (void* d : sdirect_) close_direct(d);
+    sdirect_.clear();
+}
+
+bool FileExpertSource::read_startup_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) const {
+    if (sdirect_.empty()) return false;
+    thread_local std::vector<Fill> fills;
+    fills.clear();
+    for (size_t i = 0; i < n; ++i) {
+        if (dst[i] == nullptr || layers[i] < 0 || experts[i] < 0 || layers[i] >= n_layers_ || experts[i] >= n_expert_) return false;
+        fills.push_back({0, (int64_t) layers[i], (int64_t) experts[i], dst[i]});
+    }
+    return fills.empty() || read_direct(fills.data(), fills.size(), &sdirect_);
+}
+
 bool FileExpertSource::open_prompt_direct(std::string& why) {
 #if defined(__linux__)
     if (base_ == nullptr || paths_.empty()) { why = "no expert files open"; return false; }
@@ -3232,8 +3313,9 @@ bool FileExpertSource::map_view(std::string& why) {
 #endif
 }
 
-bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
+bool FileExpertSource::read_direct(const Fill* fills, size_t n, const std::vector<void*>* fds) const {
 #if defined(_WIN32)
+    (void) fds;
     // NTFS runs the unbuffered reads of a file one at a time while the file is mapped or cached anywhere (the engine
     // maps the GGUF shards for the token embedding and the PLE table): measured on a PCIe 5 drive, 512 KiB reads at
     // queue depth 48 make 10.4 GB/s on a file nobody maps and 3.4 GB/s on a mapped one, 8 MiB reads 8.6 GB/s.  So
@@ -3423,7 +3505,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
                 continue;
             }
         }
-        sc.req.push_back({(int) (intptr_t) (direct_.empty() ? pdirect_ : direct_)[(size_t) x.file], x.a0, x.size, total});
+        sc.req.push_back({(int) (intptr_t) (fds != nullptr ? *fds : direct_.empty() ? pdirect_ : direct_)[(size_t) x.file], x.a0, x.size, total});
         total += x.size;
         last_file = x.file;
         x.req = sc.req.size() - 1;
@@ -4022,7 +4104,8 @@ bool FileExpertSource::pin_cache_complement(
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
     if (!cache.valid()) { err = "FileExpertSource: the GPU expert cache is not open"; return false; }
-    if (cache.fills() != cache.resident()) {
+    const bool onepass = deferred_cache_ != nullptr && deferred_cache_ == &cache && !sdirect_.empty() && direct_.empty();
+    if (cache.fills() != cache.resident() && !onepass) {
         err = "FileExpertSource: the GPU expert cache is not fully filled";
         return false;
     }
@@ -4344,6 +4427,7 @@ bool FileExpertSource::pin_cache_complement(
     uint64_t locked = 0;
     uint64_t partial_pin = 0;   ///< CS-T: a registered prefix of a locked arena
     uint64_t lock_off = 0;      ///< where the working-set lock starts (after the registered prefix)
+    bool late_register = false; ///< FASTLOAD one pass: the copy takes the pages, registered after it (below)
     std::string note;
 #if defined(__linux__)
     NumaComplementPlacement numa;   ///< STRATA_NUMA_SPLIT step B; inert unless the live pool split on real nodes
@@ -4420,10 +4504,12 @@ bool FileExpertSource::pin_cache_complement(
                     std::fprintf(stderr, "FileExpertSource: STRATA_PIN_GUARD=0 overridden: NUMA placement needs the "
                                          "paced path\n");
             }
-            if (guard == 2 || numa.place) {
+            if (guard == 2 || numa.place || (guard != 0 && sasasin_fastload_on())) {
+                // sasasin FASTLOAD: the paced path always - its pages taken on several threads with huge pages and
+                // registered in one call is faster than cudaHostAlloc (which takes them on one thread), the same bytes
                 paced = true;
                 std::fprintf(stderr, "FileExpertSource: %s: page-locking the complement in steps\n",
-                             guard == 2 ? "STRATA_PIN_GUARD=2" : "STRATA_NUMA_SPLIT");
+                             guard == 2 ? "STRATA_PIN_GUARD=2" : numa.place ? "STRATA_NUMA_SPLIT" : "STRATA_SASASIN_FASTLOAD=1");
             } else if (guard != 0 && free_memory_bytes(free_now) &&
                        detail::pin_depends_on_reclaim(free_now, bytes, pace_reserve)) {
                 drop_file_cache();
@@ -4478,7 +4564,13 @@ bool FileExpertSource::pin_cache_complement(
 #if !defined(_WIN32)
                 void* aligned = nullptr;
                 const uint64_t page = 4096;
-                if (posix_memalign(&aligned, (size_t) page, (size_t) ((bytes + page - 1) / page * page)) == 0) arena = aligned;
+                // FASTLOAD: 2 MiB aligned, so the arena is whole huge pages (madvise below)
+                const size_t align = sasasin_fastload_on() && !numa.place ? ((size_t) 2 << 20) : (size_t) page;
+                if (posix_memalign(&aligned, align, (size_t) ((bytes + page - 1) / page * page)) == 0) arena = aligned;
+#endif
+#if defined(__linux__)
+                if (arena != nullptr && sasasin_fastload_on() && !numa.place && fastload_thp())
+                    (void) madvise(arena, (size_t) ((bytes + page - 1) / page * page), MADV_HUGEPAGE);
 #endif
 #if defined(__linux__)
                 // STRATA_NUMA_SPLIT: a 2 MiB huge page would put several slices on its toucher's node, so the arena
@@ -4519,7 +4611,17 @@ bool FileExpertSource::pin_cache_complement(
                     const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
                     return (uint64_t) ((v != nullptr && std::atof(v) > 0 ? std::atof(v) : 24.0) * 1073741824.0);
                 }();
-                if (paced) {
+                if (paced && onepass && !numa.place && sasasin_fastload_on() && [&] {
+                        uint64_t a = 0;
+                        return available_memory_bytes(a) && a > bytes + pace_reserve + (1ull << 30);
+                    }()) {
+                    // sasasin FASTLOAD one pass: the RAM has room for the whole copy (and the reserve, and 1 GiB more), so
+                    // its pages are not taken here: the copy's threads fault them in as they write (while the drive is the
+                    // wait), and the arena is page-locked in one registration after the copy (below).  Tighter RAM keeps
+                    // the steps below.
+                    late_register = true;
+                    lock_off = bytes;   // nothing locked now; after the copy
+                } else if (paced) {
                     // #1250: the pages are taken in 1 GiB steps by ordinary page faults (which reclaim file cache as
                     // they need to), each only while the RAM available (the cgroup's room included) stays above the
                     // reserve; then the pages that are there are page-locked in ONE registration (nothing is
@@ -4529,6 +4631,7 @@ bool FileExpertSource::pin_cache_complement(
                     constexpr uint64_t kStep = 1ull << 30, kPage = 4096;
                     uint64_t got = 0;
                     const char* stop = nullptr;
+                    const auto take_t0 = std::chrono::steady_clock::now();
                     while (got < bytes) {
                         const uint64_t step = std::min<uint64_t>(kStep, bytes - got);
                         uint64_t avail_now = 0;
@@ -4540,6 +4643,8 @@ bool FileExpertSource::pin_cache_complement(
                         if (numa.place) numa.touch_step((uint8_t*) arena, got, got + step);   // slices on their nodes
                         else
 #endif
+                        if (sasasin_fastload_on()) touch_pages_parallel((uint8_t*) arena, got, got + step, fastload_threads());
+                        else
                             for (uint64_t at = got; at < got + step; at += kPage) ((volatile uint8_t*) arena)[at] = 0;
                         got += step;
                     }
@@ -4583,6 +4688,10 @@ bool FileExpertSource::pin_cache_complement(
                         if (!reg_ok && stop == nullptr) stop = "the driver refused to page-lock it";
                     }
                     lock_off = partial_pin;
+                    if (sasasin_fastload_on())
+                        std::fprintf(stderr, "FileExpertSource: FASTLOAD: %.2f GiB of pages taken and %.2f GiB registered in %.1f s\n",
+                                     (double) got / 1073741824.0, (double) partial_pin / 1073741824.0,
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - take_t0).count());
                     char msg[240];
                     if (stop != nullptr)
                         std::snprintf(msg, sizeof msg, "WARNING: only %.2f of %.2f GiB could be page-locked (%s); the rest is "
@@ -4661,7 +4770,117 @@ bool FileExpertSource::pin_cache_complement(
         if (fail_msg.empty()) fail_msg = m;
         failed.store(true);
     };
+    // sasasin FASTLOAD: the startup's own O_DIRECT fds (open_startup_direct) read the copy as an unbuffered tier would
+    const bool sdir = direct_.empty() && !sdirect_.empty();
+    const bool batched = !direct_.empty() || sdir;
+    // sasasin FASTLOAD: an expert the GPU cache holds too (the prompt path's lend region) is copied back from its slot
+    // instead of read from the drive again: the slot holds the blob's bytes (the fill wrote them, nothing has run since)
+    struct FromSlot { const uint8_t* src; uint8_t* dst; uint64_t n; };
+    std::vector<FromSlot> from_slot;
+    std::mutex from_slot_mu;
+    const bool slot_copy = sasasin_fastload_on() && slot_copy_ok_ && !onepass;
+    std::mutex onepass_mu;                     // fill_slot's counter is not atomic
+    std::atomic<uint64_t> onepass_slots{0}, onepass_bytes{0};
+    uint64_t onepass_maxb = 0;
+    for (uint64_t b : layer_blob_bytes_) onepass_maxb = std::max(onepass_maxb, b);
+    auto onepass_worker = [&]() {
+        // per thread: page-locked staging for the slots' blobs that the RAM copy does not keep, and a stream for their copies
+        static const size_t kBatch = [] {
+            const char* v = std::getenv("STRATA_SASASIN_ONEPASS_BATCH");
+            return v != nullptr && std::atoi(v) > 0 ? (size_t) std::atoi(v) : (size_t) 64;
+        }();
+        const uint64_t stage_bytes = (kBatch * onepass_maxb + 4095) / 4096 * 4096;
+        uint8_t* stage = fastload_anon(stage_bytes);
+        const bool stage_reg = stage != nullptr && cudaHostRegister(stage, (size_t) stage_bytes, cudaHostRegisterPortable) == cudaSuccess;
+        if (!stage_reg) (void) cudaGetLastError();
+        cudaStream_t st = nullptr;
+        if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) { (void) cudaGetLastError(); st = nullptr; }
+        if (stage == nullptr || st == nullptr) fail("FileExpertSource: FASTLOAD one pass: no staging buffer or stream");
+        struct Pend { int32_t slot; const uint8_t* src; uint64_t n; };
+        struct Both { const uint8_t* stage; uint8_t* arena; uint64_t n; };
+        std::vector<Fill> batch;
+        std::vector<Pend> pend;
+        std::vector<Both> both;
+        std::vector<int32_t> eslot((size_t) n_expert_, -1);
+        std::string ferr;
+        for (;;) {
+            const int64_t layer = next_layer.fetch_add(1);
+            if (layer >= n_layers_ || failed.load()) break;
+            const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
+            std::fill(eslot.begin(), eslot.end(), -1);
+            for (const auto& [e, slot] : deferred_[(size_t) layer]) if (e >= 0 && e < n_expert_) eslot[(size_t) e] = slot;
+            size_t staged = 0;
+            uint64_t comp = 0;
+            auto flush = [&]() -> bool {
+                if (batch.empty()) return true;
+                if (!read_direct(batch.data(), batch.size(), &sdirect_))
+                    for (const Fill& f : batch)
+                        if (!copy_from_files(f.layer, f.e, f.dst)) return false;
+                for (const Both& b2 : both) std::memcpy(b2.arena, b2.stage, (size_t) b2.n);
+                both.clear();
+                if (!pend.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(onepass_mu);
+                        for (const Pend& p : pend)
+                            if (!deferred_cache_->fill_slot(p.slot, p.src, st, ferr, (int64_t) p.n)) return false;
+                    }
+                    if (cudaStreamSynchronize(st) != cudaSuccess) { (void) cudaGetLastError(); ferr = "the stream failed"; return false; }
+                    onepass_slots.fetch_add(pend.size());
+                    for (const Pend& p : pend) onepass_bytes.fetch_add(p.n);
+                }
+                copied.fetch_add(comp);
+                comp = 0;
+                staged = 0;
+                batch.clear();
+                pend.clear();
+                return true;
+            };
+            for (int64_t expert = 0; expert < n_expert_ && !failed.load(); ++expert) {
+                const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                const uint64_t offset = offsets[index];
+                const int32_t slot = eslot[(size_t) expert];
+                if (offset == kNoComplement && slot < 0) continue;
+                uint8_t* dst;
+                if (offset != kNoComplement) {
+                    if (offset > bytes || blob_bytes > bytes - offset) {
+                        fail("FileExpertSource: invalid blob bounds while building the cache complement");
+                        break;
+                    }
+                    dst = (uint8_t*) host + (size_t) offset;
+                    comp += blob_bytes;
+                    if (slot >= 0) {   // in both: read into the page-locked staging, copied to the arena and up from there
+                        uint8_t* sd = stage + staged++ * onepass_maxb;
+                        both.push_back({sd, dst, blob_bytes});
+                        dst = sd;
+                    }
+                } else {
+                    dst = stage + staged++ * onepass_maxb;
+                }
+                batch.push_back({0, layer, expert, dst});
+                if (slot >= 0) pend.push_back({slot, dst, blob_bytes});
+                if (batch.size() == kBatch && !flush()) {
+                    fail("FileExpertSource: FASTLOAD one pass: a read or a slot's copy failed (" + ferr + ")");
+                    break;
+                }
+            }
+            if (!failed.load() && !flush()) fail("FileExpertSource: FASTLOAD one pass: a read or a slot's copy failed (" + ferr + ")");
+            const int64_t done = layers_done.fetch_add(1) + 1;
+            if (done % 8 == 0 || done == n_layers_)
+                std::fprintf(stderr, "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s; one pass: "
+                                     "%.2f GiB into the GPU cache)\n",
+                             (long long) done, (long long) n_layers_, (double) copied.load() / 1073741824.0,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count(),
+                             (double) onepass_bytes.load() / 1073741824.0);
+        }
+        if (st != nullptr) { (void) cudaStreamSynchronize(st); (void) cudaStreamDestroy(st); }
+        if (stage != nullptr) {
+            if (stage_reg) (void) cudaHostUnregister(stage);
+            (void) cudaGetLastError();
+            munmap(stage, (size_t) stage_bytes);
+        }
+    };
     auto worker = [&]() {
+        if (onepass) { onepass_worker(); return; }
         for (;;) {
             const int64_t layer = next_layer.fetch_add(1);
             if (layer >= n_layers_ || failed.load()) return;
@@ -4669,14 +4888,14 @@ bool FileExpertSource::pin_cache_complement(
             std::vector<Fill> batch;   // #286, unbuffered: 32 blobs' reads in flight at once, merged where near
             auto flush = [&]() {
                 if (batch.empty()) return true;
-                bool ok = read_direct(batch.data(), batch.size());
+                bool ok = read_direct(batch.data(), batch.size(), sdir ? &sdirect_ : nullptr);
                 for (size_t i = 0; !ok && i < batch.size(); ++i)
                     if (!copy_from_files(batch[i].layer, batch[i].e, batch[i].dst)) return false;
                 copied.fetch_add(blob_bytes * (uint64_t) batch.size());
                 batch.clear();
                 return true;
             };
-            if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
+            if (!batched) {   // mapped reads: ask for the layer's blobs before copying them
                 std::vector<std::pair<int32_t, int32_t>> ahead;
                 for (int64_t expert = 0; expert < n_expert_; ++expert)
                     if (offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNoComplement)
@@ -4692,9 +4911,18 @@ bool FileExpertSource::pin_cache_complement(
                     return;
                 }
                 uint8_t* dst = (uint8_t*) host + (size_t) offset;
-                if (!direct_.empty()) {
+                if (slot_copy) {
+                    const int32_t slot = cache.slot_of(layer, expert);
+                    const uint8_t* dev = slot == kNotResident ? nullptr : cache.device_slot(slot);
+                    if (dev != nullptr && cache.slot_capacity(slot) >= blob_bytes) {
+                        std::lock_guard<std::mutex> lk(from_slot_mu);
+                        from_slot.push_back({dev, dst, blob_bytes});
+                        continue;
+                    }
+                }
+                if (batched) {
                     batch.push_back({0, layer, expert, dst});
-                    if (batch.size() == 32 && !flush()) {
+                    if (batch.size() == (sdir ? (size_t) 64 : (size_t) 32) && !flush()) {
                         fail("FileExpertSource: an expert could not be read while building the cache complement");
                         return;
                     }
@@ -4749,11 +4977,72 @@ bool FileExpertSource::pin_cache_complement(
         }
     };
     {
-        const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
+        const int sthreads = [] {
+            const char* v = std::getenv("STRATA_SASASIN_LOAD_THREADS");
+            return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 4;
+        }();
+        const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(sdir ? sthreads : 6, n_layers_));
         std::vector<std::thread> pool;
         for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
         worker();
         for (auto& t : pool) t.join();
+    }
+    if (onepass && !failed.load()) {
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            fail("FileExpertSource: FASTLOAD one pass: the GPU cache's copies failed");
+        } else {
+            std::fprintf(stderr, "FileExpertSource: FASTLOAD one pass: %llu GPU cache slots (%.2f GiB) written from the same reads\n",
+                         (unsigned long long) onepass_slots.load(), (double) onepass_bytes.load() / 1073741824.0);
+            deferred_cache_ = nullptr;
+            deferred_.clear();
+        }
+    }
+    if (late_register && !failed.load()) {
+        const auto reg_t0 = std::chrono::steady_clock::now();
+        if (cudaHostRegister(arena, (size_t) bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+            void* alias = nullptr;
+            if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
+                device = (const uint8_t*) alias;
+                partial_pin = bytes;
+            } else {
+                (void) cudaGetLastError();
+                (void) cudaHostUnregister(arena);
+            }
+        }
+        (void) cudaGetLastError();
+        if (partial_pin < bytes) {
+            const strata::platform::LockResult lr = strata::platform::lock_resident((uint8_t*) arena, bytes);
+            locked = lr.locked_bytes;
+            note = "WARNING: the driver refused to page-lock the copy after it was written; it is locked pageable memory (#1250)"
+                   + std::string(lr.note.empty() ? "" : "; ") + lr.note;
+            std::fprintf(stderr, "FileExpertSource: %s\n", note.c_str());
+        } else {
+            char msg[160];
+            std::snprintf(msg, sizeof msg, "%.2f GiB page-locked after the copy wrote it (FASTLOAD one pass, %.1f s)",
+                          (double) bytes / 1073741824.0,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_t0).count());
+            note = msg;
+        }
+        lock_off = partial_pin;
+    }
+    if (!failed.load() && !from_slot.empty()) {
+        const auto d2h_t0 = std::chrono::steady_clock::now();
+        uint64_t d2h = 0;
+        cudaError_t ce = cudaSuccess;
+        for (const FromSlot& f : from_slot) {
+            if (ce == cudaSuccess) ce = cudaMemcpy(f.dst, f.src, (size_t) f.n, cudaMemcpyDeviceToHost);
+            d2h += f.n;
+        }
+        if (ce != cudaSuccess) {
+            (void) cudaGetLastError();
+            fail(std::string("FileExpertSource: copying the GPU cache's experts back failed: ") + cudaGetErrorString(ce));
+        } else {
+            copied.fetch_add(d2h);
+            std::fprintf(stderr, "FileExpertSource: FASTLOAD: %zu experts (%.2f GiB) the GPU cache holds too copied back from VRAM in %.1f s\n",
+                         from_slot.size(), (double) d2h / 1073741824.0,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - d2h_t0).count());
+        }
     }
     std::fflush(stderr);
     if (failed.load()) {

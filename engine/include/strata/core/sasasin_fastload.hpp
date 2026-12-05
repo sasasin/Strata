@@ -1,0 +1,78 @@
+// include/strata/core/sasasin_fastload.hpp - sasasin FASTLOAD (2026-12-05, tools/sasasin/README.md "起動"): the start's
+// page-locked host memory and its reads, made fast without changing a byte of what lands where.
+//
+//   - page-locked memory as anonymous memory with transparent huge pages, its pages taken on several threads, then
+//     registered (cudaHostRegister) in one call, instead of cudaHostAlloc / a single thread touching 4 KiB pages
+//     (R9700 box, ROCm 7.2: 12 GiB hipHostMalloc 6.3 s and 2.7 s to free; this way 1.0 s and 0.06 s;
+//     tools/sasasin/bench/micro/hostalloc.hip)
+//   - the GPU cache's fill and the RAM copy read through O_DIRECT fds of their own (FileExpertSource::open_startup_direct)
+//
+// STRATA_SASASIN_FASTLOAD=1 turns it on (gfx12's exact defaults set it); =0 keeps the old start.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <thread>
+#include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+namespace strata::core {
+
+inline bool sasasin_fastload_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SASASIN_FASTLOAD");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+/// Huge pages for the page-locked memory (STRATA_SASASIN_FASTLOAD_THP, default 1; 0: 4 KiB pages).  With THP's defrag on
+/// "madvise" a fault into a MADV_HUGEPAGE range compacts memory on the spot when no huge page is free.
+inline bool fastload_thp() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SASASIN_FASTLOAD_THP");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+/// Writes one byte of every 4 KiB page of [p + a, p + b) on `threads` threads (each a contiguous run), so the kernel
+/// takes the pages (and zeroes them) in parallel.  The bytes written are 0, as a fresh anonymous page holds.
+inline void touch_pages_parallel(uint8_t* p, uint64_t a, uint64_t b, int threads) {
+    constexpr uint64_t kPage = 4096;
+    if (b <= a) return;
+    if (threads < 1) threads = 1;
+    const uint64_t pages = (b - a + kPage - 1) / kPage;
+    const uint64_t per = (pages + (uint64_t) threads - 1) / (uint64_t) threads;
+    auto run = [p, a, b, per](uint64_t t) {
+        const uint64_t lo = a + t * per * kPage, hi = std::min<uint64_t>(b, lo + per * kPage);
+        for (uint64_t at = lo; at < hi; at += kPage) ((volatile uint8_t*) p)[at] = 0;
+    };
+    std::vector<std::thread> pool;
+    for (int t = 1; t < threads; ++t) pool.emplace_back(run, (uint64_t) t);
+    run(0);
+    for (auto& t : pool) t.join();
+}
+
+inline int fastload_threads() {
+    const unsigned hc = std::thread::hardware_concurrency();
+    return (int) std::max(2u, std::min(12u, hc == 0 ? 4u : hc / 2));
+}
+
+#if defined(__linux__)
+/// Anonymous memory for `bytes`, transparent huge pages asked for, every page taken in parallel.  nullptr on failure.
+/// Free with munmap(p, bytes) (after cudaHostUnregister when registered).
+inline uint8_t* fastload_anon(uint64_t bytes) {
+    void* m = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return nullptr;
+    if (fastload_thp()) (void) madvise(m, (size_t) bytes, MADV_HUGEPAGE);
+    touch_pages_parallel((uint8_t*) m, 0, bytes, fastload_threads());
+    return (uint8_t*) m;
+}
+#endif
+
+}  // namespace strata::core

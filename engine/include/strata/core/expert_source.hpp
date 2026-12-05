@@ -934,6 +934,27 @@ public:
     /// decode's choice: re-routed experts come back from it), the prompt path's batched stager reads (copy_blobs) go
     /// unbuffered instead - the same bytes, read in merged O_DIRECT requests.  False when not opened (and why).
     bool open_prompt_direct(std::string& why);
+    /// sasasin FASTLOAD (Linux, gfx12 default; STRATA_SASASIN_FASTLOAD=0 turns it off): the startup's reads - the GPU
+    /// cache's fill from the profile and the RAM copy - go through O_DIRECT fds of their own (merged AIO batches on
+    /// several threads), not through the mapping's page faults.  Nothing else reads through these fds, so the file
+    /// tier and the prompt path keep their mode.  The same bytes land in the same places.  False (and why) when the
+    /// files cannot be opened so; close_startup_direct when the startup's reads are done.
+    bool open_startup_direct(std::string& why);
+    void close_startup_direct();
+    bool startup_direct() const { return !sdirect_.empty(); }
+    /// FASTLOAD: the GPU cache's slots hold the plain blobs (the fast fill wrote them): pin_cache_complement may copy the
+    /// lend region's experts back from VRAM instead of reading them from the drive again.
+    void set_slot_copy_ok(bool ok) { slot_copy_ok_ = ok; }
+    /// FASTLOAD one pass (STRATA_SASASIN_ONEPASS): the GPU cache's slots were admitted but not written; pin_cache_complement
+    /// reads their blobs in the same pass as the RAM copy's (one sequential read of each layer instead of two passes over
+    /// it) and writes them into their slots.  `layers/experts/slots` are the admitted pairs.  cache_fill_deferred: still
+    /// pending (the copy did not run or failed): fill_deferred_now writes them the plain way.
+    void defer_cache_fill(ExpertCache* cache, const std::vector<int32_t>& layers, const std::vector<int32_t>& experts,
+                          const std::vector<int32_t>& slots);
+    bool cache_fill_deferred() const { return deferred_cache_ != nullptr; }
+    bool fill_deferred_now(std::string& err);
+    /// The blobs of these pairs into dst[i] through the startup fds (read_direct, one batch); false on a failed read.
+    bool read_startup_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) const;
     /// pp-opt (Windows, experts.bin, unbuffered): close the mapped view once startup no longer needs it.  NTFS runs
     /// the unbuffered reads of a mapped file one at a time - on a PCIe 4 NVMe (WD SN580) 2 MiB reads at queue depth
     /// 32 measured 2.35 GB/s with experts.bin mapped and 3.57 GB/s without.  After this every file read goes through
@@ -1136,7 +1157,7 @@ private:
     double async_fill_us_ = 0;
     /// #286: the blobs from the drive, unbuffered: every role's 4 KiB-aligned window is read at once (overlapped on
     /// Windows, io_submit on Linux) into this thread's aligned buffer, then copied into place.  False when a read fails.
-    bool read_direct(const Fill* fills, size_t n) const;
+    bool read_direct(const Fill* fills, size_t n, const std::vector<void*>* fds = nullptr) const;
     bool open_direct(std::string& why);
     /// Windows: experts.bin mapped again as `open` maps it (begin/end_startup_unbuffered).
     bool map_view(std::string& why);
@@ -1156,6 +1177,10 @@ private:
     int64_t verify_delay_ms_ = 0;                         ///< STRATA_BLOB_VERIFY_DELAY_SEC: hold verification off for the startup fill
     std::vector<std::string> paths_;          ///< the mapped files, as maps_
     std::vector<void*> pdirect_;              ///< open_prompt_direct: O_DIRECT fds for copy_blobs only
+    std::vector<void*> sdirect_;              ///< open_startup_direct: O_DIRECT fds for the startup's reads only
+    bool slot_copy_ok_ = false;               ///< set_slot_copy_ok
+    ExpertCache* deferred_cache_ = nullptr;   ///< defer_cache_fill
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> deferred_;   ///< per layer: (expert, slot) still to write
     std::vector<void*> direct_;               ///< #286: per file, an unbuffered handle (Windows) or O_DIRECT fd (Linux)
     uint64_t direct_sector_ = 4096;           ///< Windows FileStorageInfo hardware sector alignment (>= 4096)
     std::vector<int> role_file_;              ///< 3 x n_layers: index into maps_ / direct_
