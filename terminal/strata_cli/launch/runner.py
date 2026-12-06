@@ -636,7 +636,7 @@ def own_log_path(base: dict) -> str | None:
 #: "vram_reserve_mib" (an engine option that already survives as a flag in "args" with its "user_args" copy).
 WEB_SETTINGS_KEYS = ("reasoning_budget_tokens", "fit_max_tokens", "anthropic_thinking", "effort_position",
                      "slot_cache_mib", "conversation_cache_gb", "aliases", "idle_unload_s", "lazy_load", "engine_silence_s", "api_monitor")
-WEB_SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p")     # the editable keys of the "sampling" block
+WEB_SAMPLING_KEYS = ("temperature", "thinking_temperature", "top_p", "top_k", "min_p")     # the editable keys of the "sampling" block (sasasin: + thinking_temperature)
 
 #: Advanced-table options (--set, a preset's extra table) that the server reads from the run config, not from the
 #: engine's command line (serve/server.py). Written into the engine args they stop the engine: it knows no

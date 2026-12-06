@@ -91,6 +91,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     HIGH_EFFORT,
     HOLD_KEY,
     IMAGE_PAD,
+    THINK_KEY,
     IM_END,
     KEEPALIVE_S,
     KEEP_CKPT_KEY,
@@ -898,6 +899,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_think_temp = False      # sasasin: GEN think_temperature=F think_end=ID, phase-aware sampling (READY ... thinktemp)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -985,6 +987,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_think_temp = "thinktemp" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1640,6 +1643,11 @@ class StrataEngine:
         if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
                 and hold[0] > 0 and hold[1] >= 0):
             keys += f" hold={hold[0]}:{hold[1]}"
+        # sasasin: phase-aware sampling (THINK_KEY): set by the server for a pass that starts inside the thinking block, never by a client
+        think = sampling.get(THINK_KEY)
+        if (isinstance(think, tuple) and len(think) == 2 and isinstance(think[0], float) and math.isfinite(think[0]) and think[0] >= 0.0
+                and isinstance(think[1], int) and not isinstance(think[1], bool) and think[1] >= 0):
+            keys += f" think_temperature={think[0]!r} think_end={think[1]}"
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
@@ -6662,6 +6670,19 @@ class Service:
                             and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
                         te = self.tok.encode(THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
+                    # sasasin: phase-aware sampling - "thinking_temperature" (the request's, else the config's sampling block) is the
+                    # thinking block's temperature and "temperature" the answer's.  The engine switches at </think> itself (READY
+                    # thinktemp, one-token </think>): each pass that starts inside the thinking block carries THINK_KEY.
+                    think_t = (sampling or {}).get("thinking_temperature") if thinking else None
+                    think_end_id = None
+                    if isinstance(think_t, (int, float)) and not isinstance(think_t, bool) and math.isfinite(float(think_t)) and float(think_t) >= 0.0:
+                        if getattr(self.engine, "can_think_temp", False) is True:
+                            te = self.tok.encode(self.think_end, parse_special=True)
+                            think_end_id = te[0] if len(te) == 1 else None
+                        if think_end_id is None and not getattr(self, "_think_temp_said", False):
+                            self._think_temp_said = True
+                            print("[strata] thinking_temperature is ignored: this engine does not switch the temperature at </think> "
+                                  "(READY thinktemp: the solo path, not --parallel or the pipelined windows)", flush=True)
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
@@ -6676,6 +6697,10 @@ class Service:
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                        if pass_sampling and THINK_KEY in pass_sampling:   # (never a client's)
+                            pass_sampling = {k: v for k, v in pass_sampling.items() if k != THINK_KEY}
+                        if think_end_id is not None and parser.state == "reasoning" and getattr(parser, "buf", "") != THINK_END:
+                            pass_sampling = {**(pass_sampling or {}), THINK_KEY: (float(think_t), int(think_end_id))}
                         if (pass_n or os.environ.get("STRATA_INKLING_PROMPT_CKPT") == "0") and self.inkling and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1":
                             # a later pass of this request (the thinking budget's wrap-up, a reply written again): the engine
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
