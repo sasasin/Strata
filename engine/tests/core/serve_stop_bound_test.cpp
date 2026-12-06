@@ -66,6 +66,21 @@ int main() {
                             ++hold_cases;
                         }
     std::cout << "SUMMARY hold cases=" << hold_cases << " passed\n";
+    // sasasin: GEN think_temperature=F think_end=ID: the window keeps its rows up to and including the first ID, so no row after
+    // it was sampled with the thinking block's temperature; without ID every accepted row stays
+    int phase_cases = 0;
+    for (int accepted = 1; accepted <= 8; ++accepted)
+        for (int id_at = -1; id_at < accepted; ++id_at)
+            for (int second = -1; second < accepted; ++second) {
+                std::vector<int> outputs(accepted);
+                for (int i = 0; i < accepted; ++i) outputs[i] = i == id_at || i == second ? ID : 100 + i;
+                int reference = accepted;
+                for (int i = 0; i < accepted; ++i)
+                    if (outputs[i] == ID) { reference = i + 1; break; }
+                assert(strata::core::serve_phase_bound(accepted, ID, outputs.data()) == reference);
+                ++phase_cases;
+            }
+    std::cout << "SUMMARY phase cases=" << phase_cases << " passed\n";
     // --batch slots (P2b): the slot's windows (SlotHold helpers) against an independent per-token reference, over a whole reply
     // of several windows of changing width: same tokens, same finish, the commit never past what was emitted, the hold ending at
     // exactly N unless ID came first.  (A window may stop at the hold while ID is still in its rows: the next window goes on.)

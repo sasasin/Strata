@@ -17820,7 +17820,9 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        // sasasin: "thinktemp": GEN think_temperature=F think_end=ID (the solo path only: not with --batch slots or the pipelined windows)
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,
+                    o.batch == 0 && o.pipeline_windows <= 0 ? " thinktemp" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -20680,6 +20682,12 @@ int main(int argc, char** argv) {
             // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
             // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
             long long req_hold_n = -1, req_hold_id = -1;
+            // sasasin: think_temperature=F think_end=ID (phase-aware sampling, the server's "thinking_temperature"): the request
+            // starts inside the thinking block and samples at F until token ID (</think>) is emitted; the window that emits ID ends
+            // there, and the windows after it sample with the request's own temperature.  Only the solo path without the pipelined
+            // windows and without --batch slots (READY says "thinktemp"); elsewhere the keys are ignored.  Absent = as before.
+            float req_think_temp = -1.0f;
+            long long req_think_end = -1;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -20728,6 +20736,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     else if (key == "temperature") req_temperature = fv;
+                    else if (key == "think_temperature") req_think_temp = std::isfinite(fv) && fv >= 0.0f ? fv : -1.0f;
+                    else if (key == "think_end") req_think_end = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
@@ -23406,9 +23416,25 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
-            ver.set_sampling(req_sp);
+            // sasasin: think_temperature / think_end (phase-aware sampling): the thinking block's own sampling until think_end is
+            // emitted (the same seed, top_p, top_k, penalties; only the temperature differs), then req_sp.  The solo path only.
+            bool think_on = req_think_temp >= 0.0f && req_think_end >= 0 && o.batch == 0 && !pipe;
+            strata::kernels::SamplerParams think_sp = req_sp;
+            if (think_on) {
+                think_sp.greedy = req_think_temp <= 0.0f;
+                think_sp.temperature = req_think_temp;
+            }
+            ver.set_sampling(think_on ? think_sp : req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
-            if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+            if (use_mtp) mtp.set_draft_sampling(think_on ? think_sp : req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+            // the thinking block ended (think_end was emitted): the windows after it sample with the request's own temperature
+            auto think_over = [&](int64_t at) {
+                std::fprintf(stderr, "strata serve: </think> at reply token %lld: temperature %.3g -> %.3g\n",
+                             (long long) at, (double) req_think_temp, (double) req_temperature);
+                think_on = false;
+                ver.set_sampling(req_sp);
+                if (use_mtp) mtp.set_draft_sampling(req_sp);
+            };
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
@@ -25108,6 +25134,9 @@ int main(int argc, char** argv) {
                                                        outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1;
+                // sasasin: the window that emits think_end ends there, so no row after it was sampled with the thinking block's
+                // temperature: the rows past it go like rejected drafts, and the next window starts from think_end
+                if (think_on && !merged) a = strata::core::serve_phase_bound(a + 1, req_think_end, outv.data()) - 1;
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -25188,6 +25217,7 @@ int main(int argc, char** argv) {
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
+                    if (think_on && (int64_t) outv[(size_t) i] == req_think_end) think_over(produced_n + 1);   // (the bound above: the window's last row)
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);

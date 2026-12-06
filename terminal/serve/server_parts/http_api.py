@@ -543,6 +543,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not number or value < 0:
                 raise SystemExit(f"[strata] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
             out[key] = float(value)
+        elif key == "thinking_temperature":   # sasasin: the thinking block's own temperature (phase-aware sampling); "temperature" is the answer's
+            if not number or value < 0:
+                raise SystemExit(f"[strata] config sampling.thinking_temperature={value!r}: expected a number >= 0 (0 = greedy)")
+            out[key] = float(value)
         elif key == "top_p":
             if not number or not 0 < value <= 1:
                 raise SystemExit(f"[strata] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
@@ -617,7 +621,7 @@ def check_request_sampling(req) -> None:
         rl = req.get("repeat_last_n")
         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
-    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
+    for key, integer in (("temperature", False), ("thinking_temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True), ("loop_passes", True), ("loop_cd_omega", False)):
         value = (req or {}).get(key)
