@@ -21,6 +21,8 @@ from strata_control import atomic as _atomic_mod
 EDITABLE = [
     ("sampling.temperature", ("sampling", "num>=0"),
      "Default temperature for requests that send none (0 = greedy; without it the model card's: 1.0 thinking, 0.7 not)"),
+    ("sampling.thinking_temperature", ("sampling", "num>=0"),
+     "sasasin: the thinking block's own temperature (phase-aware sampling; \"temperature\" is then the answer's). Absent = one temperature for both"),
     ("sampling.top_p", ("sampling", "0<x<=1"), "Default top_p for requests that send none"),
     ("sampling.top_k", ("sampling", "1..64"), "Default top_k for requests that send none (1-64)"),
     ("sampling.min_p", ("sampling", "0<=x<=1"), "Default min_p for requests that send none"),
