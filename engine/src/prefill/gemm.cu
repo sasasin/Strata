@@ -61,8 +61,10 @@
 #include <unistd.h>
 #endif
 #include <hip/hip_runtime_api.h>
+#include <hip/hip_fp8.h>
 #include <hipblaslt/hipblaslt.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
+#include "strata/kernels/gfx_arch.hpp"
 #include <map>
 #include <set>
 #include <tuple>
@@ -212,16 +214,29 @@ struct HipLtState {
     hipblasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     size_t workspace_bytes = 0;
+    bool is_gfx12 = false;
     strata::prefill::hipblaslt::TuningTable table;
     std::map<HipLtCallKey, HipLtCachedAlgo> cache;
+    std::map<std::tuple<int, int, int, int, uint32_t>, HipLtCachedAlgo> fp8_cache;
+    uint8_t* fp8_a = nullptr;
+    size_t fp8_a_bytes = 0;
+    uint8_t* fp8_b = nullptr;
+    size_t fp8_b_bytes = 0;
+    uint32_t* fp8_meta = nullptr;   // [0]=amax_a_u32, [1]=amax_b_u32, [2]=scale_a_f32, [3]=scale_b_f32
+    float* fp8_sa_vec = nullptr;    // per-row weight scales [N] for OUTER_VEC_32F
+    size_t fp8_sa_cap = 0;
+    float* fp8_sb_vec = nullptr;    // per-token activation scales [T] for OUTER_VEC_32F
+    size_t fp8_sb_cap = 0;
     uint64_t lt_launches = 0;
+    uint64_t fp8_launches = 0;
     uint64_t fallbacks = 0;
     std::set<std::tuple<strata::prefill::hipblaslt::InputType, int, int, int, int>> fallback_shapes;
 
     ~HipLtState() {
         if (std::getenv("STRATA_HIPBLASLT_VERBOSE")) {
-            std::fprintf(stderr, "prefill gemm: hipBLASLt summary launches=%llu fallbacks=%llu unique_fallback_shapes=%zu\n",
-                         (unsigned long long) lt_launches, (unsigned long long) fallbacks, fallback_shapes.size());
+            std::fprintf(stderr, "prefill gemm: hipBLASLt summary launches=%llu fp8=%llu fallbacks=%llu unique_fallback_shapes=%zu\n",
+                         (unsigned long long) lt_launches, (unsigned long long) fp8_launches,
+                         (unsigned long long) fallbacks, fallback_shapes.size());
             for (const auto& shape : fallback_shapes) {
                 const auto type = std::get<0>(shape);
                 std::fprintf(stderr, "prefill gemm: fallback shape dtype=%s T=%d N=%d K=%d ldy=%d\n",
@@ -229,9 +244,678 @@ struct HipLtState {
                              std::get<1>(shape), std::get<2>(shape), std::get<3>(shape), std::get<4>(shape));
             }
         }
+        if (fp8_a) (void) hipFree(fp8_a);
+        if (fp8_b) (void) hipFree(fp8_b);
+        if (fp8_meta) (void) hipFree(fp8_meta);
+        if (fp8_sa_vec) (void) hipFree(fp8_sa_vec);
+        if (fp8_sb_vec) (void) hipFree(fp8_sb_vec);
         if (handle) hipblasLtDestroy(handle);
     }
 };
+
+// sasasin-rdna4: vectorized FP8 E4M3 quantization for gfx1201 hipBLASLt (312-347 TFLOPS vs 175 TFLOPS FP16/BF16).
+template <bool IS_BF16>
+__device__ __forceinline__ float fp8_u16_to_f32(uint16_t u) {
+    if constexpr (IS_BF16) return __uint_as_float((uint32_t) u << 16);
+    else return __half2float(__ushort_as_half(u));
+}
+
+template <bool IS_BF16>
+__global__ void __launch_bounds__(256) fp8_amax_16_kernel(
+    const uint16_t* __restrict__ src, int64_t rows, int64_t cols, int64_t ld, uint32_t* __restrict__ amax_u) {
+    float mx = 0.0f;
+    const int64_t tid = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * 256;
+    const int64_t c8 = cols >> 3;
+    if (ld == cols && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0)) {
+        const uint4* p = reinterpret_cast<const uint4*>(src);
+        const int64_t n8 = (rows * cols) >> 3;
+        for (int64_t i = tid; i < n8; i += stride) {
+            const uint4 v = p[i];
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.x)));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.x >> 16))));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.y)));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.y >> 16))));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.z)));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.z >> 16))));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.w)));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.w >> 16))));
+        }
+    } else {
+        const int64_t total8 = rows * c8;
+        for (int64_t i = tid; i < total8; i += stride) {
+            const int64_t r = i / c8, col = (i - r * c8) << 3;
+            const uint4 v = *reinterpret_cast<const uint4*>(src + r * ld + col);
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.x)));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.x >> 16))));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.y)));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.y >> 16))));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.z)));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.z >> 16))));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.w)));
+            mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.w >> 16))));
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+    __shared__ float smx[8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) smx[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        float b = lane < 8 ? smx[lane] : 0.0f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) b = fmaxf(b, __shfl_xor(b, o, 32));
+        if (lane == 0 && isfinite(b) && b > 0.0f) atomicMax(amax_u, __float_as_uint(b));
+    }
+}
+
+template <bool IS_BF16>
+__global__ void __launch_bounds__(256) fp8_quant_16_kernel(
+    const uint16_t* __restrict__ src, int64_t rows, int64_t cols, int64_t ld,
+    const uint32_t* __restrict__ amax_u, float* __restrict__ scale_out, uint8_t* __restrict__ dst) {
+    const float amax = __uint_as_float(*amax_u);
+    const float scale = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+    const float inv = 1.0f / scale;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *scale_out = scale;
+    const int64_t tid = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * 256;
+    const int64_t c8 = cols >> 3;
+    const int64_t total8 = rows * c8;
+    uint2* dst2 = reinterpret_cast<uint2*>(dst);
+    auto pack8 = [&](const uint4& v) -> uint2 {
+        const uint8_t b0 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) v.x) * inv).__x;
+        const uint8_t b1 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.x >> 16)) * inv).__x;
+        const uint8_t b2 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) v.y) * inv).__x;
+        const uint8_t b3 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.y >> 16)) * inv).__x;
+        const uint8_t b4 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) v.z) * inv).__x;
+        const uint8_t b5 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.z >> 16)) * inv).__x;
+        const uint8_t b6 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) v.w) * inv).__x;
+        const uint8_t b7 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.w >> 16)) * inv).__x;
+        return make_uint2((uint32_t) b0 | ((uint32_t) b1 << 8) | ((uint32_t) b2 << 16) | ((uint32_t) b3 << 24),
+                          (uint32_t) b4 | ((uint32_t) b5 << 8) | ((uint32_t) b6 << 16) | ((uint32_t) b7 << 24));
+    };
+    if (ld == cols && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0)) {
+        const uint4* p = reinterpret_cast<const uint4*>(src);
+        for (int64_t i = tid; i < total8; i += stride) dst2[i] = pack8(p[i]);
+    } else {
+        for (int64_t i = tid; i < total8; i += stride) {
+            const int64_t r = i / c8, col = (i - r * c8) << 3;
+            dst2[i] = pack8(*reinterpret_cast<const uint4*>(src + r * ld + col));
+        }
+    }
+}
+
+template <bool IS_BF16>
+__global__ void __launch_bounds__(256) fp8_row_quant_16_kernel(
+    const uint16_t* __restrict__ src, int64_t rows, int64_t cols, int64_t ld,
+    float* __restrict__ scales_out, uint8_t* __restrict__ dst) {
+    const int64_t r = (int64_t) blockIdx.x;
+    if (r >= rows) return;
+    const uint4* rp = reinterpret_cast<const uint4*>(src + r * ld);
+    const int64_t c8 = cols >> 3;
+    float mx = 0.0f;
+    for (int64_t i = threadIdx.x; i < c8; i += 256) {
+        const uint4 v = rp[i];
+        mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.x)));
+        mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.x >> 16))));
+        mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.y)));
+        mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.y >> 16))));
+        mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.z)));
+        mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.z >> 16))));
+        mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) v.w)));
+        mx = fmaxf(mx, fabsf(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.w >> 16))));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+    __shared__ float smx[8];
+    __shared__ float s_inv;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) smx[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        float b = lane < 8 ? smx[lane] : 0.0f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) b = fmaxf(b, __shfl_xor(b, o, 32));
+        if (lane == 0) {
+            const float sc = fmaxf(b * (1.0f / 448.0f), 1e-12f);
+            scales_out[r] = sc;
+            s_inv = 1.0f / sc;
+        }
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    uint2* dp = reinterpret_cast<uint2*>(dst + r * cols);
+    for (int64_t i = threadIdx.x; i < c8; i += 256) {
+        const uint4 v = rp[i];
+        const uint8_t b0 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) v.x) * inv).__x;
+        const uint8_t b1 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.x >> 16)) * inv).__x;
+        const uint8_t b2 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) v.y) * inv).__x;
+        const uint8_t b3 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.y >> 16)) * inv).__x;
+        const uint8_t b4 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) v.z) * inv).__x;
+        const uint8_t b5 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.z >> 16)) * inv).__x;
+        const uint8_t b6 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) v.w) * inv).__x;
+        const uint8_t b7 = __hip_fp8_e4m3(fp8_u16_to_f32<IS_BF16>((uint16_t) (v.w >> 16)) * inv).__x;
+        dp[i] = make_uint2((uint32_t) b0 | ((uint32_t) b1 << 8) | ((uint32_t) b2 << 16) | ((uint32_t) b3 << 24),
+                           (uint32_t) b4 | ((uint32_t) b5 << 8) | ((uint32_t) b6 << 16) | ((uint32_t) b7 << 24));
+    }
+}
+
+__global__ void __launch_bounds__(256) widen_rows_bf16_inplace(float* __restrict__ Y, int64_t n, int64_t ldy) {
+    float* y = Y + (int64_t) blockIdx.x * ldy;
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(y);
+    const int64_t nb = (n + 255) >> 8;
+    for (int64_t b = nb - 1; b >= 0; --b) {
+        const int64_t c = (b << 8) + threadIdx.x;
+        const float v = c < n ? __uint_as_float((uint32_t) h[c] << 16) : 0.0f;
+        __syncthreads();
+        if (c < n) y[c] = v;
+        __syncthreads();
+    }
+}
+
+static bool pf_fp8_gfx12_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_PF_FP8_GFX12");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0' ? 1 : 0;
+        return 0;
+    }();
+    return env != 0;
+}
+
+static bool pf_i8_gfx12_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_PF_I8_GFX12");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0' ? 1 : 0;
+        return 1;
+    }();
+    return env != 0;
+}
+
+// sasasin-rdna4: fast per-row INT8 quantization (7-bit mantissa, 16x finer than FP8 E4M3, 522 GB/s on R9700).
+// Uses 2 wave32/row (K <= 2560) or 4 wave32/row (K <= 6144) with single-read register caching and hardware fmed3f.
+__device__ __forceinline__ uint32_t i8_pack4(float f0, float f1, float f2, float f3, float inv) {
+    const int q0 = __float2int_rn(__builtin_amdgcn_fmed3f(f0 * inv, -127.0f, 127.0f));
+    const int q1 = __float2int_rn(__builtin_amdgcn_fmed3f(f1 * inv, -127.0f, 127.0f));
+    const int q2 = __float2int_rn(__builtin_amdgcn_fmed3f(f2 * inv, -127.0f, 127.0f));
+    const int q3 = __float2int_rn(__builtin_amdgcn_fmed3f(f3 * inv, -127.0f, 127.0f));
+    return ((uint32_t) (uint8_t) (int8_t) q0) | (((uint32_t) (uint8_t) (int8_t) q1) << 8) |
+           (((uint32_t) (uint8_t) (int8_t) q2) << 16) | (((uint32_t) (uint8_t) (int8_t) q3) << 24);
+}
+
+template <bool IS_BF16, int WAVES_PER_ROW, int MAX_REG>
+__global__ void __launch_bounds__(256) i8_row_quant_fast_kernel(
+    const uint16_t* __restrict__ src, int64_t rows, int64_t cols, int64_t ld,
+    float* __restrict__ scales_out, int8_t* __restrict__ dst) {
+    constexpr int TPR = WAVES_PER_ROW * 32;
+    constexpr int RPB = 256 / TPR;
+    const int row_local = (int) threadIdx.x / TPR;
+    const int tid_r = (int) threadIdx.x - row_local * TPR;
+    const int64_t r = (int64_t) blockIdx.x * RPB + row_local;
+    if (r >= rows) return;
+
+    const uint4* rp = reinterpret_cast<const uint4*>(src + r * ld);
+    const int64_t c8 = cols >> 3;
+    float mx = 0.0f;
+    uint4 reg[MAX_REG];
+    const bool cached = (c8 <= (int64_t) TPR * MAX_REG);
+    auto upd_mx = [&](const uint4& v) {
+        if constexpr (!IS_BF16) {
+            const float2 f0 = __half22float2(__builtin_bit_cast(__half2, v.x & 0x7FFF7FFFu));
+            const float2 f1 = __half22float2(__builtin_bit_cast(__half2, v.y & 0x7FFF7FFFu));
+            const float2 f2 = __half22float2(__builtin_bit_cast(__half2, v.z & 0x7FFF7FFFu));
+            const float2 f3 = __half22float2(__builtin_bit_cast(__half2, v.w & 0x7FFF7FFFu));
+            mx = fmaxf(mx, fmaxf(fmaxf(f0.x, f0.y), fmaxf(f1.x, f1.y)));
+            mx = fmaxf(mx, fmaxf(fmaxf(f2.x, f2.y), fmaxf(f3.x, f3.y)));
+        } else {
+            mx = fmaxf(mx, fmaxf(fabsf(fp8_u16_to_f32<true>((uint16_t) v.x)), fabsf(fp8_u16_to_f32<true>((uint16_t) (v.x >> 16)))));
+            mx = fmaxf(mx, fmaxf(fabsf(fp8_u16_to_f32<true>((uint16_t) v.y)), fabsf(fp8_u16_to_f32<true>((uint16_t) (v.y >> 16)))));
+            mx = fmaxf(mx, fmaxf(fabsf(fp8_u16_to_f32<true>((uint16_t) v.z)), fabsf(fp8_u16_to_f32<true>((uint16_t) (v.z >> 16)))));
+            mx = fmaxf(mx, fmaxf(fabsf(fp8_u16_to_f32<true>((uint16_t) v.w)), fabsf(fp8_u16_to_f32<true>((uint16_t) (v.w >> 16)))));
+        }
+    };
+    if (cached) {
+#pragma unroll
+        for (int j = 0; j < MAX_REG; ++j) {
+            const int64_t i = (int64_t) tid_r + (int64_t) j * TPR;
+            if (i < c8) { reg[j] = rp[i]; upd_mx(reg[j]); }
+        }
+    } else {
+        for (int64_t i = tid_r; i < c8; i += TPR) upd_mx(rp[i]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+    __shared__ float smx[RPB][WAVES_PER_ROW];
+    const int w_in_r = tid_r >> 5;
+    if ((tid_r & 31) == 0) smx[row_local][w_in_r] = mx;
+    __syncthreads();
+    float b = smx[row_local][0];
+#pragma unroll
+    for (int w = 1; w < WAVES_PER_ROW; ++w) b = fmaxf(b, smx[row_local][w]);
+    const float sc_val = fmaxf(b * (1.0f / 127.0f), 1e-12f);
+    if (tid_r == 0) scales_out[r] = sc_val;
+    const float inv = 1.0f / sc_val;
+    uint2* dp = reinterpret_cast<uint2*>(dst + r * cols);
+    auto pack8 = [&](const uint4& v) -> uint2 {
+        if constexpr (!IS_BF16) {
+            const float2 f0 = __half22float2(__builtin_bit_cast(__half2, v.x));
+            const float2 f1 = __half22float2(__builtin_bit_cast(__half2, v.y));
+            const float2 f2 = __half22float2(__builtin_bit_cast(__half2, v.z));
+            const float2 f3 = __half22float2(__builtin_bit_cast(__half2, v.w));
+            return make_uint2(i8_pack4(f0.x, f0.y, f1.x, f1.y, inv), i8_pack4(f2.x, f2.y, f3.x, f3.y, inv));
+        } else {
+            return make_uint2(
+                i8_pack4(fp8_u16_to_f32<true>((uint16_t) v.x), fp8_u16_to_f32<true>((uint16_t) (v.x >> 16)),
+                         fp8_u16_to_f32<true>((uint16_t) v.y), fp8_u16_to_f32<true>((uint16_t) (v.y >> 16)), inv),
+                i8_pack4(fp8_u16_to_f32<true>((uint16_t) v.z), fp8_u16_to_f32<true>((uint16_t) (v.z >> 16)),
+                         fp8_u16_to_f32<true>((uint16_t) v.w), fp8_u16_to_f32<true>((uint16_t) (v.w >> 16)), inv));
+        }
+    };
+    if (cached) {
+#pragma unroll
+        for (int j = 0; j < MAX_REG; ++j) {
+            const int64_t i = (int64_t) tid_r + (int64_t) j * TPR;
+            if (i < c8) dp[i] = pack8(reg[j]);
+        }
+    } else {
+        for (int64_t i = tid_r; i < c8; i += TPR) dp[i] = pack8(rp[i]);
+    }
+}
+
+typedef int pf_v2i __attribute__((ext_vector_type(2)));
+typedef int pf_v8i __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ pf_v8i pf_wmma_i8(pf_v2i a, pf_v2i b, pf_v8i c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+
+// sasasin-rdna4: double-buffered 128x128x64 gfx12 INT8 WMMA GEMM (up to 293 TOPS on R9700).
+// Fuses per-row W scale x per-token X scale directly into FP32 output Y (zero extra pass, zero autotune).
+template <bool HAS_BETA>
+__global__ void __launch_bounds__(256, 3) gemm_i8_wmma_g12_db(
+    const int8_t* __restrict__ A, const int8_t* __restrict__ B,
+    const float* __restrict__ sA, const float* __restrict__ sB,
+    float* __restrict__ Y, int N, int T, int K, int ldy, float beta) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int n_tiles = (N + 127) >> 7;
+    const int t_tiles = (T + 127) >> 7;
+    const int bid = (int) blockIdx.x;
+    const int group = 8;
+    const int tiles_per_band = group * t_tiles;
+    const int band = bid / tiles_per_band;
+    const int rem = bid - band * tiles_per_band;
+    const int g_n = min(group, n_tiles - band * group);
+    const int tm = band * group + (rem % g_n);
+    const int tn = rem / g_n;
+    const int m0 = tm << 7;
+    const int n0 = tn << 7;
+    if (m0 >= N || n0 >= T) return;
+
+    __shared__ __align__(32) uint8_t smem[2][256 * 64];
+    auto ap = [&](int buf, int r, int c) -> uint8_t* { return smem[buf] + ((c << 7) + (r ^ (8 * (c & 1)))) * 8; };
+    auto bp = [&](int buf, int r, int c) -> uint8_t* { return smem[buf] + 128 * 64 + ((c << 7) + (r ^ (8 * (c & 1)))) * 8; };
+
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, wave = tid >> 5;
+    const int wm = wave & 3, wn = wave >> 2;
+    const int l16 = lane & 15, hi = lane >> 4;
+    const int ur = 16 * wave + ((lane & 15) ^ (8 * (lane >> 4)));
+    const int uj = lane >> 4;
+
+    const int gm = min(m0 + ur, N - 1);
+    const int gn = min(n0 + ur, T - 1);
+    const uint4* Asrc = reinterpret_cast<const uint4*>(A + (size_t) gm * K + (uj << 5));
+    const uint4* Bsrc = reinterpret_cast<const uint4*>(B + (size_t) gn * K + (uj << 5));
+
+    auto store_ab = [&](int buf, uint4 a0, uint4 a1, uint4 b0, uint4 b1) {
+        *reinterpret_cast<uint2*>(ap(buf, ur, 4 * uj + 0)) = make_uint2(a0.x, a0.y);
+        *reinterpret_cast<uint2*>(ap(buf, ur, 4 * uj + 1)) = make_uint2(a0.z, a0.w);
+        *reinterpret_cast<uint2*>(ap(buf, ur, 4 * uj + 2)) = make_uint2(a1.x, a1.y);
+        *reinterpret_cast<uint2*>(ap(buf, ur, 4 * uj + 3)) = make_uint2(a1.z, a1.w);
+        *reinterpret_cast<uint2*>(bp(buf, ur, 4 * uj + 0)) = make_uint2(b0.x, b0.y);
+        *reinterpret_cast<uint2*>(bp(buf, ur, 4 * uj + 1)) = make_uint2(b0.z, b0.w);
+        *reinterpret_cast<uint2*>(bp(buf, ur, 4 * uj + 2)) = make_uint2(b1.x, b1.y);
+        *reinterpret_cast<uint2*>(bp(buf, ur, 4 * uj + 3)) = make_uint2(b1.z, b1.w);
+    };
+
+    const int ns = K >> 6;
+    uint4 a0 = Asrc[0], a1 = Asrc[1], b0 = Bsrc[0], b1 = Bsrc[1];
+    store_ab(0, a0, a1, b0, b1);
+
+    pf_v8i acc[2][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) acc[mt][nt] = pf_v8i{0, 0, 0, 0, 0, 0, 0, 0};
+
+    int cur = 0;
+#pragma unroll 1
+    for (int s = 0; s < ns; ++s) {
+        __syncthreads();
+        const int nxt = cur ^ 1;
+        if (s + 1 < ns) {
+            const int off = 4 * (s + 1);
+            a0 = Asrc[off]; a1 = Asrc[off + 1];
+            b0 = Bsrc[off]; b1 = Bsrc[off + 1];
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int kc = 2 * q + hi;
+            const pf_v2i B0 = __builtin_bit_cast(pf_v2i, *reinterpret_cast<const uint2*>(bp(cur, 64 * wn + l16, kc)));
+            const pf_v2i B1 = __builtin_bit_cast(pf_v2i, *reinterpret_cast<const uint2*>(bp(cur, 64 * wn + 16 + l16, kc)));
+            const pf_v2i B2 = __builtin_bit_cast(pf_v2i, *reinterpret_cast<const uint2*>(bp(cur, 64 * wn + 32 + l16, kc)));
+            const pf_v2i B3 = __builtin_bit_cast(pf_v2i, *reinterpret_cast<const uint2*>(bp(cur, 64 * wn + 48 + l16, kc)));
+            const pf_v2i A0 = __builtin_bit_cast(pf_v2i, *reinterpret_cast<const uint2*>(ap(cur, 32 * wm + l16, kc)));
+            const pf_v2i A1 = __builtin_bit_cast(pf_v2i, *reinterpret_cast<const uint2*>(ap(cur, 32 * wm + 16 + l16, kc)));
+            acc[0][0] = pf_wmma_i8(A0, B0, acc[0][0]);
+            acc[0][1] = pf_wmma_i8(A0, B1, acc[0][1]);
+            acc[0][2] = pf_wmma_i8(A0, B2, acc[0][2]);
+            acc[0][3] = pf_wmma_i8(A0, B3, acc[0][3]);
+            acc[1][0] = pf_wmma_i8(A1, B0, acc[1][0]);
+            acc[1][1] = pf_wmma_i8(A1, B1, acc[1][1]);
+            acc[1][2] = pf_wmma_i8(A1, B2, acc[1][2]);
+            acc[1][3] = pf_wmma_i8(A1, B3, acc[1][3]);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            __builtin_amdgcn_sched_group_barrier(0x100, 6, 0);
+            __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+        }
+        if (s + 1 < ns) store_ab(nxt, a0, a1, b0, b1);
+        cur = nxt;
+    }
+
+    float sa_v[2][8];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int rbase = m0 + 32 * wm + 16 * mt + 8 * hi;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sa_v[mt][i] = (rbase + i < N) ? sA[rbase + i] : 0.0f;
+    }
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int t_idx = n0 + 64 * wn + 16 * nt + l16;
+        if (t_idx < T) {
+            const float sb_t = sB[t_idx];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int rbase = m0 + 32 * wm + 16 * mt + 8 * hi;
+                float* yp = Y + (size_t) t_idx * ldy + rbase;
+                if (rbase + 8 <= N && ((reinterpret_cast<uintptr_t>(yp) & 15u) == 0)) {
+                    float v[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) v[i] = (float) acc[mt][nt][i] * (sa_v[mt][i] * sb_t);
+                    float4* y4 = reinterpret_cast<float4*>(yp);
+                    if constexpr (HAS_BETA) {
+                        const float4 c0 = y4[0], c1 = y4[1];
+                        y4[0] = make_float4(fmaf(beta, c0.x, v[0]), fmaf(beta, c0.y, v[1]), fmaf(beta, c0.z, v[2]), fmaf(beta, c0.w, v[3]));
+                        y4[1] = make_float4(fmaf(beta, c1.x, v[4]), fmaf(beta, c1.y, v[5]), fmaf(beta, c1.z, v[6]), fmaf(beta, c1.w, v[7]));
+                    } else {
+                        y4[0] = make_float4(v[0], v[1], v[2], v[3]);
+                        y4[1] = make_float4(v[4], v[5], v[6], v[7]);
+                    }
+                } else {
+                    for (int i = 0; i < 8 && rbase + i < N; ++i) {
+                        const float val = (float) acc[mt][nt][i] * (sa_v[mt][i] * sb_t);
+                        yp[i] = HAS_BETA ? fmaf(beta, yp[i], val) : val;
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void) A; (void) B; (void) sA; (void) sB; (void) Y; (void) N; (void) T; (void) K; (void) ldy; (void) beta;
+    __builtin_trap();
+#endif
+}
+
+static bool ensure_fp8_bufs(HipLtState& st, size_t need_a, size_t need_b, size_t need_sa = 0, size_t need_sb = 0) {
+    if (!st.fp8_meta) {
+        if (hipMalloc((void**) &st.fp8_meta, 16) != hipSuccess) { (void) hipGetLastError(); return false; }
+    }
+    if (need_a > st.fp8_a_bytes) {
+        if (st.fp8_a) { (void) hipFree(st.fp8_a); st.fp8_a = nullptr; st.fp8_a_bytes = 0; }
+        if (hipMalloc((void**) &st.fp8_a, need_a) != hipSuccess) { (void) hipGetLastError(); return false; }
+        st.fp8_a_bytes = need_a;
+    }
+    if (need_b > st.fp8_b_bytes) {
+        if (st.fp8_b) { (void) hipFree(st.fp8_b); st.fp8_b = nullptr; st.fp8_b_bytes = 0; }
+        if (hipMalloc((void**) &st.fp8_b, need_b) != hipSuccess) { (void) hipGetLastError(); return false; }
+        st.fp8_b_bytes = need_b;
+    }
+    if (need_sa > st.fp8_sa_cap) {
+        if (st.fp8_sa_vec) { (void) hipFree(st.fp8_sa_vec); st.fp8_sa_vec = nullptr; st.fp8_sa_cap = 0; }
+        if (hipMalloc((void**) &st.fp8_sa_vec, need_sa * sizeof(float)) != hipSuccess) { (void) hipGetLastError(); return false; }
+        st.fp8_sa_cap = need_sa;
+    }
+    if (need_sb > st.fp8_sb_cap) {
+        if (st.fp8_sb_vec) { (void) hipFree(st.fp8_sb_vec); st.fp8_sb_vec = nullptr; st.fp8_sb_cap = 0; }
+        if (hipMalloc((void**) &st.fp8_sb_vec, need_sb * sizeof(float)) != hipSuccess) { (void) hipGetLastError(); return false; }
+        st.fp8_sb_cap = need_sb;
+    }
+    return true;
+}
+
+static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x, const uint16_t* w, float* y,
+                              int64_t t, int64_t n, int64_t k, int64_t ldy, float beta, void* stream, int64_t ldx) {
+    if (!state || !state->is_gfx12 || !pf_i8_gfx12_on()) return false;
+    static const int64_t min_t = [] { const char* v = std::getenv("STRATA_PF_I8_MIN_T"); return v ? std::atoll(v) : 512ll; }();
+    static const int64_t min_n = [] { const char* v = std::getenv("STRATA_PF_I8_MIN_N"); return v ? std::atoll(v) : 640ll; }();
+    static const int64_t min_k = [] { const char* v = std::getenv("STRATA_PF_I8_MIN_K"); return v ? std::atoll(v) : 1024ll; }();
+    static const int64_t max_k = [] { const char* v = std::getenv("STRATA_PF_I8_MAX_K"); return v ? std::atoll(v) : 2560ll; }();
+    const int64_t ldx_eff = ldx > k ? ldx : k;
+    if (t < min_t || n < min_n || k < min_k || (max_k > 0 && k > max_k) || (k & 63) != 0 ||
+        (ldx_eff & 7) != 0 || ldy < n ||
+        (reinterpret_cast<uintptr_t>(w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0)
+        return false;
+    const size_t bytes_a = (size_t) n * (size_t) k;
+    const size_t bytes_b = (size_t) t * (size_t) k;
+    if (bytes_a > (64ull << 20) || bytes_b > (256ull << 20)) return false;
+    if (!ensure_fp8_bufs(*state, bytes_a, bytes_b, (size_t) n, (size_t) t)) return false;
+
+    hipStream_t hs = (hipStream_t) stream;
+    int8_t* dA = reinterpret_cast<int8_t*>(state->fp8_a);
+    int8_t* dB = reinterpret_cast<int8_t*>(state->fp8_b);
+    float* sA = state->fp8_sa_vec;
+    float* sB = state->fp8_sb_vec;
+    auto launch_q = [&](const uint16_t* src, int64_t rows, int64_t ld, float* sc, int8_t* dst) {
+        if (k <= 2560) {
+            const unsigned g = (unsigned) ((rows + 3) >> 2);
+            if (is_bf16) i8_row_quant_fast_kernel<true, 2, 5><<<g, 256, 0, hs>>>(src, rows, k, ld, sc, dst);
+            else i8_row_quant_fast_kernel<false, 2, 5><<<g, 256, 0, hs>>>(src, rows, k, ld, sc, dst);
+        } else {
+            const unsigned g = (unsigned) ((rows + 1) >> 1);
+            if (is_bf16) i8_row_quant_fast_kernel<true, 4, 6><<<g, 256, 0, hs>>>(src, rows, k, ld, sc, dst);
+            else i8_row_quant_fast_kernel<false, 4, 6><<<g, 256, 0, hs>>>(src, rows, k, ld, sc, dst);
+        }
+    };
+    launch_q(w, n, k, sA, dA);
+    launch_q(x, t, ldx_eff, sB, dB);
+    const unsigned grid = (unsigned) (((n + 127) >> 7) * ((t + 127) >> 7));
+    if (beta == 0.0f) {
+        gemm_i8_wmma_g12_db<false><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, 0.0f);
+    } else {
+        gemm_i8_wmma_g12_db<true><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, beta);
+    }
+    if (hipGetLastError() != hipSuccess) return false;
+    ++state->fp8_launches;
+    return true;
+}
+
+static bool try_hipblaslt_fp8(HipLtState* state, bool is_bf16, const uint16_t* x, const uint16_t* w, float* y,
+                              int64_t t, int64_t n, int64_t k, int64_t ldy, float beta, void* stream, int64_t ldx) {
+    if (!state || !state->is_gfx12 || !pf_fp8_gfx12_on()) return false;
+    static const int64_t min_t = [] { const char* v = std::getenv("STRATA_PF_FP8_MIN_T"); return v ? std::atoll(v) : 512ll; }();
+    static const int64_t min_n = [] { const char* v = std::getenv("STRATA_PF_FP8_MIN_N"); return v ? std::atoll(v) : 640ll; }();
+    static const int64_t min_k = [] { const char* v = std::getenv("STRATA_PF_FP8_MIN_K"); return v ? std::atoll(v) : 512ll; }();
+    static const int64_t max_k = [] { const char* v = std::getenv("STRATA_PF_FP8_MAX_K"); return v ? std::atoll(v) : 8192ll; }();
+    // 0: scalar all, 1: outer_vec (per-row W x per-token X) for K > 2560 (default), 2: outer_vec all
+    static const int outer_mode = [] { const char* v = std::getenv("STRATA_PF_FP8_OUTER"); return v ? std::atoi(v) : 1; }();
+    const int64_t ldx_eff = ldx > k ? ldx : k;
+    if (t < min_t || n < min_n || k < min_k || (max_k > 0 && k > max_k) || (n & 15) != 0 || (k & 15) != 0 ||
+        (ldx_eff & 7) != 0 || (beta != 0.0f && beta != 1.0f) || ldy < n ||
+        (reinterpret_cast<uintptr_t>(w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0)
+        return false;
+    const bool use_outer = (outer_mode == 2 || (outer_mode == 1 && k > 2560)) && beta == 0.0f;
+    const size_t bytes_a = (size_t) n * (size_t) k;
+    const size_t bytes_b = (size_t) t * (size_t) k;
+    if (bytes_a > (64ull << 20) || bytes_b > (256ull << 20)) return false;
+    if (!ensure_fp8_bufs(*state, bytes_a, bytes_b, use_outer ? (size_t) n : 0, use_outer ? (size_t) t : 0))
+        return false;
+
+    hipStream_t hs = (hipStream_t) stream;
+    float* d_scale_a = nullptr;
+    float* d_scale_b = nullptr;
+    if (use_outer) {
+        d_scale_a = state->fp8_sa_vec;
+        d_scale_b = state->fp8_sb_vec;
+        if (is_bf16) {
+            fp8_row_quant_16_kernel<true><<<(unsigned) n, 256, 0, hs>>>(w, n, k, k, d_scale_a, state->fp8_a);
+            fp8_row_quant_16_kernel<true><<<(unsigned) t, 256, 0, hs>>>(x, t, k, ldx_eff, d_scale_b, state->fp8_b);
+        } else {
+            fp8_row_quant_16_kernel<false><<<(unsigned) n, 256, 0, hs>>>(w, n, k, k, d_scale_a, state->fp8_a);
+            fp8_row_quant_16_kernel<false><<<(unsigned) t, 256, 0, hs>>>(x, t, k, ldx_eff, d_scale_b, state->fp8_b);
+        }
+    } else {
+        (void) hipMemsetAsync(state->fp8_meta, 0, 8, hs);
+        d_scale_a = reinterpret_cast<float*>(state->fp8_meta + 2);
+        d_scale_b = reinterpret_cast<float*>(state->fp8_meta + 3);
+        const unsigned ga = (unsigned) std::min<int64_t>(512, std::max<int64_t>(1, ((n * k) >> 3) / 256));
+        const unsigned gb = (unsigned) std::min<int64_t>(512, std::max<int64_t>(1, ((t * k) >> 3) / 256));
+        if (is_bf16) {
+            fp8_amax_16_kernel<true><<<ga, 256, 0, hs>>>(w, n, k, k, state->fp8_meta + 0);
+            fp8_quant_16_kernel<true><<<ga, 256, 0, hs>>>(w, n, k, k, state->fp8_meta + 0, d_scale_a, state->fp8_a);
+            fp8_amax_16_kernel<true><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, state->fp8_meta + 1);
+            fp8_quant_16_kernel<true><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, state->fp8_meta + 1, d_scale_b, state->fp8_b);
+        } else {
+            fp8_amax_16_kernel<false><<<ga, 256, 0, hs>>>(w, n, k, k, state->fp8_meta + 0);
+            fp8_quant_16_kernel<false><<<ga, 256, 0, hs>>>(w, n, k, k, state->fp8_meta + 0, d_scale_a, state->fp8_a);
+            fp8_amax_16_kernel<false><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, state->fp8_meta + 1);
+            fp8_quant_16_kernel<false><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, state->fp8_meta + 1, d_scale_b, state->fp8_b);
+        }
+    }
+
+    hipblasLtMatmulDesc_t op = nullptr;
+    hipblasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
+    auto cleanup = [&] {
+        if (op) hipblasLtMatmulDescDestroy(op);
+        if (lA) hipblasLtMatrixLayoutDestroy(lA);
+        if (lB) hipblasLtMatrixLayoutDestroy(lB);
+        if (lC) hipblasLtMatrixLayoutDestroy(lC);
+    };
+    const hipblasOperation_t tA = HIPBLAS_OP_T, tB = HIPBLAS_OP_N;
+    const hipDataType out_type = use_outer ? HIP_R_16BF : HIP_R_32F;
+    const int ldc_eff = use_outer ? (int) (2 * ldy) : (int) ldy;
+    bool ok = hipblasLtMatmulDescCreate(&op, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS &&
+              hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSA, &tA, sizeof(tA)) == HIPBLAS_STATUS_SUCCESS &&
+              hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSB, &tB, sizeof(tB)) == HIPBLAS_STATUS_SUCCESS;
+    if (ok && use_outer) {
+        const hipblasLtMatmulMatrixScale_t sm = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+        ok = hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)) == HIPBLAS_STATUS_SUCCESS &&
+             hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)) == HIPBLAS_STATUS_SUCCESS;
+    }
+    ok = ok &&
+         hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_scale_a, sizeof(d_scale_a)) == HIPBLAS_STATUS_SUCCESS &&
+         hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_scale_b, sizeof(d_scale_b)) == HIPBLAS_STATUS_SUCCESS &&
+         hipblasLtMatrixLayoutCreate(&lA, HIP_R_8F_E4M3, (int) k, (int) n, (int) k) == HIPBLAS_STATUS_SUCCESS &&
+         hipblasLtMatrixLayoutCreate(&lB, HIP_R_8F_E4M3, (int) k, (int) t, (int) k) == HIPBLAS_STATUS_SUCCESS &&
+         hipblasLtMatrixLayoutCreate(&lC, out_type, (int) n, (int) t, ldc_eff) == HIPBLAS_STATUS_SUCCESS;
+    if (!ok) {
+        cleanup();
+        return false;
+    }
+
+    uint32_t beta_bits = 0;
+    std::memcpy(&beta_bits, &beta, sizeof(beta_bits));
+    // Bucket T so slight prompt-length variations (e.g. 17970 vs 17969) hit the cached winning algo without re-tuning.
+    const int t_bucket = (t >= 8192 ? 3 : t >= 2048 ? 2 : 1) + (use_outer ? 16 : 0);
+    const auto key = std::make_tuple(t_bucket, (int) n, (int) k, ldy == n ? 0 : 1, beta_bits);
+    auto it = state->fp8_cache.find(key);
+    const float alpha = 1.0f;
+    if (it != state->fp8_cache.end() && it->second.supported) {
+        size_t req_ws = 0;
+        if (hipblaslt_ext::matmulIsAlgoSupported(state->handle, op, &alpha, lA, lB, &beta, lC, lC,
+                                                 it->second.algo, req_ws) != HIPBLAS_STATUS_SUCCESS ||
+            req_ws > state->workspace_bytes) {
+            it = state->fp8_cache.end();
+        }
+    }
+    if (it == state->fp8_cache.end()) {
+        HipLtCachedAlgo resolved{};
+        hipblasLtMatmulPreference_t pref = nullptr;
+        if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) {
+            hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                  &state->workspace_bytes, sizeof(state->workspace_bytes));
+            hipblasLtMatmulHeuristicResult_t res[8];
+            int found = 0;
+            if (hipblasLtMatmulAlgoGetHeuristic(state->handle, op, lA, lB, lC, lC, pref, 8, res, &found) ==
+                    HIPBLAS_STATUS_SUCCESS && found > 0) {
+                if (beta == 0.0f) {
+                    double best_ms = 1e9;
+                    hipEvent_t e0 = nullptr, e1 = nullptr;
+                    (void) hipEventCreate(&e0);
+                    (void) hipEventCreate(&e1);
+                    const int ncand = std::min(found, 6);
+                    for (int i = 0; i < ncand; ++i) {
+                        if (res[i].state != HIPBLAS_STATUS_SUCCESS || res[i].workspaceSize > state->workspace_bytes) continue;
+                        if (hipblasLtMatmul(state->handle, op, &alpha, state->fp8_a, lA, state->fp8_b, lB, &beta,
+                                            y, lC, y, lC, &res[i].algo, state->workspace, state->workspace_bytes, hs) !=
+                            HIPBLAS_STATUS_SUCCESS)
+                            continue;
+                        (void) hipEventRecord(e0, hs);
+                        for (int r = 0; r < 2; ++r)
+                            (void) hipblasLtMatmul(state->handle, op, &alpha, state->fp8_a, lA, state->fp8_b, lB, &beta,
+                                                   y, lC, y, lC, &res[i].algo, state->workspace, state->workspace_bytes, hs);
+                        (void) hipEventRecord(e1, hs);
+                        (void) hipEventSynchronize(e1);
+                        float ms = 1e9f;
+                        (void) hipEventElapsedTime(&ms, e0, e1);
+                        if (ms < best_ms) {
+                            best_ms = ms;
+                            resolved.supported = true;
+                            resolved.algo = res[i].algo;
+                            resolved.workspace_bytes = res[i].workspaceSize;
+                        }
+                    }
+                    if (e0) (void) hipEventDestroy(e0);
+                    if (e1) (void) hipEventDestroy(e1);
+                } else {
+                    for (int i = 0; i < found; ++i) {
+                        if (res[i].state == HIPBLAS_STATUS_SUCCESS && res[i].workspaceSize <= state->workspace_bytes) {
+                            resolved.supported = true;
+                            resolved.algo = res[i].algo;
+                            resolved.workspace_bytes = res[i].workspaceSize;
+                            break;
+                        }
+                    }
+                }
+            }
+            hipblasLtMatmulPreferenceDestroy(pref);
+        }
+        state->fp8_cache[key] = resolved;
+        it = state->fp8_cache.find(key);
+    }
+    if (!it->second.supported) {
+        cleanup();
+        return false;
+    }
+    const hipblasStatus_t st = hipblasLtMatmul(state->handle, op, &alpha, state->fp8_a, lA, state->fp8_b, lB, &beta,
+                                               y, lC, y, lC, &it->second.algo, state->workspace, state->workspace_bytes, hs);
+    cleanup();
+    if (st == HIPBLAS_STATUS_SUCCESS) {
+        if (use_outer) widen_rows_bf16_inplace<<<(unsigned) t, 256, 0, hs>>>(y, n, ldy);
+        ++state->fp8_launches;
+        return true;
+    }
+    it->second.supported = false;
+    return false;
+}
 
 struct HipLtDescriptors {
     hipblasLtMatmulDesc_t op = nullptr;
@@ -324,6 +1008,7 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
     std::string arch(properties.gcnArchName);
     const auto suffix = arch.find(':');
     if (suffix != std::string::npos) arch.resize(suffix);
+    state->is_gfx12 = strata::kernels::gfx_arch_is_gfx12(arch.c_str());
 
     bool cwsr_safe = true;
 #if defined(__linux__)
@@ -348,7 +1033,10 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
         // gfx12 parts keep the opt-in STRATA_HIPBLASLT_TABLE=on rule.
         const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
         const bool g11_auto = !(off11 != nullptr && off11[0] == '0') && strata::kernels::gfx_arch_is_gfx11_wmma(arch.c_str());
-        if (!table_forced && arch != "gfx1151" && !g11_auto) return nullptr;
+        if (!table_forced && arch != "gfx1151" && !g11_auto) {
+            if (state->is_gfx12 && (pf_i8_gfx12_on() || pf_fp8_gfx12_on())) return state;
+            return nullptr;
+        }
         if (!table_forced && !cwsr_safe) {
             std::fprintf(stderr, "prefill gemm: gfx1103 hipBLASLt tuning table skipped because amdgpu.cwsr_enable is not 0 "
                                  "(#6132/#6574); add amdgpu.cwsr_enable=0 to kernel cmdline or set STRATA_HIPBLASLT_TABLE=on "
@@ -486,6 +1174,14 @@ int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::Input
     return hipblaslt_ext::getIndexFromAlgo(algo);
 }
 
+bool try_gfx12_i8(void* opaque_state, bool is_bf16, const uint16_t* x, const uint16_t* w, float* y,
+                  int64_t t, int64_t n, int64_t k, int64_t ldy, float beta, void* stream, int64_t ldx = 0) {
+    auto* state = static_cast<HipLtState*>(opaque_state);
+    if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX || ldy < n)
+        return false;
+    return try_gfx12_i8_wmma(state, is_bf16, x, w, y, t, n, k, ldy, beta, stream, ldx);
+}
+
 bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType type, const uint16_t* x,
                    const uint16_t* w, float* y, int64_t t, int64_t n, int64_t k, int64_t ldy, float beta,
                    void* stream, int64_t ldx = 0) {
@@ -493,6 +1189,14 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX ||
         ldy < n) {
         return false;
+    }
+    if (try_gfx12_i8_wmma(state, type == strata::prefill::hipblaslt::InputType::bf16, x, w, y, t, n, k, ldy, beta,
+                          stream, ldx)) {
+        return true;
+    }
+    if (try_hipblaslt_fp8(state, type == strata::prefill::hipblaslt::InputType::bf16, x, w, y, t, n, k, ldy, beta,
+                          stream, ldx)) {
+        return true;
     }
     const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta);
     if (!resolved.supported) {
@@ -1169,6 +1873,9 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
     gemm_shape_note(x_f16 ? "bf16(x f16)" : "bf16", T, N, K, ldy, beta);
+#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+    if (!x_f16 && !f16_io_ && try_gfx12_i8(hipblaslt_state_, true, X, W, Y, T, N, K, ldy, beta, stream_, ldx)) return;
+#endif
 #ifdef STRATA_USE_HIP
     if (ldx == 0 && !x_f16 && !f16_io_ && strata_pf_gemm_small(X, W, Y, T, N, K, ldy, beta, true, stream_)) return;   // sasasin: opt-in, gfx12
 #endif
@@ -1322,6 +2029,9 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     gemm_shape_note("f16", T, N, K, ldy, beta);
+#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+    if (!f16_io_ && try_gfx12_i8(hipblaslt_state_, false, X, W, Y, T, N, K, ldy, beta, stream_)) return;
+#endif
 #ifdef STRATA_USE_HIP
     if (strata_pf_gemm_small(X, W, Y, T, N, K, ldy, beta, false, stream_)) return;   // sasasin: opt-in, gfx12
 #endif

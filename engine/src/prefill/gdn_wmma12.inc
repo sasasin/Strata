@@ -160,20 +160,22 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_w12_prep_kernel(const float* 
     }
 }
 
-// gw_load / gw_touch for the FP16 h (a thread's 8 channels of k, q, v are one 16-byte load each)
-__device__ __forceinline__ void gw12_load16(GwChunk& in, const _Float16* __restrict__ hh, const float* __restrict__ gate,
+// gw_load / gw_touch for the FP16 h: keep k, q directly as gw_h8 (no FP16->FP32->FP16 round-trip, -8 VGPRs)
+struct GwChunk16 {
+    unsigned tp;
+    gw_h8 k, q;
+    gw_f4 v0, v1;
+    float g, b;
+};
+__device__ __forceinline__ void gw12_load16(GwChunk16& in, const _Float16* __restrict__ hh, const float* __restrict__ gate,
                                             const float* __restrict__ beta, const unsigned* __restrict__ tp, int64_t t0, int64_t T,
                                             int vh, int qh) {
     const int t = threadIdx.x >> 4, r = (threadIdx.x & 15) * 8;
     const _Float16* ht = hh + std::min<int64_t>(t0 + t, T - 1) * C;
     in.tp = tp[((t0 / GW_CK) * HV + vh) * (GW_CK * GW_CK) + threadIdx.x];
-    const gw_h8 k = *reinterpret_cast<const gw_h8*>(ht + HK * S + qh * S + r);
-    const gw_h8 q = *reinterpret_cast<const gw_h8*>(ht + qh * S + r);
+    in.k = *reinterpret_cast<const gw_h8*>(ht + HK * S + qh * S + r);
+    in.q = *reinterpret_cast<const gw_h8*>(ht + qh * S + r);
     const gw_h8 v = *reinterpret_cast<const gw_h8*>(ht + 2 * HK * S + vh * S + r);
-    in.k0 = gw_f4{(float) k[0], (float) k[1], (float) k[2], (float) k[3]};
-    in.k1 = gw_f4{(float) k[4], (float) k[5], (float) k[6], (float) k[7]};
-    in.q0 = gw_f4{(float) q[0], (float) q[1], (float) q[2], (float) q[3]};
-    in.q1 = gw_f4{(float) q[4], (float) q[5], (float) q[6], (float) q[7]};
     in.v0 = gw_f4{(float) v[0], (float) v[1], (float) v[2], (float) v[3]};
     in.v1 = gw_f4{(float) v[4], (float) v[5], (float) v[6], (float) v[7]};
     if (threadIdx.x < GW_CK) {
@@ -216,8 +218,9 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_w12_scan_kernel(float* __restr
         for (int v = 0; v < 8; ++v) s[j][v] = state[(size_t) (16 * j + 8 * hi + v) * rs + (size_t) vh * S + col];
     if (threadIdx.x < S) sgam[threadIdx.x] = gamma[threadIdx.x];
     const float out_scale = rsqrtf((float) S);
-    GwChunk cur;
-    if (H16) gw12_load16(cur, hh, gate, beta, tp, 0, T, vh, qh); else gw_load(cur, hf, gate, beta, tp, 0, T, vh, qh);
+    using ChunkT = typename std::conditional<H16, GwChunk16, GwChunk>::type;
+    ChunkT cur;
+    if constexpr (H16) gw12_load16(cur, hh, gate, beta, tp, 0, T, vh, qh); else gw_load(cur, hf, gate, beta, tp, 0, T, vh, qh);
     unsigned touched = 0;
     gw_f4 z0 = {}, z1 = {};
     auto store_rows = [&](int64_t c0) {
@@ -231,11 +234,18 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_w12_scan_kernel(float* __restr
     for (int64_t t0 = 0; t0 < T; t0 += GW_CK) {
         {   // stage this chunk
             gw_h8 kh, qq;
+            if constexpr (H16) {
+                kh = cur.k;
+                qq = cur.q;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                kh[i] = (_Float16) (i < 4 ? cur.k0[i] : cur.k1[i - 4]);
-                qq[i] = (_Float16) (i < 4 ? cur.q0[i] : cur.q1[i - 4]);
-                skt[(sr + i) * GW_CK + st] = kh[i];
+                for (int i = 0; i < 8; ++i) skt[(sr + i) * GW_CK + st] = kh[i];
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    kh[i] = (_Float16) (i < 4 ? cur.k0[i] : cur.k1[i - 4]);
+                    qq[i] = (_Float16) (i < 4 ? cur.q0[i] : cur.q1[i - 4]);
+                    skt[(sr + i) * GW_CK + st] = kh[i];
+                }
             }
             *reinterpret_cast<uint4*>(&sk[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kh);
             *reinterpret_cast<uint4*>(&sq[st * GW_KP + sr]) = __builtin_bit_cast(uint4, qq);
@@ -255,7 +265,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_w12_scan_kernel(float* __restr
             }
         }
         if (t0 + GW_CK < T) {
-            if (H16) gw12_load16(cur, hh, gate, beta, tp, t0 + GW_CK, T, vh, qh);
+            if constexpr (H16) gw12_load16(cur, hh, gate, beta, tp, t0 + GW_CK, T, vh, qh);
             else gw_load(cur, hf, gate, beta, tp, t0 + GW_CK, T, vh, qh);
         }
         const unsigned touch_now = H16 ? gw12_touch16(hh, z, t0 + GW_AHEAD * GW_CK, T, vh, qh)
@@ -276,16 +286,18 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_w12_scan_kernel(float* __restr
             x = gw_mma12(gw_ld8(sk + c * GW_KP + 16 * j + 8 * hi), b, x);
             qs = gw_mma12(gw_ld8(sq + c * GW_KP + 16 * j + 8 * hi), b, qs);
         }
+        float eg_v[8];
         gw_f8 y;
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int t = 8 * hi + v;
-            y[v] = sb[t] * (sv[t * S + col] - __expf(sg[t]) * x[v]);
+            eg_v[v] = __expf(sg[t]);
+            y[v] = sb[t] * (sv[t * S + col] - eg_v[v] * x[v]);
         }
         const gw_f8 d = gw_mma12(gw_ld8(st_ + c * GW_CK + 8 * hi), gw_acc_to_b12(y), gw_f8{});
         gw_f8 o;
 #pragma unroll
-        for (int v = 0; v < 8; ++v) o[v] = __expf(sg[8 * hi + v]) * qs[v];
+        for (int v = 0; v < 8; ++v) o[v] = eg_v[v] * qs[v];
         o = gw_mma12(gw_ld8(sp_ + c * GW_CK + 8 * hi), gw_acc_to_b12(d), o);
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
