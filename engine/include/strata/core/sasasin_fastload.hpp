@@ -23,6 +23,7 @@
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -42,6 +43,17 @@ inline bool sasasin_fastload_on() {
 inline bool fastload_thp() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SASASIN_FASTLOAD_THP");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+/// Phased VRAM-first startup + background RAM complement fill (STRATA_SASASIN_BG_COMPLEMENT, default 1 with FASTLOAD;
+/// 0 keeps the synchronous full one-pass read before READY).
+inline bool fastload_bg_complement_on() {
+    static const bool on = [] {
+        if (!sasasin_fastload_on()) return false;
+        const char* v = std::getenv("STRATA_SASASIN_BG_COMPLEMENT");
         return v == nullptr || v[0] != '0';
     }();
     return on;
@@ -107,13 +119,28 @@ inline int fastload_threads() {
 }
 
 #if defined(__linux__)
+/// Unpin the current worker thread off CPU 0 (the main thread pins itself to CPU 0 via --host-core first, so threads
+/// spawned later inherit {0} unless reset).  `avoid_zero` keeps CPU 0 free; `aux_only` restricts to the upper half
+/// of logical CPUs (e.g. SMT siblings 12..23) so background Phase 2 I/O never preempts CPU 0 or pool workers 1..11.
+inline void fastload_unpin_thread(bool avoid_zero = false, bool aux_only = false) {
+    const long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n <= 1) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    const long cap = std::min<long>(n, CPU_SETSIZE);
+    const long lo = (aux_only && cap >= 8) ? (cap / 2) : (avoid_zero ? 1 : 0);
+    for (long c = lo; c < cap; ++c) CPU_SET((int) c, &set);
+    (void) sched_setaffinity(0, sizeof(set), &set);
+}
+
 /// Anonymous memory for `bytes`, transparent huge pages asked for, every page taken in parallel.  nullptr on failure.
 /// Free with munmap(p, bytes) (after cudaHostUnregister when registered).
-inline uint8_t* fastload_anon(uint64_t bytes) {
+inline uint8_t* fastload_anon(uint64_t bytes, int max_threads = 0) {
     void* m = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return nullptr;
     if (fastload_thp()) (void) madvise(m, (size_t) bytes, MADV_HUGEPAGE);
-    touch_pages_parallel((uint8_t*) m, 0, bytes, fastload_threads());
+    const int nt = max_threads > 0 ? max_threads : fastload_threads();
+    touch_pages_parallel((uint8_t*) m, 0, bytes, nt);
     return (uint8_t*) m;
 }
 
@@ -134,6 +161,47 @@ inline uint64_t fastload_drop_dense_cache() {
     }
     const uint64_t after = meminfo_bytes("Cached");
     return before > after ? before - after : 0;
+}
+
+/// Parallel background pre-allocation of the QSA streaming KV host slab (12 layers x ~1.03 GiB = ~12.4 GiB):
+/// faults and zeroes the contiguous THP mapping while dense weights load, then `layer.cpp` registers the whole slab
+/// with a single `cudaHostRegister` call and hands each QSA layer its 2 MiB-aligned slice.
+struct FastloadKvPrealloc {
+    std::mutex mu;
+    std::thread thr;
+    uint8_t* slab = nullptr;
+    uint64_t total_bytes = 0;
+    uint64_t stride = 0;
+    uint64_t layer_bytes = 0;
+    int count = 0;
+    int next = 0;
+    bool registered = false;
+    bool failed = false;
+    ~FastloadKvPrealloc() {
+        if (thr.joinable()) thr.join();
+    }
+};
+inline FastloadKvPrealloc& fastload_kv_prealloc() { static FastloadKvPrealloc s; return s; }
+
+inline void fastload_kv_prealloc_start(int n_layers, uint64_t layer_bytes) {
+    if (!sasasin_fastload_on() || n_layers <= 0 || layer_bytes == 0) return;
+    if (const char* v = std::getenv("STRATA_SASASIN_KV_PREALLOC"); v != nullptr && v[0] == '0') return;
+    auto& kv = fastload_kv_prealloc();
+    std::lock_guard<std::mutex> lk(kv.mu);
+    if (kv.thr.joinable() || kv.slab != nullptr || kv.failed) return;
+    constexpr uint64_t kAlign = 2ull << 20;
+    const uint64_t stride = (layer_bytes + kAlign - 1) / kAlign * kAlign;
+    const uint64_t total = stride * (uint64_t) n_layers;
+    kv.stride = stride;
+    kv.layer_bytes = layer_bytes;
+    kv.count = n_layers;
+    kv.total_bytes = total;
+    kv.thr = std::thread([&kv, total] {
+        // 4 threads: overlaps cleanly with dense loading + prefetch without saturating mmap_lock
+        uint8_t* m = fastload_anon(total, 4);
+        if (m == nullptr) kv.failed = true;
+        else kv.slab = m;
+    });
 }
 #endif
 

@@ -825,7 +825,13 @@ public:
     uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
-    bool complement_ready() const { return complement_ready_; }
+    bool complement_ready() const { return complement_ready_.load(std::memory_order_acquire); }
+    bool complement_bg_active() const { return complement_bg_active_.load(std::memory_order_acquire); }
+    bool complement_planned() const { return complement_ready() || complement_bg_active(); }
+    void set_bg_paused(bool paused);
+    void set_bg_in_request(bool in_req);
+    void release_bg_after_ready();
+    void wait_complement_ready();
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
@@ -1322,7 +1328,21 @@ private:
     bool complement_registered_ = false;      ///< the arena is ordinary memory registered with cudaHostRegister (not cudaHostAlloc)
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
-    bool complement_ready_ = false;
+    std::atomic<bool> complement_ready_{false};
+    static constexpr size_t kMaxBgLayers = 256;
+    std::atomic<bool> complement_bg_active_{false};
+    std::atomic<bool> complement_bg_stop_{false};
+    std::atomic<bool> complement_bg_pause_{false};
+    std::atomic<bool> complement_bg_in_req_{false};
+    std::atomic<bool> complement_bg_urgent_{false};
+    std::array<std::atomic<bool>, kMaxBgLayers> complement_layer_ready_{};
+    std::thread complement_bg_thread_;
+    mutable std::mutex complement_bg_mu_;
+    std::condition_variable complement_bg_cv_;
+    bool complement_avail_() const {
+        return complement_ready_.load(std::memory_order_acquire) || complement_bg_active_.load(std::memory_order_acquire);
+    }
+    void bg_stop_join();
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region

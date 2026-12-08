@@ -956,7 +956,22 @@ class StrataEngine:
             print(f"[strata] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
-        oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
+        # sasasin FASTLOAD: when plenty of RAM is available (>= 36 GiB), skip make_room's proactive page-cache drop
+        # (saves ~0.55 s and keeps dense/MTP warm across restarts; fastload_drop_dense_cache still drops under RAM pressure)
+        _skip_room = False
+        _env_check = env if env is not None else os.environ
+        if _env_check.get("STRATA_OOMD_ROOM") is None and _env_check.get("STRATA_SASASIN_FASTLOAD") != "0":
+            try:
+                with open("/proc/meminfo", encoding="utf-8") as _mf:
+                    for _ln in _mf:
+                        if _ln.startswith("MemAvailable:"):
+                            if int(_ln.split()[1]) >= 36 * 1024 * 1024:
+                                _skip_room = True
+                            break
+            except OSError:
+                pass
+        if not _skip_room:
+            oomd_pacer.make_room(args)                   # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
         try:
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,

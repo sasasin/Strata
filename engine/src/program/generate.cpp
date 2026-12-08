@@ -6687,6 +6687,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     mem_mark("the CUDA context and the weight arena");
+    // sasasin FASTLOAD: pre-fault the 12.4 GiB streamed QSA KV host slab in parallel on a background thread while the
+    // dense weights load (layer.cpp registers the whole slab once in session_init).
+    if (!multi_gpu && split_devs.empty() && o.kv_resident > 0)
+        strata::core::qsa_prealloc_kv_host(g, o.max_context);
     auto load_t0 = std::chrono::steady_clock::now();
     auto load_s = [&] {
         const auto t = std::chrono::steady_clock::now();
@@ -6719,6 +6723,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
     }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    // sasasin FASTLOAD: start warming hipBLASLt + checking the HC read right after dense loading (overlaps with
+    // session_init, MTP, Q6_K head, and FileExpertSource::open -> 0.0 s wait at g_warm_thr.join()).
+    if (strata::core::sasasin_fastload_on() && !g_warm_thr.joinable()) {
+        const int wdev = primary_device;
+        g_warm_thr = std::thread([wdev] {
+            if (cudaSetDevice(wdev) == cudaSuccess) {
+                strata::prefill::warm_gemm_libraries(wdev);
+                strata::kernels::fused_gr_check();
+            } else {
+                (void) cudaGetLastError();
+            }
+        });
+    }
+#endif
     // ---- THE LAYER SPLIT'S SPILL WALK, STEP 1: THE TRIM.  CUDA0 holds the whole dense set now; every later card is about to load a copy of it (3.5 GiB for IQ3_S), which on a
     // card that is short (two 8 GB cards: 6 of 6 starts failed in 0.2.10) is what leaves its expert cache and its prompt path no room.  A card that cannot afford the copy
     // beside its session, its head, its drafter and a working cache loads only the dense weights of its own layers instead (--trim-stage-weights, bit-exact in itself:
@@ -9403,7 +9422,7 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
         if (named) strata::prefill::warm_gemm_libraries(dev);
 #else
-        if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+        if (named && !g_warm_thr.joinable()) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
 #endif
         // (RDNA4's matrix-core prompt attention is the default since 148-amd: the engine says so once, at its first prompt;
         // STRATA_HIP_WMMA=0 turns it off.)
@@ -12650,8 +12669,8 @@ int main(int argc, char** argv) {
         host.ssd_gbps = drive_read_gbps(o.native_preset.empty() ? o.pack : o.native_preset, why);   // where the experts live
         if (const char* e = std::getenv("STRATA_PREFILL_PLAN_TOKS"); e != nullptr && std::atof(e) > 0.0)
             host.compute_tok_s = std::atof(e);
-        const uint64_t ram_copy = src.complement_ready() ? src.resident_bytes() : 0;
-        const int64_t kept_slots = src.complement_ready() ? src.resident_lent_slots() : 0;
+        const uint64_t ram_copy = src.complement_planned() ? src.resident_bytes() : 0;
+        const int64_t kept_slots = src.complement_planned() ? src.resident_lent_slots() : 0;
         const uint64_t slot_avg = cache_slots > 0 ? gpu_cache_bytes / (uint64_t) cache_slots : 0;
         const uint64_t kept_bytes = (uint64_t) std::max<int64_t>(0, kept_slots) * slot_avg;   // the copy's lend region
         pp::Tier tier;
@@ -13499,7 +13518,7 @@ int main(int argc, char** argv) {
 #endif
     }
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
-    if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
+    if (o.adapt_async && !src.complement_planned() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
     // it exists NTFS serves the unbuffered reads one at a time (drop_mapping).  STRATA_KEEP_MAPPING=1 keeps it (A/B).
     if (srcp == &src && src.unbuffered() && !src.is_unmapped() && std::getenv("STRATA_KEEP_MAPPING") == nullptr) {
@@ -13922,7 +13941,7 @@ int main(int argc, char** argv) {
                     // the largest loan any request takes at it; otherwise those experts would be read from the model file on
                     // every chunk (#669).  The arena holds every expert: no region, nothing to hold.
                     if (c_new != chunk &&
-                        !fo::region_holds(part_slots(pf_parts[0], c_new), src.complement_ready() ? src.resident_lent_slots() : -1))
+                        !fo::region_holds(part_slots(pf_parts[0], c_new), src.complement_planned() ? src.resident_lent_slots() : -1))
                         c_new = chunk;
                     const int64_t cap1 = strata::prefill::Prefill::ring_cap_for(small1);
                     const int64_t ring1 = small1 >= c_new ? 0 : ring_room(c_new, nullptr, cap1);
@@ -16744,6 +16763,9 @@ int main(int argc, char** argv) {
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
+            // sasasin FASTLOAD: do not evict VRAM experts before Phase 2 finishes populating the RAM complement,
+            // otherwise evicted experts would have no RAM copy and fall back to SSD reads during prefill.
+            if (srcp == &src && src.complement_bg_active()) return true;
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
@@ -17785,15 +17807,25 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> wtok((size_t) o.spec, 1), wout((size_t) o.spec + 1, 0);
                 std::string werr, wlist;
                 bool wok = true;
-                for (int t = 1; t <= o.spec && wok; ++t) {
+                const int warm_max = [&] {
+                    if (!strata::core::sasasin_fastload_on()) return o.spec;
+                    if (const char* v = std::getenv("STRATA_SASASIN_WARM_MAX_T"); v != nullptr && std::atoi(v) > 0)
+                        return std::min(o.spec, std::atoi(v));
+                    return o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+                }();
+                const bool warm_run = !strata::core::sasasin_fastload_on() ||
+                                      (std::getenv("STRATA_SASASIN_WARM_RUN") != nullptr && std::getenv("STRATA_SASASIN_WARM_RUN")[0] == '1');
+                for (int t = 1; t <= warm_max && wok; ++t) {
                     if (!lookup_size_mask(o).has(t)) continue;
                     bool no_vram = false;
-                    if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
                     const Clock::time_point t0 = Clock::now();
-                    drive.d.layers = 0;
-                    drive.d.experts = 0;
-                    drive.d.failed = false;
-                    wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                    if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
+                    if (warm_run) {
+                        drive.d.layers = 0;
+                        drive.d.experts = 0;
+                        drive.d.failed = false;
+                        wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                    }
                     char wb[48];
                     std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -17807,7 +17839,7 @@ int main(int argc, char** argv) {
                     // #6487: log the failing warm-up window error before resetting the session; calling session_zero()
                     // over a sticky CUDA error tripped kv_stream: reset and masked the real failure.
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : werr);
-                } else {
+                } else if (warm_run) {
                     strata::core::session_zero(ss, g, nullptr, main_cs);
                     cudaStreamSynchronize(main_stream);
 #ifdef STRATA_WITH_LOOP
@@ -17824,6 +17856,8 @@ int main(int argc, char** argv) {
         std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,
                     o.batch == 0 && o.pipeline_windows <= 0 ? " thinktemp" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
+        // sasasin FASTLOAD: release Phase 2 background RAM complement fill now that graph capture & READY are done
+        if (srcp == &src && src.complement_bg_active()) src.release_bg_after_ready();
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
@@ -20636,6 +20670,22 @@ int main(int argc, char** argv) {
             }
             char* endp = bgen_rewritten ? bgen_tail : nullptr;
             const long long max_new = bgen_rewritten ? 1LL : std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
+            struct BgReqGuard {
+                strata::core::FileExpertSource* s = nullptr;
+                bool pause_io = false;
+                BgReqGuard(strata::core::FileExpertSource* p, bool pause) : s(p), pause_io(pause) {
+                    if (s) {
+                        s->set_bg_in_request(true);
+                        if (pause_io) s->set_bg_paused(true);
+                    }
+                }
+                ~BgReqGuard() {
+                    if (s) {
+                        if (pause_io) s->set_bg_paused(false);
+                        s->set_bg_in_request(false);
+                    }
+                }
+            } bg_req_guard(srcp == &src ? &src : nullptr, max_new <= 2);
             // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
             // only).  Absent keys keep today's behavior: greedy, no penalties.
@@ -22870,6 +22920,8 @@ int main(int argc, char** argv) {
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
                                                 think_before(q));
 #endif
+                        if (srcp == &src && src.complement_bg_active() && (r - q) > 256)
+                            src.wait_complement_ready();
                         run_ok = sp.run(ids.data() + q, r - q, q, e);
                     }
                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
@@ -26326,6 +26378,8 @@ int main(int argc, char** argv) {
             kvg_start(xcache.slots());
             if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
         }
+        if (srcp == &src && src.complement_bg_active() && n_batched > 256)
+            src.wait_complement_ready();
         const Clock::time_point tp0 = Clock::now();
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
