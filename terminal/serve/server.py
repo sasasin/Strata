@@ -10213,7 +10213,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 vision_thread.start()
             else:
                 try:
-                    vision = Vision(vcfg, log=vlog, env=vision_env(cfg, env), lazy=lazy)
+                    vision = Vision(vcfg, log=vlog,
+                                    env=vision_env(cfg, env), lazy=lazy)
                 except (RuntimeError, OSError) as e:         # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
                     cfg = text_only_after_reader_failure(cfg, e)
                     vision = None
