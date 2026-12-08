@@ -6,6 +6,7 @@
 #include "strata/kernels/window_limits.hpp"
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
@@ -1168,6 +1169,87 @@ static bool bf16_tc_enabled() {
 #endif
 }
 
+// sasasin-rdna4: zero-LDS, zero-barrier wave32 dwordx4 BF16 GEMV for gfx12 (Router 512x2560, GDN ab 48x2560, QSA idx, PLE).
+// 2 waves (2 rows) per 64-thread block, 32 lanes x 16 B (uint4 = 8 BF16) = 512 B coalesced per load, exact FP32 dot product.
+#if defined(__HIPCC__)
+static bool bf16_gfx12_w32_on() {
+    static const bool env = [] {
+        const char* v = std::getenv("STRATA_BF16_GFX12_W32");
+        return v != nullptr && v[0] == '1';
+    }();
+    return env;
+}
+
+template <int NT, bool HAS_AUX>
+__global__ void __launch_bounds__(64) bf16_gfx12_wave32_kernel(
+    const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w, float* __restrict__ y, int64_t ldy,
+    int n_in, int n_out, const uint16_t* __restrict__ w_aux, float* __restrict__ y_aux, int64_t ldy_aux) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int) blockIdx.x * 2 + warp;
+    const int total = HAS_AUX ? (n_out + 1) : n_out;
+    if (row >= total) return;
+    const bool is_aux = HAS_AUX && (row == n_out);
+    const uint4* w4 = reinterpret_cast<const uint4*>(is_aux ? w_aux : (w + (size_t) row * (size_t) n_in));
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+    const int steps = n_in >> 8;   // 256 BF16 elements (512 B) per step across 32 lanes
+#pragma unroll 2
+    for (int s = 0; s < steps; ++s) {
+        const uint4 wv = w4[s * 32 + lane];
+        const float w0 = f32_from_bf16((uint16_t) wv.x), w1 = f32_from_bf16((uint16_t) (wv.x >> 16));
+        const float w2 = f32_from_bf16((uint16_t) wv.y), w3 = f32_from_bf16((uint16_t) (wv.y >> 16));
+        const float w4f = f32_from_bf16((uint16_t) wv.z), w5 = f32_from_bf16((uint16_t) (wv.z >> 16));
+        const float w6 = f32_from_bf16((uint16_t) wv.w), w7 = f32_from_bf16((uint16_t) (wv.w >> 16));
+        const int xoff = s * 256 + lane * 8;
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float4* xp = reinterpret_cast<const float4*>(x + (size_t) k * (size_t) ldx + xoff);
+            const float4 xa = xp[0], xb = xp[1];
+            acc[k] = fmaf(w0, xa.x, acc[k]); acc[k] = fmaf(w1, xa.y, acc[k]);
+            acc[k] = fmaf(w2, xa.z, acc[k]); acc[k] = fmaf(w3, xa.w, acc[k]);
+            acc[k] = fmaf(w4f, xb.x, acc[k]); acc[k] = fmaf(w5, xb.y, acc[k]);
+            acc[k] = fmaf(w6, xb.z, acc[k]); acc[k] = fmaf(w7, xb.w, acc[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        const float sum = mmvf_warp_sum(acc[k]);
+        if (lane == 0) {
+            if (is_aux) y_aux[(size_t) k * (size_t) ldy_aux] = sum;
+            else y[(size_t) k * (size_t) ldy + row] = sum;
+        }
+    }
+}
+
+template <bool HAS_AUX>
+static bool bf16_gfx12_wave32_try(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                  int64_t n_in, int64_t n_out, int n_tok,
+                                  const uint16_t* w_aux, float* y_aux, int64_t ldy_aux, cudaStream_t st) {
+    if (!bf16_gfx12_w32_on() || n_tok < 1 || n_tok > 8 || n_in < 256 || (n_in & 255) != 0 || (ldx & 3) != 0 ||
+        n_out < 32 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w) & 15u) != 0 ||
+        (HAS_AUX && (reinterpret_cast<uintptr_t>(w_aux) & 15u) != 0))
+        return false;
+    const unsigned grid = (unsigned) ((n_out + (HAS_AUX ? 1 : 0) + 1) / 2);
+    const int ni = (int) n_in, no = (int) n_out;
+    switch (n_tok) {
+        case 1: bf16_gfx12_wave32_kernel<1, HAS_AUX><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, ni, no, w_aux, y_aux, ldy_aux); break;
+        case 2: bf16_gfx12_wave32_kernel<2, HAS_AUX><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, ni, no, w_aux, y_aux, ldy_aux); break;
+        case 3: bf16_gfx12_wave32_kernel<3, HAS_AUX><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, ni, no, w_aux, y_aux, ldy_aux); break;
+        case 4: bf16_gfx12_wave32_kernel<4, HAS_AUX><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, ni, no, w_aux, y_aux, ldy_aux); break;
+        case 5: bf16_gfx12_wave32_kernel<5, HAS_AUX><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, ni, no, w_aux, y_aux, ldy_aux); break;
+        case 6: bf16_gfx12_wave32_kernel<6, HAS_AUX><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, ni, no, w_aux, y_aux, ldy_aux); break;
+        case 7: bf16_gfx12_wave32_kernel<7, HAS_AUX><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, ni, no, w_aux, y_aux, ldy_aux); break;
+        default: bf16_gfx12_wave32_kernel<8, HAS_AUX><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, ni, no, w_aux, y_aux, ldy_aux); break;
+    }
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gfx12_wave32 launch: ") + cudaGetErrorString(result));
+    return true;
+}
+#endif
+
 // sasasin-rdna4: bf16_gemv_fp32_mmvf_multi of w (n_out rows) plus one more block for row 0 of w_aux into y_aux[k * ldy_aux],
 // where both calls would take bf16_f32_mmvf_multi_kernel<N, n_tok, true> (no STRATA_MMVF_ROWS, 2..6 tokens): each output is
 // computed by the same code as in its own launch, so bitwise the two launches.  false: nothing launched.
@@ -1179,6 +1261,9 @@ bool bf16_gemv_fp32_mmvf_multi_aux1(const float* x, int64_t ldx, const uint16_t*
         n_in > std::numeric_limits<int>::max() || n_out >= std::numeric_limits<int>::max())
         return false;
     const cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIPCC__)
+    if (bf16_gfx12_wave32_try<true>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux, st)) return true;
+#endif
     const int ni = (int) n_in, no = (int) n_out;
 #define STRATA_MMVF_A(N) case N: \
     switch (n_tok) { \
@@ -1277,6 +1362,9 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         return;
     }
     const cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIPCC__)
+    if (bf16_gfx12_wave32_try<false>(x, ldx, w, y, ldy, n_in, n_out, n_tok, nullptr, nullptr, 0, st)) return;
+#endif
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     if (rows && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)
         const int ni = (int) n_in, no = (int) n_out;
@@ -1346,6 +1434,9 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIPCC__)
+    if (bf16_gfx12_wave32_try<false>(x, n_in, w, y, n_out, n_in, n_out, 1, nullptr, nullptr, 0, st)) return;
+#endif
 #define STRATA_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
     switch (mmvf_block_size(n_in)) {
