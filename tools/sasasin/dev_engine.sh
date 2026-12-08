@@ -11,7 +11,7 @@
 set -eu -o pipefail
 STAGE=$(cd "$1" && pwd); VER=$2; USE=${3:-}
 ROOT=${STRATA_COMPONENTS_DIR:-$HOME/.local/share/strata/components}/engine
-DAILY=${DAILY:-$ROOT/0.1.77.20261208192817-linux-x86_64-hip-local}   # where the picture readers come from when the stage has none
+DAILY=${DAILY:-$ROOT/0.1.77.20261208201814-linux-x86_64-hip-local}   # where the picture readers come from when the stage has none
 DST=$ROOT/$VER-linux-x86_64-hip-local
 rm -rf "$DST"; mkdir -p "$DST"
 cp "$STAGE/strata" "$STAGE/BUILD.json" "$DST/"
