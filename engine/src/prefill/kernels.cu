@@ -3560,7 +3560,7 @@ __global__ void __launch_bounds__(512) gr_upmix12_kernel(const uint16_t* __restr
             s = fmaf(x, sigm(acc[c][i]), s);
         }
         s /= (float) HC;
-        mixed[t * N + d] = s;
+        if (mixed) mixed[t * N + d] = s;   // nullptr when no reader needs the FP32 copy (upstream's mixed_out)
         if (mixed16) mixed16[t * N + d] = act16(s);
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
