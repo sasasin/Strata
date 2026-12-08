@@ -6984,7 +6984,9 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     if (e0 >= e1) return;
     if constexpr (SKIP_HOT) { if (e1 - e0 > 8) return; }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    if constexpr (TG == 16) {
+    // sasasin: no staging without the LDS table (NOSTAGE: sgrid has 1 entry; staging it overwrote the next shared arrays)
+    if constexpr (!kHasGrid) {
+    } else if constexpr (TG == 16) {
         stage_iq2_split<256>(sgrid, iq2xxs_grid, tid, 256);
     } else if constexpr (TG == 17) {
         stage_iq2_split<512>(sgrid, iq2xs_grid, tid, 256);
