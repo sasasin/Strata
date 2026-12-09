@@ -118,6 +118,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     // sasasin-rdna4 (2026-12-09, Priority B2): bit-exact async KV prefix staging on dedicated copy stream
     // (overlaps 65-82 ms at 163K-199K / ~200 ms at 512K with 3 GDN layers -> 0 ms kv stage wait).
     t.push_back({"STRATA_KV_PREFETCH", "1"});
+    // sasasin-rdna4 (2026-12-10, Priority C): bit-exact coalesced 16-byte Q6_K/Q4_K/Q5_K/IQ4_XS dequantization
+    // (cuts Q6_K dense weight dequant from 34.5 ms -> ~6 ms on R9700 18K prefill, zero KL change).
+    t.push_back({"STRATA_DEQUANT_WIDE", "1"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {
@@ -148,7 +151,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(
     for (const char* k : {"STRATA_HC_UPMIX", "STRATA_HC_INJFUSE", "STRATA_PF_I8_GFX12",
                           "STRATA_GFX12_CHUNK_20K", "STRATA_VERIFY_DEVICE_HITS",
                           "STRATA_PF_HC_REGION", "STRATA_EMB_REUSE_ACCOUNT", "STRATA_PF_OWN_REGION",
-                          "STRATA_HC_Q8_SOA_V2"})
+                          "STRATA_HC_Q8_SOA_V2", "STRATA_PF_I8_XCACHE"})
         t.push_back({k, "1"});
     t.push_back({"STRATA_PF_F16", "2"});
     t.push_back({"STRATA_PF_DM16", "2"});
