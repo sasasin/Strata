@@ -80,6 +80,8 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream);
+/// DMTP T1 residual injection: dst[i] += src[i] for i in 0..N-1.
+void df2_add_row(float* dst, const float* src, int N, void* stream);
 /// df2_conv without residual, then quantized.
 void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream);
 /// silu(gate) * up of `rows` rows of I, quantized.

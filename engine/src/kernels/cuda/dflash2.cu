@@ -2274,6 +2274,11 @@ __global__ void select_walk_kernel(const float* pair_sc_, const int32_t* tok_, i
     pdl_trigger();
 }
 
+__global__ void add_row_kernel(float* __restrict__ dst, const float* __restrict__ src, int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) dst[i] += src[i];
+}
+
 __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
@@ -2750,6 +2755,11 @@ void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void*
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
     launch_pdl(rms_quant_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd);
     check("rms_quant");
+}
+
+void df2_add_row(float* dst, const float* src, int N, void* stream) {
+    add_row_kernel<<<(N + 255) / 256, 256, 0, (cudaStream_t) stream>>>(dst, src, N);
+    check("add_row");
 }
 
 void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream) {

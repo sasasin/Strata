@@ -140,6 +140,8 @@ public:
     /// a free waits for the device, whose windows wait for the main thread's doorbell service (#31).
     bool reserve_prefill(int64_t n, std::string& err);
     cudaStream_t stream() const { return cs_; }
+    /// DMTP: post-final-mixer hidden state (H floats on device) produced by the last 1-step draft (input to lm_head).
+    const float* last_head_hidden() const { return sample_; }
 
     /// Successful producer result, including a generated row that failed admission.
     /// budget is the actual producer max_steps; failure/entry resets both fields.
