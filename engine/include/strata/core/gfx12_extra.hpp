@@ -111,6 +111,10 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     t.push_back({"STRATA_PLE_COPY_STREAM", "1"});
     t.push_back({"STRATA_QSA_ROWS", "1"});
     t.push_back({"STRATA_ADAPT_LAG", "2"});
+    // sasasin-rdna4 (2026-12-09, Priority B1): bit-exact decode dispatch reduction (-86 dispatches/window):
+    // STRATA_QFUSE=1 (GDN norm + QSA gate fused Q8_1) and STRATA_FUSE_CONVAB=1 (1D 4-row-per-block conv+ab fusion).
+    t.push_back({"STRATA_QFUSE", "1"});
+    t.push_back({"STRATA_FUSE_CONVAB", "1"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {
@@ -140,7 +144,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(
     //   OPTIN=1 so OPTIN=0's auto-chunk RAM guard keeps chunk=16384 and KL=0.00000 against kl87_plain_a).
     for (const char* k : {"STRATA_HC_UPMIX", "STRATA_HC_INJFUSE", "STRATA_PF_I8_GFX12",
                           "STRATA_GFX12_CHUNK_20K", "STRATA_VERIFY_DEVICE_HITS",
-                          "STRATA_PF_HC_REGION", "STRATA_EMB_REUSE_ACCOUNT", "STRATA_PF_OWN_REGION"})
+                          "STRATA_PF_HC_REGION", "STRATA_EMB_REUSE_ACCOUNT", "STRATA_PF_OWN_REGION",
+                          "STRATA_HC_Q8_SOA_V2"})
         t.push_back({k, "1"});
     t.push_back({"STRATA_PF_F16", "2"});
     t.push_back({"STRATA_PF_DM16", "2"});

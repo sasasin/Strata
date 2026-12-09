@@ -243,21 +243,27 @@ __global__ void __launch_bounds__(64) gdn_ab_tiled8_kernel(const float* __restri
                           gate + (size_t) t0 * h_v, beta + (size_t) t0 * h_v, n, h_v, nt, fast);
 }
 
-// 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
-// projection and the layer input) and write different outputs, so they only share a node: blocks [0, conv) run the conv body,
-// the following blocks (token row 0 only) the a/b body, each exactly as its own kernel.
+// 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE 1D launch.
+// Blocks [0, ab_blocks) run 4 a/b rows per 128-thread block (4 warps, 0 idle threads) with gdn_ab_fast();
+// blocks [ab_blocks, ab_blocks + conv_blocks * T) run the conv + L2 body (0 empty no-op blocks).
+// Each half executes the exact same arithmetic as gdn_ab_multi and gdn_conv_l2_multi (bit-exact).
 template <int MAX_T, bool EXACT_T>
-__global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
-                                                        const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
-                                                        float eps, int t_begin, bool commit, const float* __restrict__ x,
+__global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, int ab_blocks, float* hist,
+                                                        const float* __restrict__ qkv, const float* __restrict__ w,
+                                                        float* __restrict__ h, int C, int qk_heads, float eps,
+                                                        int t_begin, bool commit, const float* __restrict__ x,
                                                         const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
                                                         const float* __restrict__ dt, const float* __restrict__ ssm_a,
-                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T) {
-    const int ab_blocks = (2 * h_v + 1) / 2;   // the a/b blocks first: their dot chain is the longer one, so it starts with the first wave
-    if ((int) blockIdx.x >= ab_blocks) {
-        gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
-    } else if (blockIdx.y == 0 && threadIdx.x < 64) {
-        gdn_ab_body<MAX_T, EXACT_T>((int) blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T);
+                                                        float* __restrict__ gate, float* __restrict__ beta, int n,
+                                                        int h_v, int T, int fast) {
+    const int b = (int) blockIdx.x;
+    if (b < ab_blocks) {
+        gdn_ab_body<MAX_T, EXACT_T>(b * 2, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
+    } else {
+        const int cb = b - ab_blocks;
+        const int by = cb / conv_blocks;
+        const int bx = cb - by * conv_blocks;
+        gdn_conv_l2_body(bx, by, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
     }
 }
 
@@ -1738,6 +1744,8 @@ void gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const flo
     check("gdn_conv_l2_groups");
 }
 
+static int gdn_ab_fast();
+
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
@@ -1752,18 +1760,19 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
         gdn_ab_multi(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, stream);
         return;
     }
-    const int conv_blocks = channels / S, ab_blocks = (2 * h_v + 1) / 2;
-    const dim3 grid((unsigned) (conv_blocks + ab_blocks), (unsigned) n_tok);
+    const int conv_blocks = channels / S, ab_blocks = (2 * h_v + 3) / 4;
+    const unsigned grid = (unsigned) (ab_blocks + conv_blocks * n_tok);
+    const int fast = gdn_ab_fast();
     cudaStream_t st = (cudaStream_t) stream;
     float* hist = const_cast<float*>(history);
     switch (n_tok) {
-        case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 3: gdn_conv_ab_kernel<3, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 4: gdn_conv_ab_kernel<4, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 5: gdn_conv_ab_kernel<5, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        case 6: gdn_conv_ab_kernel<6, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-        default: gdn_conv_ab_kernel<kVerifyNarrowT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+        case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, ab_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, ab_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 3: gdn_conv_ab_kernel<3, true><<<grid, S, 0, st>>>(conv_blocks, ab_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 4: gdn_conv_ab_kernel<4, true><<<grid, S, 0, st>>>(conv_blocks, ab_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 5: gdn_conv_ab_kernel<5, true><<<grid, S, 0, st>>>(conv_blocks, ab_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 6: gdn_conv_ab_kernel<6, true><<<grid, S, 0, st>>>(conv_blocks, ab_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        default: gdn_conv_ab_kernel<kVerifyNarrowT, false><<<grid, S, 0, st>>>(conv_blocks, ab_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
     }
     check("gdn_conv_ab_multi");
 }

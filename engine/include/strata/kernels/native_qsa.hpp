@@ -32,4 +32,10 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream);
 
+// Fused gate + Q8_1 quantization (STRATA_QFUSE=1): computes attn*sigmoid(gate),
+// writes the Q8_1 image to q8_1_out (bit-exact with native_quantize_q8_1), and
+// optionally writes FP32 output if output != nullptr. Requires head_dim % 32 == 0.
+void native_qsa_gate_apply_q8_1(const float* attn, const float* q_full, float* output,
+                                void* q8_1_out, int n_head, int head_dim, void* stream);
+
 } // namespace strata::kernels

@@ -3259,6 +3259,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                bool qsa_q_done = false;
+#if !defined(STRATA_GPU_METAL)
+                if (qb && g_qfuse() && (HD & 31) == 0) {
+#ifdef STRATA_WITH_LOOP
+                    float* const gate_fp32 = has_qsa_l ? (attn32_ + tb * NH * HD) : nullptr;
+#else
+                    float* const gate_fp32 = nullptr;
+#endif
+                    native_qsa_gate_apply_q8_1(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, gate_fp32, xq_,
+                                               (int) (n * NH), (int) HD, cs);
+                    qsa_q_done = true;
+                } else
+#endif
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
                 else
@@ -3270,7 +3283,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
                 }
                 stamp(l, 14, grp);
-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                if (!qsa_q_done) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                else il_ready = false;
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
