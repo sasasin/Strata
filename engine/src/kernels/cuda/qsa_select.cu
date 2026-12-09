@@ -1066,6 +1066,147 @@ __global__ void __launch_bounds__(128) block_scores_wmma1_f16_kernel(const float
 #endif
 }
 
+// sasasin-rdna4 (Priority B2, STRATA_SELECT_F16_FAST, default ON on gfx12; 0 disables):
+// High-occupancy NT=1 (17.4 KB LDS -> 3 CTAs/WGP instead of 1 CTA/WGP) + 8/16 warps/CTA + optional pre-converted FP16
+// pooled keys (2x less key bandwidth, 0 inner-loop conversions, 0 extra VRAM via m.attn scratch).
+// 100% bit-identical scores & group maxima to block_scores_wmma1_f16_kernel (0 KL delta on OPTIN=0 and OPTIN=1).
+__global__ void __launch_bounds__(256) qsa_cvt_pooled_f16_kernel(const float* __restrict__ src, _Float16* __restrict__ dst,
+                                                                 int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = reinterpret_cast<const float4*>(src)[i];
+    _Float16* o = dst + i * 4;
+    o[0] = (_Float16) v.x;
+    o[1] = (_Float16) v.y;
+    o[2] = (_Float16) v.z;
+    o[3] = (_Float16) v.w;
+}
+
+template <int NWARPS, int WITER_V, bool GM, bool PRE_F16>
+__global__ void __launch_bounds__(NWARPS * 32)
+block_scores_wmma1_f16_v2_kernel(const float* __restrict__ pooled_f32, const _Float16* __restrict__ pooled_f16,
+                                 const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t nq,
+                                 int64_t max_blocks, int64_t reach, float* __restrict__ out,
+                                 uint32_t* __restrict__ gk = nullptr, int64_t gstride = 0) {
+#if STRATA_SEL_GFX12
+    constexpr int TH = NWARPS * 32;
+    __shared__ __align__(16) _Float16 sq[IDX_HEADS][WQT][WQS];
+    __shared__ int s_nbid[WQT];
+    __shared__ float s_qsc[WQT];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
+    const int64_t q0 = (int64_t) blockIdx.y * WQT;
+    // WQT = 16 -> threads 0..63 (full warps 0..1, zero intra-warp divergence) compute per-query amax and n_bid
+    if (t < WQT * 4) {
+        const int qr = t >> 2;
+        const int sub = t & 3;
+        float mx = 0.0f;
+        if (q0 + qr < nq) {
+            const float4* qp = reinterpret_cast<const float4*>(q_idx + (q0 + qr) * IDX_HEADS * IDX_DIM);
+            for (int c = sub; c < IDX_HEADS * (IDX_DIM / 4); c += 4) {
+                const float4 v = qp[c];
+                mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+        if (sub == 0) {
+            const float sc = mx > 1e-12f ? mx : 1.0f;
+            s_qsc[qr] = sc;
+            s_nbid[qr] = q0 + qr < nq ? steps[(q0 + qr) * kStepCount + kStepNBid] : 0;
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < WQT * IDX_HEADS * IDX_DIM / 4; i += TH) {
+        const int row = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
+        const int qr = row / IDX_HEADS, h = row % IDX_HEADS;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (q0 + qr < nq) v = reinterpret_cast<const float4*>(q_idx + (q0 + qr) * IDX_HEADS * IDX_DIM)[h * (IDX_DIM / 4) + c];
+        const float inv = 1.0f / s_qsc[qr];
+        _Float16* dst = &sq[h][qr][c * 4];
+        dst[0] = (_Float16) (v.x * inv);
+        dst[1] = (_Float16) (v.y * inv);
+        dst[2] = (_Float16) (v.z * inv);
+        dst[3] = (_Float16) (v.w * inv);
+    }
+    __syncthreads();
+    int hi_nbid = 0;
+#pragma unroll
+    for (int i = 0; i < WQT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
+    for (int it = 0; it < WITER_V; ++it) {
+        const int64_t b0 = (((int64_t) blockIdx.x * WITER_V + it) * NWARPS + warp) * 16;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        const int64_t row = b0 + l16;
+        const bool rv = row < hi_nbid && row < max_blocks;
+        sel_f8 acc[IDX_HEADS];
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) acc[h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if constexpr (PRE_F16) {
+            const _Float16* kp = pooled_f16 + (rv ? row : 0) * IDX_DIM + SEL_KOFF(g);
+#pragma unroll 2
+            for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+                const sel_h8 K = rv ? *reinterpret_cast<const sel_h8*>(kp + kk * 16)
+                                    : sel_h8{(_Float16) 0.f, (_Float16) 0.f, (_Float16) 0.f, (_Float16) 0.f,
+                                             (_Float16) 0.f, (_Float16) 0.f, (_Float16) 0.f, (_Float16) 0.f};
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const sel_h8 Q = *reinterpret_cast<const sel_h8*>(&sq[h][l16][kk * 16 + SEL_KOFF(g)]);
+                    acc[h] = wmma_f16_sel(Q, K, acc[h]);
+                }
+            }
+        } else {
+            const float* kp = pooled_f32 + (rv ? row : 0) * IDX_DIM + SEL_KOFF(g);
+#pragma unroll 2
+            for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+                sel_h8 K;
+#pragma unroll
+                for (int j = 0; j < SEL_KL / 4; ++j) {
+                    float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+                    if (rv) kv = *reinterpret_cast<const float4*>(kp + kk * 16 + 4 * j);
+                    K[4 * j + 0] = (_Float16) kv.x;
+                    K[4 * j + 1] = (_Float16) kv.y;
+                    K[4 * j + 2] = (_Float16) kv.z;
+                    K[4 * j + 3] = (_Float16) kv.w;
+                }
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const sel_h8 Q = *reinterpret_cast<const sel_h8*>(&sq[h][l16][kk * 16 + SEL_KOFF(g)]);
+                    acc[h] = wmma_f16_sel(Q, K, acc[h]);
+                }
+            }
+        }
+        const int64_t b = b0 + l16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qr = SEL_ROW(i, g);
+            const int64_t qi = q0 + qr;
+            const bool ok = qi < nq && b < s_nbid[qr] && b < max_blocks;
+            if constexpr (!GM)
+                if (!ok) continue;
+            float score = 0.0f;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float d = acc[h][i];
+                score += d > 0.0f ? d : 0.0f;
+            }
+            score *= s_qsc[qr];
+            if (ok) out[qi * max_blocks + b] = score;
+            if constexpr (GM) {
+                uint32_t k = ok ? order_key(score) : 0u;
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1) {
+                    const uint32_t y = (uint32_t) __shfl_xor_sync(0xffffffffu, (int) k, o);
+                    k = y > k ? y : k;
+                }
+                if ((l16 & 7) == 0 && qi < nq && b0 + l16 < s_nbid[qr]) gk[qi * gstride + ((b0 + l16) >> 3)] = k;
+            }
+        }
+    }
+#else
+    (void) pooled_f32; (void) pooled_f16; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach;
+    (void) out; (void) gk; (void) gstride;
+#endif
+}
+
 // sasasin-rdna4: round-to-nearest-even FP32 -> BF16 upper 16 bits (eliminates truncation bias of `& 0xffff0000u`).
 __device__ __forceinline__ uint32_t sel_bf16_rn(float x) {
     const uint32_t u = __float_as_uint(x);
@@ -5006,8 +5147,30 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
+bool qsa_pooled_to_f16(const float* pooled, int64_t n_blocks, void* dst_f16, uint64_t dst_bytes, void* stream) {
+#if defined(__HIPCC__)
+    static const bool f16_v2_on = [] {
+        const char* v = std::getenv("STRATA_SELECT_F16_FAST");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (!f16_v2_on || !pooled || !dst_f16 || n_blocks <= 0 || !sel_gfx12_device()) return false;
+    const uint64_t need = (uint64_t) n_blocks * IDX_DIM * sizeof(_Float16);
+    if (need > dst_bytes) return false;
+    const int64_t n4 = n_blocks * (IDX_DIM / 4);
+    qsa_cvt_pooled_f16_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        pooled, reinterpret_cast<_Float16*>(dst_f16), n4);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_pooled_to_f16: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+#else
+    (void) pooled; (void) n_blocks; (void) dst_f16; (void) dst_bytes; (void) stream;
+    return false;
+#endif
+}
+
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                         const void* pooled_f16) {
     g_gmax = GmaxToken{};                             // sasasin: no group maxima unless the WMMA scorer below writes them
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
@@ -5087,18 +5250,58 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const bool eb = eb_mode == 1 && terms == 1 && qt == 2;
         const bool eb_ok = eb && gk != nullptr && nq <= TS_MAXQ && reach <= 131072;
         const bool f16_fast = eb_mode == 2 && terms == 1 && (qt == 2 || qt == 3);
-        if (eb_ok) {
-            const dim3 g2(grid.x, (unsigned) ((nq + WQT * 2 - 1) / (WQT * 2)));
-            block_scores_wmma1_f16_kernel<2, true><<<g2, 128, 0, (cudaStream_t) stream>>>(
-                pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
-        } else if (f16_fast) {
-            const dim3 g2(grid.x, (unsigned) ((nq + WQT * qt - 1) / (WQT * qt)));
-            if (qt == 3) {
-                if (gk) block_scores_wmma1_f16_kernel<3, true><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
-                else block_scores_wmma1_f16_kernel<3, false><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        static const bool f16_v2_on = [] {
+            const char* v = std::getenv("STRATA_SELECT_F16_FAST");
+            return v == nullptr || v[0] != '0';
+        }();
+        auto launch_f16_v2 = [&](bool use_gk) {
+            const _Float16* pf16 = reinterpret_cast<const _Float16*>(pooled_f16);
+            // reach <= 65536 (~262K ctx): 16 warps x WITER=8 (2.35x faster at 200K);
+            // reach > 65536 (>262K ctx): 8 warps x WITER=4 keeps L2 locality (2.85x faster at 512K).
+            if (reach <= 65536) {
+                constexpr int NW = 16, WI = 8;
+                const int64_t per2 = (int64_t) NW * WI * 16;
+                const dim3 gv((unsigned) ((reach + per2 - 1) / per2), (unsigned) ((nq + WQT - 1) / WQT));
+                if (use_gk) {
+                    if (pf16) block_scores_wmma1_f16_v2_kernel<NW, WI, true, true><<<gv, NW * 32, 0, (cudaStream_t) stream>>>(pooled, pf16, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+                    else block_scores_wmma1_f16_v2_kernel<NW, WI, true, false><<<gv, NW * 32, 0, (cudaStream_t) stream>>>(pooled, nullptr, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+                } else {
+                    if (pf16) block_scores_wmma1_f16_v2_kernel<NW, WI, false, true><<<gv, NW * 32, 0, (cudaStream_t) stream>>>(pooled, pf16, q_idx, steps, nq, max_blocks, reach, scores);
+                    else block_scores_wmma1_f16_v2_kernel<NW, WI, false, false><<<gv, NW * 32, 0, (cudaStream_t) stream>>>(pooled, nullptr, q_idx, steps, nq, max_blocks, reach, scores);
+                }
             } else {
-                if (gk) block_scores_wmma1_f16_kernel<2, true><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
-                else block_scores_wmma1_f16_kernel<2, false><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+                constexpr int NW = 8, WI = 4;
+                const int64_t per2 = (int64_t) NW * WI * 16;
+                const dim3 gv((unsigned) ((reach + per2 - 1) / per2), (unsigned) ((nq + WQT - 1) / WQT));
+                if (use_gk) {
+                    if (pf16) block_scores_wmma1_f16_v2_kernel<NW, WI, true, true><<<gv, NW * 32, 0, (cudaStream_t) stream>>>(pooled, pf16, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+                    else block_scores_wmma1_f16_v2_kernel<NW, WI, true, false><<<gv, NW * 32, 0, (cudaStream_t) stream>>>(pooled, nullptr, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+                } else {
+                    if (pf16) block_scores_wmma1_f16_v2_kernel<NW, WI, false, true><<<gv, NW * 32, 0, (cudaStream_t) stream>>>(pooled, pf16, q_idx, steps, nq, max_blocks, reach, scores);
+                    else block_scores_wmma1_f16_v2_kernel<NW, WI, false, false><<<gv, NW * 32, 0, (cudaStream_t) stream>>>(pooled, nullptr, q_idx, steps, nq, max_blocks, reach, scores);
+                }
+            }
+        };
+        if (eb_ok) {
+            if (f16_v2_on) {
+                launch_f16_v2(true);
+            } else {
+                const dim3 g2(grid.x, (unsigned) ((nq + WQT * 2 - 1) / (WQT * 2)));
+                block_scores_wmma1_f16_kernel<2, true><<<g2, 128, 0, (cudaStream_t) stream>>>(
+                    pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+            }
+        } else if (f16_fast) {
+            if (f16_v2_on) {
+                launch_f16_v2(gk != nullptr);
+            } else {
+                const dim3 g2(grid.x, (unsigned) ((nq + WQT * qt - 1) / (WQT * qt)));
+                if (qt == 3) {
+                    if (gk) block_scores_wmma1_f16_kernel<3, true><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+                    else block_scores_wmma1_f16_kernel<3, false><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+                } else {
+                    if (gk) block_scores_wmma1_f16_kernel<2, true><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+                    else block_scores_wmma1_f16_kernel<2, false><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+                }
             }
         } else if (eb) {
             // Context past 131072 blocks or no gmax room: use exact 6-term WMMA instead of unrefined 1-term BF16

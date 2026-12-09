@@ -57,6 +57,7 @@ int main() {
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_ADAPT_LAG", "2"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_QFUSE", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_FUSE_CONVAB", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_KV_PREFETCH", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1200:xnack-"), "STRATA_HEAD_MIX_MULTI", "1"));
     for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "gfx1010", "", "gfx12010"}) CHECK(gfx12_exact_extra_env(other).empty());
     CHECK(gfx12_exact_extra_env(nullptr).empty());

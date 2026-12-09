@@ -1694,10 +1694,12 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     */
 }
 
+bool qsa_pooled_to_f16(const float *, int64_t, void *, uint64_t, void *) { return false; }
+
 bool qsa_block_scores_tc(const float *pooled, const float *dead,
                          const float *q_idx, const int32_t *steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes &s, float *scores,
-                         void *stream, int64_t active_blocks) try {
+                         void *stream, int64_t active_blocks, const void *) try {
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
 #if defined(__HIPCC__)
