@@ -124,6 +124,13 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     t.push_back({"STRATA_DEQUANT_WIDE", "1"});
     // sasasin-rdna4 (2026-12-10, Phase 3): bit-exact AVX2 single-token CPU miss kernel (IQ2_XS/IQ2_XXS/IQ3_XXS/IQ3_S).
     t.push_back({"STRATA_CPU_IQ_ALL_EXACT1", "1"});
+    // sasasin-rdna4 (2026-12-10, Phase 4): bit-exact Wide Suffix (T=16, 10-15 ms / 4 MiB lazy graph capture) + V2 6-gram/16-way
+    // suffix index + JSON/diff shadow automaton. Serve single-GPU MTP only (generate.cpp safety guards; 0-ULP bit-exact).
+    // R9700 Q38FN (fixed cache): std3 unchanged (85.9 vs 85.9), copy3 56.9 -> 70.6 tok/s (+24.1%, json_tool +42.9%);
+    // live adaptive Q38FN: all6 89.7 -> 98.9 tok/s (+10.3%).
+    t.push_back({"STRATA_SUFFIX_V2", "1"});
+    t.push_back({"STRATA_SUFFIX_SHADOW", "1"});
+    t.push_back({"STRATA_LOOKUP_MAX_T", "16"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {

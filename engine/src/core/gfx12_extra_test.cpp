@@ -37,6 +37,9 @@ int main() {
     unset("STRATA_TOPK_GMAX");
     unset("STRATA_HC_COMBFUSE");
     unset("STRATA_PF_SKIPQ");
+    unset("STRATA_SUFFIX_V2");
+    unset("STRATA_SUFFIX_SHADOW");
+    unset("STRATA_LOOKUP_MAX_T");
     // the exact extra: gfx12 only
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_HEAD_MIX_MULTI", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_TOPK_BATCH", "4"));
@@ -60,6 +63,9 @@ int main() {
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_FUSE_CONVAB", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_KV_PREFETCH", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_CPU_IQ_ALL_EXACT1", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_SUFFIX_V2", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_SUFFIX_SHADOW", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_LOOKUP_MAX_T", "16"));
     CHECK(has(gfx12_exact_extra_env("gfx1200:xnack-"), "STRATA_HEAD_MIX_MULTI", "1"));
     for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "gfx1010", "", "gfx12010"}) CHECK(gfx12_exact_extra_env(other).empty());
     CHECK(gfx12_exact_extra_env(nullptr).empty());
