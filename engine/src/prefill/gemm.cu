@@ -658,23 +658,6 @@ __global__ void __launch_bounds__(256, 2) gemm_i8_blk128_wmma_g12_db(
             b0 = Bsrc[off]; b1 = Bsrc[off + 1];
         }
         const bool do_flush = (s & (STAGES - 1)) == (STAGES - 1);
-        float sb_v[4], sa_v[2][8];
-        if (do_flush) {
-            const int blk = s / STAGES;
-            const float* sA_b = sA + (size_t) blk * N;
-            const float* sB_b = sB + (size_t) blk * T;
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int t_idx = n0 + 64 * wn + 16 * nt + l16;
-                sb_v[nt] = (t_idx < T) ? sB_b[t_idx] : 0.0f;
-            }
-#pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                const int rbase = m0 + 32 * wm + 16 * mt + 8 * hi;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) sa_v[mt][i] = (rbase + i < N) ? sA_b[rbase + i] : 0.0f;
-            }
-        }
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int kc = 2 * q + hi;
@@ -692,21 +675,31 @@ __global__ void __launch_bounds__(256, 2) gemm_i8_blk128_wmma_g12_db(
             iacc[1][1] = pf_wmma_i8(A1, B1, iacc[1][1]);
             iacc[1][2] = pf_wmma_i8(A1, B2, iacc[1][2]);
             iacc[1][3] = pf_wmma_i8(A1, B3, iacc[1][3]);
-        }
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
             __builtin_amdgcn_sched_group_barrier(0x100, 6, 0);
             __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
         }
         if (do_flush) {
+            const int blk = s / STAGES;
+            const float* sA_b = sA + (size_t) blk * N;
+            const float* sB_b = sB + (size_t) blk * T;
+            float sb_v[4];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int t_idx = n0 + 64 * wn + 16 * nt + l16;
+                sb_v[nt] = (t_idx < T) ? sB_b[t_idx] : 0.0f;
+            }
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
+                const int rbase = m0 + 32 * wm + 16 * mt + 8 * hi;
+                float sa0[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sa0[i] = (rbase + i < N) ? sA_b[rbase + i] : 0.0f;
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const float sbt = sb_v[nt];
 #pragma unroll
                     for (int i = 0; i < 8; ++i)
-                        facc[mt][nt][i] = fmaf((float) iacc[mt][nt][i], sa_v[mt][i] * sbt, facc[mt][nt][i]);
+                        facc[mt][nt][i] = fmaf((float) iacc[mt][nt][i], sa0[i] * sbt, facc[mt][nt][i]);
                     iacc[mt][nt] = pf_v8i{0, 0, 0, 0, 0, 0, 0, 0};
                 }
             }
@@ -920,8 +913,27 @@ static bool ensure_fp8_bufs(HipLtState& st, size_t need_a, size_t need_b, size_t
     return true;
 }
 
+struct I8XCacheRef {
+    const uint16_t* ptr = nullptr;
+    bool* valid = nullptr;
+    bool* bf16 = nullptr;
+    int64_t* t = nullptr;
+    int64_t* k = nullptr;
+    int64_t* ldx = nullptr;
+    int* blk = nullptr;
+};
+
+static bool pf_i8_xcache_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_I8_XCACHE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x, const uint16_t* w, float* y,
-                              int64_t t, int64_t n, int64_t k, int64_t ldy, float beta, void* stream, int64_t ldx) {
+                              int64_t t, int64_t n, int64_t k, int64_t ldy, float beta, void* stream, int64_t ldx,
+                              const I8XCacheRef* xcache = nullptr) {
     if (!state || !state->is_gfx12 || !pf_i8_gfx12_on()) return false;
     static const int64_t min_t = [] { const char* v = std::getenv("STRATA_PF_I8_MIN_T"); return v ? std::atoll(v) : 512ll; }();
     static const int64_t min_n = [] { const char* v = std::getenv("STRATA_PF_I8_MIN_N"); return v ? std::atoll(v) : 640ll; }();
@@ -942,8 +954,16 @@ static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x
     }();
     const bool use_blk256 = ((blk_mode == 256) || (blk_mode == 4 && k > 2560)) && ((k & 255) == 0);
     const bool use_blk128 = !use_blk256 && ((blk_mode == 128) || (blk_mode == 2 && k > 2560)) && ((k & 127) == 0);
+    const int cur_blk = use_blk256 ? 256 : (use_blk128 ? 128 : 0);
     const size_t nblk = use_blk256 ? (size_t) (k >> 8) : (use_blk128 ? (size_t) (k >> 7) : 1u);
+    const void* prev_b = state->fp8_b;
+    const void* prev_sb = state->fp8_sb_vec;
     if (!ensure_fp8_bufs(*state, bytes_a, bytes_b, (size_t) n * nblk, (size_t) t * nblk)) return false;
+    const bool buf_reallocated = (state->fp8_b != prev_b || state->fp8_sb_vec != prev_sb);
+    const bool x_can_cache = pf_i8_xcache_on() && xcache != nullptr && xcache->ptr != nullptr && x == xcache->ptr;
+    const bool x_hit = x_can_cache && !buf_reallocated && *xcache->valid && *xcache->bf16 == is_bf16 &&
+                       *xcache->t == t && *xcache->k == k && *xcache->ldx == ldx_eff && *xcache->blk == cur_blk;
+    if (!x_can_cache && xcache != nullptr && xcache->valid != nullptr) *xcache->valid = false;
 
     hipStream_t hs = (hipStream_t) stream;
     int8_t* dA = reinterpret_cast<int8_t*>(state->fp8_a);
@@ -956,10 +976,10 @@ static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x
         const unsigned gb = (unsigned) (((size_t) t * nblk + 7u) >> 3);
         if (is_bf16) {
             i8_blk128_quant_kernel<true, 256><<<ga, 256, 0, hs>>>(w, n, k, k, sA, dA);
-            i8_blk128_quant_kernel<true, 256><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
+            if (!x_hit) i8_blk128_quant_kernel<true, 256><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
         } else {
             i8_blk128_quant_kernel<false, 256><<<ga, 256, 0, hs>>>(w, n, k, k, sA, dA);
-            i8_blk128_quant_kernel<false, 256><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
+            if (!x_hit) i8_blk128_quant_kernel<false, 256><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
         }
         if (beta == 0.0f) {
             gemm_i8_blk128_wmma_g12_db<false, 4><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, 0.0f);
@@ -971,10 +991,10 @@ static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x
         const unsigned gb = (unsigned) (((size_t) t * nblk + 15u) >> 4);
         if (is_bf16) {
             i8_blk128_quant_kernel<true, 128><<<ga, 256, 0, hs>>>(w, n, k, k, sA, dA);
-            i8_blk128_quant_kernel<true, 128><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
+            if (!x_hit) i8_blk128_quant_kernel<true, 128><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
         } else {
             i8_blk128_quant_kernel<false, 128><<<ga, 256, 0, hs>>>(w, n, k, k, sA, dA);
-            i8_blk128_quant_kernel<false, 128><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
+            if (!x_hit) i8_blk128_quant_kernel<false, 128><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
         }
         if (beta == 0.0f) {
             gemm_i8_blk128_wmma_g12_db<false, 2><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, 0.0f);
@@ -994,7 +1014,7 @@ static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x
             }
         };
         launch_q(w, n, k, sA, dA);
-        launch_q(x, t, ldx_eff, sB, dB);
+        if (!x_hit) launch_q(x, t, ldx_eff, sB, dB);
         if (beta == 0.0f) {
             gemm_i8_wmma_g12_db<false><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, 0.0f);
         } else {
@@ -1002,6 +1022,14 @@ static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x
         }
     }
     if (hipGetLastError() != hipSuccess) return false;
+    if (x_can_cache && !x_hit) {
+        *xcache->valid = true;
+        *xcache->bf16 = is_bf16;
+        *xcache->t = t;
+        *xcache->k = k;
+        *xcache->ldx = ldx_eff;
+        *xcache->blk = cur_blk;
+    }
     ++state->fp8_launches;
     return true;
 }
@@ -1433,23 +1461,24 @@ int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::Input
 }
 
 bool try_gfx12_i8(void* opaque_state, bool is_bf16, const uint16_t* x, const uint16_t* w, float* y,
-                  int64_t t, int64_t n, int64_t k, int64_t ldy, float beta, void* stream, int64_t ldx = 0) {
+                  int64_t t, int64_t n, int64_t k, int64_t ldy, float beta, void* stream, int64_t ldx = 0,
+                  const I8XCacheRef* xcache = nullptr) {
     auto* state = static_cast<HipLtState*>(opaque_state);
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX || ldy < n)
         return false;
-    return try_gfx12_i8_wmma(state, is_bf16, x, w, y, t, n, k, ldy, beta, stream, ldx);
+    return try_gfx12_i8_wmma(state, is_bf16, x, w, y, t, n, k, ldy, beta, stream, ldx, xcache);
 }
 
 bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType type, const uint16_t* x,
                    const uint16_t* w, float* y, int64_t t, int64_t n, int64_t k, int64_t ldy, float beta,
-                   void* stream, int64_t ldx = 0) {
+                   void* stream, int64_t ldx = 0, const I8XCacheRef* xcache = nullptr) {
     auto* state = static_cast<HipLtState*>(opaque_state);
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX ||
         ldy < n) {
         return false;
     }
     if (try_gfx12_i8_wmma(state, type == strata::prefill::hipblaslt::InputType::bf16, x, w, y, t, n, k, ldy, beta,
-                          stream, ldx)) {
+                          stream, ldx, xcache)) {
         return true;
     }
     if (try_hipblaslt_fp8(state, type == strata::prefill::hipblaslt::InputType::bf16, x, w, y, t, n, k, ldy, beta,
@@ -2132,7 +2161,8 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldx <= K) ldx = 0;
     gemm_shape_note(x_f16 ? "bf16(x f16)" : "bf16", T, N, K, ldy, beta);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-    if (!x_f16 && !f16_io_ && try_gfx12_i8(hipblaslt_state_, true, X, W, Y, T, N, K, ldy, beta, stream_, ldx)) return;
+    const I8XCacheRef xc{reuse_x_ptr_, &reuse_x_valid_, &reuse_x_bf16_, &reuse_x_t_, &reuse_x_k_, &reuse_x_ldx_, &reuse_x_blk_};
+    if (!x_f16 && !f16_io_ && try_gfx12_i8(hipblaslt_state_, true, X, W, Y, T, N, K, ldy, beta, stream_, ldx, &xc)) return;
 #endif
 #ifdef STRATA_USE_HIP
     if (ldx == 0 && !x_f16 && !f16_io_ && strata_pf_gemm_small(X, W, Y, T, N, K, ldy, beta, true, stream_)) return;   // sasasin: opt-in, gfx12
@@ -2164,7 +2194,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, X, W, Y, T, N, K, ldy,
-                      beta, stream_, ldx)) {
+                      beta, stream_, ldx, &xc)) {
         STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt bf16");
         return;
     }
@@ -2288,7 +2318,8 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (ldy <= 0) ldy = N;
     gemm_shape_note("f16", T, N, K, ldy, beta);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-    if (!f16_io_ && try_gfx12_i8(hipblaslt_state_, false, X, W, Y, T, N, K, ldy, beta, stream_)) return;
+    const I8XCacheRef xc{reuse_x_ptr_, &reuse_x_valid_, &reuse_x_bf16_, &reuse_x_t_, &reuse_x_k_, &reuse_x_ldx_, &reuse_x_blk_};
+    if (!f16_io_ && try_gfx12_i8(hipblaslt_state_, false, X, W, Y, T, N, K, ldy, beta, stream_, 0, &xc)) return;
 #endif
 #ifdef STRATA_USE_HIP
     if (strata_pf_gemm_small(X, W, Y, T, N, K, ldy, beta, false, stream_)) return;   // sasasin: opt-in, gfx12
@@ -2310,7 +2341,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, X, W, Y, T, N, K, ldy,
-                      beta, stream_)) {
+                      beta, stream_, 0, &xc)) {
         STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt f16");
         return;
     }

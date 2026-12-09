@@ -49,6 +49,17 @@ public:
     /// shape (so the caller falls back to bf16(), with the same ldx).
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
+    /// sasasin-rdna4 (STRATA_PF_I8_XCACHE=1): mark a scope where consecutive native()/bf16()/f16() calls share an
+    /// immutable activation buffer `X`, so try_gfx12_i8_wmma skips redundant X quantization into (dB, sB).
+    void begin_x_reuse(const uint16_t* X) {
+        reuse_x_ptr_ = X;
+        reuse_x_valid_ = false;
+    }
+    void end_x_reuse() {
+        reuse_x_ptr_ = nullptr;
+        reuse_x_valid_ = false;
+    }
+
     /// Y = X . W^T with both in FP16 (bits).
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
@@ -147,6 +158,14 @@ private:
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
     bool mxfp8_nocache_ = false;
+    // STRATA_PF_I8_XCACHE: scoped reuse of quantized activation (dB, sB) across multi-projection groups
+    const uint16_t* reuse_x_ptr_ = nullptr;
+    bool reuse_x_valid_ = false;
+    bool reuse_x_bf16_ = false;
+    int64_t reuse_x_t_ = 0;
+    int64_t reuse_x_k_ = 0;
+    int64_t reuse_x_ldx_ = 0;
+    int reuse_x_blk_ = 0;
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's
