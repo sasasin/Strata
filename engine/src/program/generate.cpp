@@ -5653,7 +5653,14 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
         ld.metal_build = true;   // (Metal's windows hold 8 rows and it has no 12-row window: "metal window: window size out of range")
 #endif
-        o.lookup_max_t = strata::core::default_lookup_max_t(ld);
+        const int env_t = (lme != nullptr && lme[0] != '\0' && !env_off) ? std::atoi(lme) : 0;
+        if (env_t > 0) {
+            auto ld_env = ld;
+            ld_env.narrow_window = true;
+            o.lookup_max_t = strata::core::default_lookup_max_t(ld_env) > 0 ? env_t : 0;
+        } else {
+            o.lookup_max_t = strata::core::default_lookup_max_t(ld);
+        }
     }
     // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
     // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
