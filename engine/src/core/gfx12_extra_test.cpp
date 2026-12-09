@@ -91,6 +91,10 @@ int main() {
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_GFX12_CHUNK_20K", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_HC_UPMIX", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_SELECT_ALT_MIN_TOKENS", "8192"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_HC_REGION", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_EMB_REUSE_ACCOUNT", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_OWN_REGION", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_GFX12_CHUNK", "20"));
     CHECK(gfx12_sasasin_optin_env("gfx1100").empty());
     put("STRATA_PA_I8_G12", "0");
     apply_arch_defaults("gfx1201", false);
@@ -102,7 +106,9 @@ int main() {
                           "STRATA_PF_I8_GFX12", "STRATA_PF_I8_MAX_K", "STRATA_PF_I8_BLK", "STRATA_SELECT_EXACT_BOUNDARY",
                           "STRATA_SELECT_ALT_MIN_TOKENS", "STRATA_HC_INJFUSE", "STRATA_PF_GEMM",
                           "STRATA_PF_GEMM_WIDE", "STRATA_PF_GEMM_SMALL", "STRATA_SELECT_TERMS", "STRATA_SELECT_QT",
-                          "STRATA_VERIFY_DEVICE_HITS", "STRATA_GFX12_CHUNK_20K"}) unset(k);
+                          "STRATA_VERIFY_DEVICE_HITS", "STRATA_GFX12_CHUNK_20K",
+                          "STRATA_PF_HC_REGION", "STRATA_EMB_REUSE_ACCOUNT", "STRATA_PF_OWN_REGION",
+                          "STRATA_GFX12_CHUNK"}) unset(k);
     // the value-changing default (separate commit): gfx12 only, the same off switches, and the user's own setting wins
     unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
     CHECK(has(gfx12_value_changing_env("gfx1201", false), "STRATA_SELECT_WMMA", "1"));
@@ -150,6 +156,7 @@ int main() {
     // and the RAM guard steps 32768 -> 16384 -> 8192
     CHECK(gfx12_chunk_ceiling(nullptr) == 32768);
     CHECK(gfx12_chunk_ceiling("1") == 32768);
+    CHECK(gfx12_chunk_ceiling("20") == 20480);
     CHECK(gfx12_chunk_ceiling("16") == 16384);
     CHECK(gfx12_chunk_ceiling("0") == 0);
     CHECK(gfx12_chunk_step_down(32768) == 16384);
