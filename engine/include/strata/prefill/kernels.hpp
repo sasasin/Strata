@@ -39,6 +39,10 @@ bool gr_combine_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slo
                               const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                               float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx,
                               bool f16img, const uint16_t* w_inj, float* inj_part);
+bool gr_combine_write_norm_rs_f32(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
+                                  const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
+                                  float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx,
+                                  bool f16img, const uint16_t* w_inj, float* inj_part);
 void gr_inj_reduce(const float* part, float* inj, int64_t T, void* stream);
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE, desktop sm_120 default on / =0 opt-out): returns whether the 1-block-per-token
 /// fused write / MoE-combine+write path is enabled on the current CUDA device.

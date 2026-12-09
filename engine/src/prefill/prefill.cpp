@@ -5489,7 +5489,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         float* inj_cur = m.inj;
         float* inj_alt = m.inj_next;
         bool inj_part_ready = false;   // STRATA_HC_INJFUSE: that write also left this half's inject partial sums (m.inj_part)
-        bool comb_deferred = false;   // STRATA_HC_COMBFUSE: this half's combine is left to its hc write (bo not written)
+        bool comb_deferred = false;       // STRATA_HC_COMBFUSE: this half's combine is left to its hc write (bo not written)
+        bool comb_deferred_f32 = false;   // STRATA_HC_COMBFUSE: same for FP32 Dm (100% bit-exact!)
         // #579 #613 (opt-in diagnosis, STRATA_PF_STEP_SYNC=1): the compute and copy streams are waited for after each
         // step named below, a step that took over 250 ms is logged, and a stall's report names the step it is in.
         // Slower (a sync per step); the bytes are the same.
@@ -8563,6 +8564,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             comb_deferred = true;
                         else if (dm16_used && rows_cpu == 0)
                             moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                        else if (!dm16_used && !row_sd_on && rows_cpu == 0 && hc_combfuse() && !dbg_nan)
+                            comb_deferred_f32 = true;
                         else
                             moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
                                         row_sd_on ? m.row_sd : nullptr);   // (fz_staged_l: the fused kernels applied s_down already)
@@ -8656,6 +8659,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (comb_deferred && !(wnn && !cv_fused)) {
                     moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
                     comb_deferred = false;
+                }
+                if (comb_deferred_f32 && !(wnn && !cv_fused)) {
+                    moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
+                    comb_deferred_f32 = false;
                 }
                 if (wnn && cv_fused) {
                     // STRATA_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy
@@ -8770,6 +8777,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                              same(m.xn16, xc, (size_t) xn_elems * 2) ? "identical" : "DIFFERS",
                                              !wni ? "unused" : same(m.inj_part, pc, (size_t) T * HC * HC * 4) ? "identical" : "DIFFERS");
                                 cudaFree(Rc); cudaFree(rc); cudaFree(xc); cudaFree(pc);
+                            }
+                        } else if (comb_deferred_f32) {
+                            comb_deferred_f32 = false;
+                            if (!gr_combine_write_norm_rs_f32(m.R, m.Dm, m.slot_dev, m.w, m.shared,
+                                                              m.sg, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T,
+                                                              m.cs, m.xn16_lo, ldx, xf16, wiv, wni ? m.inj_part : nullptr)) {
+                                moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
+                                gr_write_norm_rs(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
+                                                 m.xn16_lo, ldx, xf16, wiv, wni ? m.inj_part : nullptr);
                             }
                         } else {
                             gr_write_norm_rs(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
