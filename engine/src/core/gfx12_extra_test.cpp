@@ -55,6 +55,8 @@ int main() {
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_PLE_COPY_STREAM", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_QSA_ROWS", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_ADAPT_LAG", "2"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_QFUSE", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_FUSE_CONVAB", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1200:xnack-"), "STRATA_HEAD_MIX_MULTI", "1"));
     for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "gfx1010", "", "gfx12010"}) CHECK(gfx12_exact_extra_env(other).empty());
     CHECK(gfx12_exact_extra_env(nullptr).empty());
@@ -94,6 +96,7 @@ int main() {
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_HC_REGION", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_EMB_REUSE_ACCOUNT", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_OWN_REGION", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_HC_Q8_SOA_V2", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_GFX12_CHUNK", "20"));
     CHECK(gfx12_sasasin_optin_env("gfx1100").empty());
     put("STRATA_PA_I8_G12", "0");
@@ -108,7 +111,7 @@ int main() {
                           "STRATA_PF_GEMM_WIDE", "STRATA_PF_GEMM_SMALL", "STRATA_SELECT_TERMS", "STRATA_SELECT_QT",
                           "STRATA_VERIFY_DEVICE_HITS", "STRATA_GFX12_CHUNK_20K",
                           "STRATA_PF_HC_REGION", "STRATA_EMB_REUSE_ACCOUNT", "STRATA_PF_OWN_REGION",
-                          "STRATA_GFX12_CHUNK"}) unset(k);
+                          "STRATA_HC_Q8_SOA_V2", "STRATA_GFX12_CHUNK"}) unset(k);
     // the value-changing default (separate commit): gfx12 only, the same off switches, and the user's own setting wins
     unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
     CHECK(has(gfx12_value_changing_env("gfx1201", false), "STRATA_SELECT_WMMA", "1"));

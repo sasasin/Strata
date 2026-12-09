@@ -720,9 +720,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
             }
             if (strata::kernels::fused_gr_hc_soa_enabled()) {
+                static const bool hc_soa_down = [] {
+                    const char* d = std::getenv("STRATA_HC_Q8_SOA_DOWN");
+                    return d != nullptr && d[0] == '1';
+                }();
                 for (const auto& [name, ref] : table.table_) {
-                    // Only repack _up.weight as T32-SoA; _down.weight stays GGUF Q8_0 for launch_down_fast_pfs (faster + exact FP32).
-                    if (ref.hc_q8 != nullptr && name.ends_with("_up.weight") &&
+                    // Repack _up.weight (default) and optionally _down.weight (STRATA_HC_Q8_SOA_DOWN=1) in-place as T32-SoA.
+                    const bool want = name.ends_with("_up.weight") || (hc_soa_down && name.ends_with("_down.weight"));
+                    if (ref.hc_q8 != nullptr && want &&
                         ref.ne0 % 64 == 0 && ref.ne1 % 32 == 0) {
                         if (strata::kernels::fused_gr_hc_soa_repack_inplace((void*) ref.hc_q8, ref.ne0, ref.ne1, nullptr))
                             hc_soa_keys_.push_back(ref.hc_q8);
