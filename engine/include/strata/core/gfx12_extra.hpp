@@ -136,8 +136,11 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(
     //   * STRATA_PF_I8_MAX_K=6144 + STRATA_PF_I8_BLK=4: per-row INT8 for K<=2560, scale-prefetched BK=256 for K=6144.
     //   * STRATA_SELECT_EXACT_BOUNDARY=2: 11-bit FP16 1-WMMA scorer + block_topk_gm_lite (OPTIN=0 stays =1 bit-exact 0.00000).
     // - Fixed STRATA_HC_INJFUSE BF16 input quantization bug (max err 3.94e-2 -> 2.86e-4, 138x lower).
+    // - Priority A1 (2026-12-09): bit-exact buffer compaction + dedicated free-VRAM shared region (0 KL change; kept in
+    //   OPTIN=1 so OPTIN=0's auto-chunk RAM guard keeps chunk=16384 and KL=0.00000 against kl87_plain_a).
     for (const char* k : {"STRATA_HC_UPMIX", "STRATA_HC_INJFUSE", "STRATA_PF_I8_GFX12",
-                          "STRATA_GFX12_CHUNK_20K", "STRATA_VERIFY_DEVICE_HITS"})
+                          "STRATA_GFX12_CHUNK_20K", "STRATA_VERIFY_DEVICE_HITS",
+                          "STRATA_PF_HC_REGION", "STRATA_EMB_REUSE_ACCOUNT", "STRATA_PF_OWN_REGION"})
         t.push_back({k, "1"});
     t.push_back({"STRATA_PF_F16", "2"});
     t.push_back({"STRATA_PF_DM16", "2"});
@@ -146,6 +149,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(
     t.push_back({"STRATA_PF_I8_BLK", "4"});
     t.push_back({"STRATA_SELECT_EXACT_BOUNDARY", "2"});
     t.push_back({"STRATA_SELECT_ALT_MIN_TOKENS", "8192"});
+    t.push_back({"STRATA_GFX12_CHUNK", "20"});
     return t;
 }
 

@@ -13120,6 +13120,23 @@ int main(int argc, char** argv) {
         }
         strata::prefill::Prefill::arm_cpu_share(serve_share_pool,
                                                 serve_share_pool && serve_share_layout && serve_share_has_work);
+        if (stages.empty() && !multi_gpu && !peer.valid() && !o.no_prefill_borrow && !o.prefill_head_alias &&
+            o.batch <= 1 && strata::prefill::Prefill::own_region_enabled()) {
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                const uint64_t res_mib = [] {
+                    const char* v = std::getenv("STRATA_PF_OWN_REGION_RESERVE_MIB");
+                    return v != nullptr && std::atoi(v) > 0 ? (uint64_t) std::atoi(v) : (uint64_t) 1280;
+                }();
+                const uint64_t keep = res_mib << 20;
+                if ((uint64_t) fb > keep) {
+                    const uint64_t avail = ((uint64_t) fb - keep) & ~((2ull << 20) - 1);
+                    strata::prefill::Prefill::set_own_region_cap(avail);
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
     }
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;

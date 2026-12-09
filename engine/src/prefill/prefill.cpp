@@ -1904,6 +1904,8 @@ struct Prefill::Impl {
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
+    uint8_t* region_own = nullptr;           // STRATA_PF_OWN_REGION=1: dedicated VRAM copy of `region` (not borrowed)
+    uint64_t region_own_bytes = 0;
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     strata::kernels::KvHostPools stage;
@@ -2078,6 +2080,7 @@ void Prefill::release() {
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
         if (b == 0 && impl_->ple_raw_dev) { (void) cudaFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; }
     }
+    if (impl_->region_own) { (void) cudaFree(impl_->region_own); impl_->region_own = nullptr; impl_->region_own_bytes = 0; }
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
     if (impl_->fr_xq) cudaFree(impl_->fr_xq);
@@ -2497,6 +2500,14 @@ int64_t group_cap_rows(size_t T, int64_t n_expert) {
 size_t bounds_ints(int64_t n_expert) {
     return (size_t) (2 * (n_expert + n_expert / MMQ_GROUP + 2)) + (pf_group_scratch() ? (size_t) (3 * n_expert + 64) : 0);
 }
+std::atomic<uint64_t> g_own_region_cap{0};
+bool pf_own_region_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_OWN_REGION");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 // STRATA_PF_HC_REGION (unset: on for compute capability 8.0+ on a card of strata/core/nv8211.hpp; 0 off, 1 on): the hyper-connection read's scratch (xn16, lo, lo16, gated and the BF16x2 low halves) in the
 // region the attention half and the MoE half share, as a fourth set: a half's read is done with it before that half's
 // set is written, and the fused write at a half's end (gr_write_norm_rs: the next half's xn16) runs after the half's last
@@ -2625,6 +2636,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
     if (fp16_bufs(mp)) a.take<uint16_t>(Tf * K * kFF, ok);
     a.take<float>(T * K * N, ok); a.take<float>(T * kFF, ok);
     a.take<float>(T * kFF, ok); a.take<uint16_t>(T * kFF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
+    const uint64_t live_end = a.used;
     if (mp.any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
@@ -2635,7 +2647,15 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
         // set outgrows the region `carve` sizes from this, and `init` fails with "do not fit" at any chunk
         if (strata::kernels::cpu::hadamard_spec().any()) a.take<float>(T * N, ok);
     }
-    return a.used;
+    uint64_t need = a.used;
+    if (pf_hc_region() && hc_combfuse()) {
+        // STRATA_PF_HC_REGION places m.xn16 at the end of `region`; gr_combine_write_norm_rs reads Dm/w/slot_dev/shared/sg
+        // (all below `live_end`) while writing m.xn16 concurrently, so `region` must keep m.xn16 strictly past `live_end`.
+        const uint64_t xn16_bytes = (((uint64_t) T * (uint64_t) (D + (hc_pad() ? XN_PAD : 0))) * sizeof(uint16_t) + 255ull) & ~255ull;
+        const uint64_t min_disjoint = ((live_end + 255ull) & ~255ull) + xn16_bytes;
+        if (min_disjoint > need) need = min_disjoint;
+    }
+    return need;
 }
 }
 
@@ -3140,7 +3160,23 @@ bool Prefill::carve(size_t T, void* alloc) {
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz, m.tail_req),
                                            hcr ? hc_set_bytes(T, m.f16_io) : (uint64_t) 0});
-        uint8_t* base = o.take<uint8_t>((size_t) region, ok);
+        const uint64_t own_cap = g_own_region_cap.load(std::memory_order_acquire);
+        if (m.borrowed && m.region_own == nullptr && own_cap > 0 && region > 0) {
+            // Allocate once at Prefill::init (never cudaFree/cudaMalloc during relayout between requests).
+            const uint64_t alloc_sz = std::min<uint64_t>(region, own_cap);
+            void* p = nullptr;
+            if (cudaMalloc(&p, (size_t) alloc_sz) == cudaSuccess) {
+                m.region_own = static_cast<uint8_t*>(p);
+                m.region_own_bytes = alloc_sz;
+                std::fprintf(stderr, "strata prefill: STRATA_PF_OWN_REGION=1: %.2f GiB shared region in dedicated free VRAM (borrowed loan reduced)\n",
+                             (double) alloc_sz / 1073741824.0);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        uint8_t* base = (m.region_own != nullptr && region <= m.region_own_bytes)
+                            ? m.region_own
+                            : o.take<uint8_t>((size_t) region, ok);
         // No region: the sub-allocators below would each cudaMalloc their share (hundreds of MiB) on a card that has just
         // shown it has no room, and leave those buffers in `owned`. The failure is reported by the caller.
         if (base == nullptr) return false;
@@ -4065,6 +4101,9 @@ int64_t Prefill::chain_experts_streamed() const {
     return sum;
 }
 
+bool Prefill::own_region_enabled() { return pf_own_region_on(); }
+void Prefill::set_own_region_cap(uint64_t bytes) { g_own_region_cap.store(bytes, std::memory_order_release); }
+
 uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t tail) {
     return bytes_needed_impl(g, ss, chunk, false, src, tail);
 }
@@ -4120,9 +4159,11 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
-                                       moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
-                                       hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
+    const uint64_t reg = std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+                                   moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
+                                   hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0});
+    if (owned_pages || g_own_region_cap.load(std::memory_order_acquire) < reg)
+        o.take<uint8_t>((size_t) reg, ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
@@ -8522,6 +8563,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // traffic, 100% bit-exact for FP32 Dm). Check eligibility before running standalone moe_combine.
                     static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
                     const bool row_sd_on = use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off;
+                    auto ranges_overlap = [](const void* a, size_t asz, const void* b, size_t bsz) -> bool {
+                        if (!a || !b || asz == 0 || bsz == 0) return false;
+                        const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), a1 = a0 + asz;
+                        const uintptr_t b0 = reinterpret_cast<uintptr_t>(b), b1 = b0 + bsz;
+                        return a0 < b1 && b0 < a1;
+                    };
+                    const size_t xn16_bytes = (size_t) T * (size_t) ldx * sizeof(uint16_t);
+                    const bool xn16_safe =
+                        !ranges_overlap(m.xn16, xn16_bytes, m.Dm, (size_t) T * K * N * sizeof(float)) &&
+                        !ranges_overlap(m.xn16, xn16_bytes, m.slot_dev, (size_t) T * K * sizeof(int32_t)) &&
+                        !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
+                        !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
+                        !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
                     bool combine_deferred = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     {
@@ -8538,19 +8592,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                         const bool steered_m = strata::kernels::cvec().covers(l);
                         const bool fuse_m = !gr_unfused() && !loop_mat_m && next_ex_m && !(nl_m == 1 && ple_on) && !steered_m;
-                        auto ranges_overlap = [](const void* a, size_t asz, const void* b, size_t bsz) -> bool {
-                            if (!a || !b || asz == 0 || bsz == 0) return false;
-                            const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), a1 = a0 + asz;
-                            const uintptr_t b0 = reinterpret_cast<uintptr_t>(b), b1 = b0 + bsz;
-                            return a0 < b1 && b0 < a1;
-                        };
-                        const size_t xn16_bytes = (size_t) T * (size_t) ldx * sizeof(uint16_t);
-                        const bool xn16_safe =
-                            !ranges_overlap(m.xn16, xn16_bytes, m.Dm, (size_t) T * K * N * sizeof(float)) &&
-                            !ranges_overlap(m.xn16, xn16_bytes, m.slot_dev, (size_t) T * K * sizeof(int32_t)) &&
-                            !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
-                            !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
-                            !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
                         combine_deferred = !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on && !dm16_used &&
                                            !m.xn16_lo && xn16_safe && pf_fuse_combine_write_on() && T >= 64 && fuse_m;
                     }
@@ -8560,11 +8601,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
                         else if (peer_now && m.pp->sums)
                             moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
-                        else if (dm16_used && rows_cpu == 0 && hc_combfuse() && !dbg_nan)
+                        else if (dm16_used && rows_cpu == 0 && hc_combfuse() && xn16_safe && !dbg_nan)
                             comb_deferred = true;
                         else if (dm16_used && rows_cpu == 0)
                             moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
-                        else if (!dm16_used && !row_sd_on && rows_cpu == 0 && hc_combfuse() && !dbg_nan)
+                        else if (!dm16_used && !row_sd_on && rows_cpu == 0 && hc_combfuse() && xn16_safe && !dbg_nan)
                             comb_deferred_f32 = true;
                         else
                             moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
