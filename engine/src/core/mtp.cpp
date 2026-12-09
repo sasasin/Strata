@@ -542,6 +542,25 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                                  "MiB more VRAM)\n", packed, sizeof(required) / sizeof(required[0]),
                          (double) packed_bytes / 1048576.0);
     }
+#if defined(STRATA_USE_HIP)
+    // sasasin-rdna4: pack MTP's Q8_0 projections in-place as gfx12 SoA (0 MiB extra VRAM, 0-ULP bit-exact).
+    // Safe when Prefill::draft_kv uses dequant_bf16 (STRATA_MTP_BATCH_F16 != 0, the default); off when =0.
+    if (shared == nullptr && dense4_ == nullptr) {
+        const char* f16_env = std::getenv("STRATA_MTP_BATCH_F16");
+        const char* off_env = std::getenv("STRATA_MTP_GFX12_SOA");
+        if ((f16_env == nullptr || f16_env[0] != '0') && (off_env == nullptr || off_env[0] != '0')) {
+            int packed = 0;
+            for (const char* n : required)
+                for (const auto& t : tensors_)
+                    if (t.name == n && t.kind == "q8_0" &&
+                        strata::kernels::native_q8_0_gfx12_pack_in_place(dense_ + t.off, (int) t.cols, (int) t.rows))
+                        ++packed;
+            if (packed > 0)
+                std::fprintf(stderr, "strata mtp: %d of %zu Q8_0 projections packed in-place for gfx12 SoA (+0.0 MiB VRAM)\n",
+                             packed, sizeof(required) / sizeof(required[0]));
+        }
+    }
+#endif
 
     // ---- the layer's own K/V (dense attention: no indexer state is read)
     const strata::kernels::QsaShapes s = shapes_of(g);

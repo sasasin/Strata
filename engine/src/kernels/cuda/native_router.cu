@@ -433,15 +433,32 @@ __global__ void route_plan_publish(const float* __restrict__ logits, int32_t* __
     {   // --- doorbell_publish_res_kernel (k = the window's n entries)
         const int kk = n;
         int any_miss = 0;
+        __shared__ uint32_t s_tok_miss;
+        if (tid == 0) s_tok_miss = 0u;
+        __syncthreads();
         if (tid < kk) {
             const int32_t id = ids_all[tid];
             ids_out[tid] = id;
-            if (res == nullptr || id < 0 || id >= n_expert || res[id] < 0) any_miss = 1;
+            if (res == nullptr || id < 0 || id >= n_expert || res[id] < 0) {
+                any_miss = 1;
+                if (v4 >= 2) atomicOr(&s_tok_miss, 1u << (tid / 10));
+            }
         }
         if (__syncthreads_or(any_miss)) {
-            // sasasin-rdna4 STRATA_SASASIN_ROUTE_V4=1 (v4; the gfx12 exact defaults): 16-byte stores when both ends allow it (the same values; the copy to the host's mapped page
-            // took 8 of the 19 us of this launch at 4 tokens as 4-byte stores, 4 as 16-byte ones)
-            if (v4 && ((nx & 3) | (int) (reinterpret_cast<uintptr_t>(x) & 15) | (int) (reinterpret_cast<uintptr_t>(x_out) & 15)) == 0) {
+            const uint32_t miss_mask = s_tok_miss;
+            const bool aligned16 = ((nx & 3) | (int) (reinterpret_cast<uintptr_t>(x) & 15) | (int) (reinterpret_cast<uintptr_t>(x_out) & 15)) == 0;
+            const int row_n = (n_tok > 0 && (nx % n_tok) == 0) ? (nx / n_tok) : 0;
+            // sasasin-rdna4 STRATA_SASASIN_ROUTE_V4=2: copy only tokens that actually have a CPU miss (cuts PCIe copy ~5x at 95% hit rate).
+            if (v4 >= 2 && aligned16 && row_n > 0 && (row_n & 3) == 0 && miss_mask != 0u) {
+                const int row_v4 = row_n >> 2;
+                const float4* xv = reinterpret_cast<const float4*>(x);
+                float4* ov = reinterpret_cast<float4*>(x_out);
+                for (int tk = 0; tk < n_tok; ++tk) {
+                    if ((miss_mask & (1u << tk)) == 0u) continue;
+                    const int base = tk * row_v4;
+                    for (int i = tid; i < row_v4; i += 256) ov[base + i] = xv[base + i];
+                }
+            } else if (v4 && aligned16) {
                 for (int i = tid; i < nx / 4; i += 256)
                     reinterpret_cast<float4*>(x_out)[i] = reinterpret_cast<const float4*>(x)[i];
             } else {
@@ -497,7 +514,7 @@ void native_router_top10_multi_publish(const float* logits, int32_t* ids, float*
         !valid(ids, (size_t) n_tok * 10 * 4) || !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (fused publish) needs 1..8 tokens, a stream and aligned buffers");
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    static const int v4 = [] { const char* v = std::getenv("STRATA_SASASIN_ROUTE_V4"); return v != nullptr && v[0] == '1' ? 1 : 0; }();
+    static const int v4 = [] { const char* v = std::getenv("STRATA_SASASIN_ROUTE_V4"); return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0; }();
     if (plan != nullptr)
         route_plan_publish<true><<<1, dim3(32, 8), 0, s>>>(logits, ids, weights, n_tok, res_layer, n_expert, cache_base, slot_off, blob,
                                                            plan, capx, x, (int) nx, x_out, ids_out, d_seq, v4, adapt_want, adapt_land);
