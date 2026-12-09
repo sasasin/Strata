@@ -2826,8 +2826,118 @@ bool q8_packed_shape(int n_in, int n_out) {   // the shapes native_q8_0_packed_k
            n_out >= 2048;
 }
 
+#if defined(__HIPCC__)
+// RDNA4 (gfx12) in-place row-major SoA Q8_0 MMVQ (STRATA_Q8_GFX12_SOA, default ON on gfx12; 0 disables).
+// Zero extra VRAM (in-place pack in NativeDense::load, transparent dequant in dequant_bf16.cu).
+// LPR lanes per row (16 when n_in % 256 == 0, else 8 when n_in % 128 == 0): 2 lanes per Q8_0 block ->
+// LPR consecutive lanes issue 1 coalesced 256 B / 128 B global_load_dwordx4 + 4x sdot4, zero LDS, zero barriers.
+static bool q8_gfx12_soa_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_Q8_GFX12_SOA");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0' ? 1 : 0;
+        return -1;
+    }();
+    if (env == 0) return false;
+    if (env == 1) return true;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+}
+
+template <int NCOLS, int LPR>
+__global__ void __launch_bounds__(128) q8p_gfx12_mmvq_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
+                                                             const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                             int n_in, int n_out) {
+    constexpr int RPW = 32 / LPR;      // rows per wave (1 for LPR=32, 2 for LPR=16, 4 for LPR=8)
+    constexpr int RPB = 4 * RPW;       // rows per block (4 for LPR=32, 8 for LPR=16, 16 for LPR=8)
+    constexpr int BPS = LPR / 2;       // Q8_0 blocks per step (16 for LPR=32, 8 for LPR=16, 4 for LPR=8)
+    const int tid = threadIdx.x;
+    const int row = (int) blockIdx.x * RPB + (tid / LPR);
+    if (row >= n_out) return;
+    const int lt = tid & (LPR - 1);
+    const int blk_off = lt >> 1;       // 0 .. BPS-1
+    const int half_b = lt & 1;         // 0: bytes 0..15, 1: bytes 16..31
+    const int nb = n_in >> 5;
+    const int4* qs4 = reinterpret_cast<const int4*>(qs + (size_t) row * (size_t) n_in);
+    const half* drow = dpl + (size_t) row * (size_t) nb;
+    float acc[NCOLS];
+#pragma unroll
+    for (int c = 0; c < NCOLS; ++c) acc[c] = 0.0f;
+#pragma unroll 2
+    for (int kb0 = 0; kb0 < nb; kb0 += BPS) {
+        const int kb = kb0 + blk_off;
+        const int4 w = qs4[kb0 * 2 + lt];
+        const float wd = __half2float(drow[kb]);
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+            const Q81Block* xb = x + (size_t) c * nb + kb;
+            const int4 xv = reinterpret_cast<const int4*>(xb->qs)[half_b];
+            int s = 0;
+            s = STRATA_DP4A(w.x, xv.x, s);
+            s = STRATA_DP4A(w.y, xv.y, s);
+            s = STRATA_DP4A(w.z, xv.z, s);
+            s = STRATA_DP4A(w.w, xv.w, s);
+            acc[c] = fmaf(wd * __low2float(xb->ds), (float) s, acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NCOLS; ++c) {
+        float v = acc[c];
+#pragma unroll
+        for (int o = LPR >> 1; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lt == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
+template <int NCOLS>
+static void q8p_gfx12_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
+    if ((w.n_in & 511) == 0) {
+        const unsigned grid = (unsigned) ((w.n_out + 3) / 4);
+        q8p_gfx12_mmvq_kernel<NCOLS, 32><<<grid, 128, 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out);
+    } else if ((w.n_in & 255) == 0) {
+        const unsigned grid = (unsigned) ((w.n_out + 7) / 8);
+        q8p_gfx12_mmvq_kernel<NCOLS, 16><<<grid, 128, 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out);
+    } else {
+        const unsigned grid = (unsigned) ((w.n_out + 15) / 16);
+        q8p_gfx12_mmvq_kernel<NCOLS, 8><<<grid, 128, 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out);
+    }
+}
+#endif
+
 bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     auto& registry = q8_packed_registry();
+#if defined(__HIPCC__)
+    if (!registry.empty() && q8_gfx12_soa_on()) {
+        const auto found = registry.find(weights);
+        if (found != registry.end() && found->second.n_in == n_in && found->second.n_out == n_out &&
+            (n_in % 128) == 0 && ncols >= 1) {
+            validate_pointer(x_q8_1);
+            validate_pointer(y);
+            validate_stream(stream);
+            const auto* x = static_cast<const Q81Block*>(x_q8_1);
+            const auto s = static_cast<cudaStream_t>(stream);
+            for (int c0 = 0; c0 < ncols; c0 += 8) {
+                const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
+                const Q81Block* xc = x + (size_t) c0 * (size_t) (n_in >> 5);
+                float* yc = y + (size_t) c0 * (size_t) n_out;
+                switch (nc) {
+                    case 1: q8p_gfx12_launch<1>(found->second, xc, yc, s); break;
+                    case 2: q8p_gfx12_launch<2>(found->second, xc, yc, s); break;
+                    case 3: q8p_gfx12_launch<3>(found->second, xc, yc, s); break;
+                    case 4: q8p_gfx12_launch<4>(found->second, xc, yc, s); break;
+                    case 5: q8p_gfx12_launch<5>(found->second, xc, yc, s); break;
+                    case 6: q8p_gfx12_launch<6>(found->second, xc, yc, s); break;
+                    case 7: q8p_gfx12_launch<7>(found->second, xc, yc, s); break;
+                    default: q8p_gfx12_launch<8>(found->second, xc, yc, s); break;
+                }
+            }
+            launch_check();
+            return true;
+        }
+    }
+#endif
 #if !defined(__HIPCC__)
     if ((q8_sm60_on() || q8_inplace_on()) && !registry.empty()) {
         const auto found = registry.find(weights);
@@ -3051,6 +3161,9 @@ bool native_q8_0_packed_enabled() {
 }
 
 bool native_q8_0_packed_eligible(int n_in, int n_out) {
+#if defined(__HIPCC__)
+    if (q8_gfx12_soa_on() && native_q8_0_inplace_eligible(n_in, n_out)) return true;
+#endif
     if (q8_sm60_on()) return n_in >= 128 && n_in % 32 == 0 && n_out > 0;   // the Pascal kernel takes any of them
     if (q8_inplace_on() && native_q8_0_inplace_eligible(n_in, n_out)) return true;
     return q8_packed_shape(n_in, n_out);
@@ -3058,7 +3171,7 @@ bool native_q8_0_packed_eligible(int n_in, int n_out) {
 
 bool native_q8_0_inplace_enabled() {
 #if defined(__HIPCC__)
-    return false;
+    return q8_gfx12_soa_on();
 #else
     return q8_inplace_on();
 #endif
@@ -3066,8 +3179,7 @@ bool native_q8_0_inplace_enabled() {
 
 bool native_q8_0_inplace_eligible(int n_in, int n_out) {
 #if defined(__HIPCC__)
-    (void) n_in; (void) n_out;
-    return false;
+    return q8_gfx12_soa_on() && n_in >= 128 && (n_in % 128) == 0 && n_out >= 32;
 #else
     return n_in >= 128 && n_in % 32 == 0 && n_out >= q8_inplace_min_out() &&
            q8sm60::smem_bytes(q8sm60::MAX_COLS, n_in) <= q8sm60::device_max_smem();

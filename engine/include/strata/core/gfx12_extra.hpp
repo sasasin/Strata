@@ -122,6 +122,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(
     t.push_back({"STRATA_PF_F16", "2"});
     t.push_back({"STRATA_PF_GEMM_WIDE", "2"});
     t.push_back({"STRATA_SELECT_QT", "2"});
+    t.push_back({"STRATA_SELECT_ALT_MIN_TOKENS", "8192"});
     return t;
 }
 

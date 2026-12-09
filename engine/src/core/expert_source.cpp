@@ -1352,6 +1352,9 @@ void FileExpertSource::io_stop() {
 }
 
 void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
+    // sasasin FASTLOAD: while Phase 2 is still filling the RAM complement, do not flood the drive with speculative
+    // file-tier read-ahead (cost 1.3-4.9 GB of mostly unused preads during the first request).
+    if (ahead && complement_bg_active_.load(std::memory_order_acquire)) return;
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (io_q_.size() >= 512) {   // the predictions run ahead of the reads: the oldest are the stalest
@@ -1688,7 +1691,50 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     return true;
 }
 
+void FileExpertSource::bg_stop_join() {
+    complement_bg_stop_.store(true, std::memory_order_release);
+    complement_bg_pause_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(complement_bg_mu_);
+        complement_bg_cv_.notify_all();
+    }
+    if (complement_bg_thread_.joinable()) complement_bg_thread_.join();
+    complement_bg_active_.store(false, std::memory_order_release);
+}
+
+void FileExpertSource::set_bg_paused(bool paused) {
+    if (!complement_bg_active_.load(std::memory_order_acquire)) return;
+    complement_bg_pause_.store(paused, std::memory_order_release);
+    if (!paused) {
+        std::lock_guard<std::mutex> lk(complement_bg_mu_);
+        complement_bg_cv_.notify_all();
+    }
+}
+
+void FileExpertSource::set_bg_in_request(bool in_req) {
+    if (!complement_bg_active_.load(std::memory_order_acquire)) return;
+    complement_bg_in_req_.store(in_req, std::memory_order_release);
+    if (!in_req) {
+        std::lock_guard<std::mutex> lk(complement_bg_mu_);
+        complement_bg_cv_.notify_all();
+    }
+}
+
+void FileExpertSource::release_bg_after_ready() {
+    set_bg_paused(false);
+}
+
+void FileExpertSource::wait_complement_ready() {
+    if (!complement_bg_active_.load(std::memory_order_acquire)) return;
+    complement_bg_urgent_.store(true, std::memory_order_release);
+    complement_bg_pause_.store(false, std::memory_order_release);
+    std::unique_lock<std::mutex> lk(complement_bg_mu_);
+    complement_bg_cv_.notify_all();
+    complement_bg_cv_.wait(lk, [&] { return !complement_bg_active_.load(std::memory_order_acquire); });
+}
+
 void FileExpertSource::close() {
+    bg_stop_join();
     prefetch_end();
     ram_stop();
     io_stop();
@@ -4801,11 +4847,17 @@ bool FileExpertSource::pin_cache_complement(
     // (an unbuffered file tier's copy_from_files reads the drive: the cached layers need the mapping)
     const int64_t pf_layers = onepass && !role_ptr_.empty() && !unmapped_ && direct_.empty()
                                   ? std::min<int64_t>(fastload_pf_layers().load(), n_layers_) : 0;
+    const bool bg_comp = onepass && late_register && fastload_bg_complement_on() &&
+                         std::getenv("STRATA_VERIFY_COMPLEMENT") == nullptr &&
+                         n_layers_ > 0 && (size_t) n_layers_ <= kMaxBgLayers;
     std::atomic<int64_t> next_cached{0};
     if (onepass) next_layer.store(pf_layers);   // the drive's layers; the cached ones go through next_cached
     uint64_t onepass_maxb = 0;
     for (uint64_t b : layer_blob_bytes_) onepass_maxb = std::max(onepass_maxb, b);
     auto onepass_worker = [&]() {
+#if defined(__linux__)
+        fastload_unpin_thread(false);   // main thread is pinned to CPU 0 (--host-core first); let I/O workers spread out
+#endif
         // per thread: page-locked staging for the slots' blobs that the RAM copy does not keep, and a stream for their copies
         static const size_t kBatch = [] {
             const char* v = std::getenv("STRATA_SASASIN_ONEPASS_BATCH");
@@ -4876,6 +4928,9 @@ bool FileExpertSource::pin_cache_complement(
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
                 const uint64_t offset = offsets[index];
                 const int32_t slot = eslot[(size_t) expert];
+                // Phase 1: on cold drive layers, read ONLY GPU-cache (+ lend) blobs; on layers already in page cache
+                // (cached_layer), copy non-GPU complement blobs too (fast RAM memcpy) so we can release page cache right away.
+                if (bg_comp && !cached_layer && slot < 0) continue;
                 if (offset == kNoComplement && slot < 0) continue;
                 uint8_t* dst;
                 if (offset != kNoComplement) {
@@ -4921,10 +4976,11 @@ bool FileExpertSource::pin_cache_complement(
             const int64_t done = layers_done.fetch_add(1) + 1;
             if (done % 8 == 0 || done == n_layers_)
                 std::fprintf(stderr, "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s; one pass: "
-                                     "%.2f GiB into the GPU cache)\n",
+                                     "%.2f GiB into the GPU cache%s)\n",
                              (long long) done, (long long) n_layers_, (double) copied.load() / 1073741824.0,
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count(),
-                             (double) onepass_bytes.load() / 1073741824.0);
+                             (double) onepass_bytes.load() / 1073741824.0,
+                             bg_comp ? ", phase 1" : "");
         }
         if (st != nullptr) { (void) cudaStreamSynchronize(st); (void) cudaStreamDestroy(st); }
         if (stage != nullptr) {
@@ -5031,6 +5087,57 @@ bool FileExpertSource::pin_cache_complement(
         }
     };
     {
+        // sasasin FASTLOAD bg_comp: pre-fault all 2 MiB THP chunks of complement_arena_ that Phase 1 does not write,
+        // completely overlapped with Phase 1's NVMe reads (0.0 s wall-time cost, zero data race on disjoint 2 MiB
+        // chunks). Then Phase 1 finishes with a single ~0.3 s cudaHostRegister, so Phase 2 has zero page faults,
+        // zero THP compaction, and zero AMD KFD GPU eviction pauses.
+        std::vector<std::thread> pf_pool;
+        std::vector<uint8_t> p1_2m;
+        if (bg_comp && bytes > 0) {
+            constexpr uint64_t k2M = 2ull << 20;
+            const size_t n2m = (size_t) ((bytes + k2M - 1) / k2M);
+            p1_2m.assign(n2m, 0);
+            for (int64_t l = 0; l < n_layers_; ++l) {
+                const uint64_t bb = layer_blob_bytes_[(size_t) l];
+                if (l < pf_layers) {
+                    for (int64_t e = 0; e < n_expert_; ++e) {
+                        const uint64_t off = offsets[(size_t) l * (size_t) n_expert_ + (size_t) e];
+                        if (off == kNoComplement) continue;
+                        const size_t c0 = (size_t) (off / k2M);
+                        const size_t c1 = (size_t) ((off + bb - 1) / k2M);
+                        for (size_t c = c0; c <= c1 && c < n2m; ++c) p1_2m[c] = 1;
+                    }
+                } else if ((size_t) l < deferred_.size()) {
+                    for (const auto& [e, sl] : deferred_[(size_t) l]) {
+                        if (e < 0 || e >= n_expert_) continue;
+                        const uint64_t off = offsets[(size_t) l * (size_t) n_expert_ + (size_t) e];
+                        if (off == kNoComplement) continue;
+                        const size_t c0 = (size_t) (off / k2M);
+                        const size_t c1 = (size_t) ((off + bb - 1) / k2M);
+                        for (size_t c = c0; c <= c1 && c < n2m; ++c) p1_2m[c] = 1;
+                    }
+                }
+            }
+            const int pf_nt = 4;
+            for (int t = 0; t < pf_nt; ++t) {
+                pf_pool.emplace_back([host, bytes, n2m, t, pf_nt, &p1_2m] {
+#if defined(__linux__)
+                    fastload_unpin_thread(true, true);
+#endif
+                    constexpr uint64_t k2M = 2ull << 20;
+                    constexpr uint64_t k4K = 4096;
+                    const size_t per = (n2m + (size_t) pf_nt - 1) / (size_t) pf_nt;
+                    const size_t lo = (size_t) t * per;
+                    const size_t hi = std::min(n2m, lo + per);
+                    for (size_t c = lo; c < hi; ++c) {
+                        if (p1_2m[c]) continue;
+                        const uint64_t b0 = (uint64_t) c * k2M;
+                        const uint64_t b1 = std::min<uint64_t>(bytes, b0 + k2M);
+                        for (uint64_t a = b0; a < b1; a += k4K) ((volatile uint8_t*) host)[a] = 0;
+                    }
+                });
+            }
+        }
         const int sthreads = [] {
             const char* v = std::getenv("STRATA_SASASIN_LOAD_THREADS");
             return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 4;
@@ -5040,11 +5147,184 @@ bool FileExpertSource::pin_cache_complement(
         for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
         worker();
         for (auto& t : pool) t.join();
+        for (auto& t : pf_pool) t.join();
     }
     if (onepass && !failed.load()) {
         if (cudaDeviceSynchronize() != cudaSuccess) {
             (void) cudaGetLastError();
             fail("FileExpertSource: FASTLOAD one pass: the GPU cache's copies failed");
+        } else if (bg_comp) {
+            // Phase 1 finished: GPU expert cache (and lend-region RAM copies + cached_layers) are populated and synced,
+            // and the entire complement_arena_ is already THP-faulted. Pin the whole arena once now (~0.3 s with 2 MiB
+            // THP) so Phase 2 writes into already-pinned THP memory with zero page faults and zero KFD eviction pauses.
+            const auto reg_t0 = std::chrono::steady_clock::now();
+            uint64_t pin_done = 0;
+            const uint8_t* dev_ptr = nullptr;
+            if (cudaHostRegister(arena, (size_t) bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+                void* alias = nullptr;
+                if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
+                    dev_ptr = (const uint8_t*) alias;
+                    pin_done = bytes;
+                } else {
+                    (void) cudaGetLastError();
+                    (void) cudaHostUnregister(arena);
+                }
+            }
+            (void) cudaGetLastError();
+            uint64_t bg_locked = 0;
+            if (pin_done < bytes) {
+                const strata::platform::LockResult lr = strata::platform::lock_resident((uint8_t*) arena, bytes);
+                bg_locked = lr.locked_bytes;
+            }
+            const double reg_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_t0).count();
+            std::vector<uint8_t> done_map((size_t) blobs_, 0);
+            for (int64_t l = 0; l < n_layers_ && (size_t) l < deferred_.size(); ++l) {
+                for (const auto& [e, sl] : deferred_[(size_t) l]) {
+                    if (e >= 0 && e < n_expert_) done_map[(size_t) l * (size_t) n_expert_ + (size_t) e] = 1;
+                }
+            }
+            // Cached layers (0..pf_layers-1) had ALL their experts copied in Phase 1 already.
+            for (int64_t l = 0; l < pf_layers && l < n_layers_; ++l) {
+                for (int64_t e = 0; e < n_expert_; ++e)
+                    done_map[(size_t) l * (size_t) n_expert_ + (size_t) e] = 1;
+            }
+            deferred_cache_ = nullptr;
+            deferred_.clear();
+            const int bg_threads = [&] {
+                const char* v = std::getenv("STRATA_SASASIN_LOAD_THREADS");
+                return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 4;
+            }();
+            complement_arena_ = arena;
+            complement_host_ = host;
+            complement_device_ = dev_ptr;
+            complement_bytes_ = bytes;
+            complement_offsets_ = std::move(offsets);
+            complement_pinned_ = pin_done >= bytes && bytes > 0;
+            complement_pin_limit_ = complement_pinned_ ? bytes : 0;
+            complement_registered_ = complement_pinned_;
+            complement_partial_ = false;
+            complement_locked_ = bg_locked;
+            complement_lock_off_ = complement_pinned_ ? bytes : 0;
+            complement_lent_slots_ = (lend ? n_slots - keep_from : budget_lent) + stage_lent;
+            for (size_t l = 0; l < kMaxBgLayers; ++l)
+                complement_layer_ready_[l].store((int64_t) l < pf_layers, std::memory_order_relaxed);
+            complement_ready_.store(false, std::memory_order_relaxed);
+            complement_bg_stop_.store(false, std::memory_order_relaxed);
+            // Start PAUSED until Verifier::init + graph capture finish and READY is printed (generate.cpp calls
+            // release_bg_after_ready()), so Phase 2 never competes with graph capture.
+            complement_bg_pause_.store(true, std::memory_order_relaxed);
+            complement_bg_in_req_.store(false, std::memory_order_relaxed);
+            complement_bg_urgent_.store(false, std::memory_order_relaxed);
+            complement_bg_active_.store(true, std::memory_order_release);
+            const double p1_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count();
+            const uint64_t p1_comp = copied.load();
+            std::fprintf(stderr, "FileExpertSource: FASTLOAD phase 1: %llu GPU cache slots (%.2f GiB) + %.2f GiB RAM copies in %.1f s "
+                                 "(%d cached layers, %.2f GiB %s in %.2f s); remaining %.2f GiB queued for background after READY\n",
+                         (unsigned long long) onepass_slots.load(), (double) onepass_bytes.load() / 1073741824.0,
+                         (double) p1_comp / 1073741824.0, p1_s, cached_layers.load(),
+                         (double) pinned_bytes() / 1073741824.0, complement_pinned_ ? "page-locked" : "locked", reg_s,
+                         (double) (bytes > p1_comp ? bytes - p1_comp : 0) / 1073741824.0);
+            std::fflush(stderr);
+            complement_bg_thread_ = std::thread([this, done_map = std::move(done_map), pf_layers, bg_threads, pin_t0]() {
+#if defined(__linux__)
+                fastload_unpin_thread(true, true);   // run on aux CPUs (SMT siblings) so CPU 0 and pool workers 1..11 stay untouched
+#endif
+                // Wait until READY has been printed (or wait_complement_ready() is called) before touching RAM/disk
+                {
+                    std::unique_lock<std::mutex> lk(complement_bg_mu_);
+                    complement_bg_cv_.wait(lk, [&] {
+                        return !complement_bg_pause_.load(std::memory_order_acquire) ||
+                               complement_bg_urgent_.load(std::memory_order_acquire) ||
+                               complement_bg_stop_.load(std::memory_order_acquire);
+                    });
+                }
+                const auto bg_t0 = std::chrono::steady_clock::now();
+                std::atomic<int64_t> bg_next_layer{pf_layers};
+                std::atomic<bool> bg_failed{false};
+                std::atomic<uint64_t> bg_copied{0};
+                static const size_t kBgBatch = [] {
+                    const char* v = std::getenv("STRATA_SASASIN_ONEPASS_BATCH");
+                    return v != nullptr && std::atoi(v) > 0 ? (size_t) std::atoi(v) : (size_t) 64;
+                }();
+                auto wait_unpaused = [&] {
+                    if (!complement_bg_pause_.load(std::memory_order_acquire) ||
+                        complement_bg_urgent_.load(std::memory_order_acquire) ||
+                        complement_bg_stop_.load(std::memory_order_acquire))
+                        return;
+                    std::unique_lock<std::mutex> lk(complement_bg_mu_);
+                    complement_bg_cv_.wait(lk, [&] {
+                        return !complement_bg_pause_.load(std::memory_order_acquire) ||
+                               complement_bg_urgent_.load(std::memory_order_acquire) ||
+                               complement_bg_stop_.load(std::memory_order_acquire);
+                    });
+                };
+                auto bg_work = [&] {
+#if defined(__linux__)
+                    fastload_unpin_thread(true, true);
+#endif
+                    std::vector<Fill> batch;
+                    batch.reserve(kBgBatch);
+                    for (;;) {
+                        if (complement_bg_stop_.load(std::memory_order_acquire) || bg_failed.load(std::memory_order_acquire)) break;
+                        const int64_t layer = bg_next_layer.fetch_add(1);
+                        if (layer >= n_layers_) break;
+                        const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
+                        batch.clear();
+                        auto flush = [&]() -> bool {
+                            if (batch.empty()) return true;
+                            wait_unpaused();
+                            if (complement_bg_stop_.load(std::memory_order_acquire)) return false;
+                            if (!read_direct(batch.data(), batch.size(), sdirect_.empty() ? nullptr : &sdirect_)) {
+                                for (const Fill& f : batch)
+                                    if (!copy_from_files(f.layer, f.e, f.dst)) return false;
+                            }
+                            bg_copied.fetch_add(blob_bytes * (uint64_t) batch.size(), std::memory_order_relaxed);
+                            batch.clear();
+                            return true;
+                        };
+                        for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                            if (complement_bg_stop_.load(std::memory_order_acquire) || bg_failed.load(std::memory_order_acquire)) break;
+                            const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                            if (done_map[idx]) continue;
+                            const uint64_t off = complement_offsets_[idx];
+                            if (off == kNoComplement) continue;
+                            batch.push_back({0, layer, expert, (uint8_t*) complement_host_ + (size_t) off});
+                            if (batch.size() == kBgBatch && !flush()) {
+                                if (!complement_bg_stop_.load(std::memory_order_acquire)) bg_failed.store(true);
+                                break;
+                            }
+                        }
+                        if (!complement_bg_stop_.load(std::memory_order_acquire) && !bg_failed.load(std::memory_order_acquire)) {
+                            if (!flush()) {
+                                if (!complement_bg_stop_.load(std::memory_order_acquire)) bg_failed.store(true);
+                            } else {
+                                complement_layer_ready_[(size_t) layer].store(true, std::memory_order_release);
+                            }
+                        }
+                    }
+                };
+                const int nt = (int) std::max<int64_t>(1, std::min<int64_t>(bg_threads, n_layers_));
+                std::vector<std::thread> pool;
+                for (int i = 1; i < nt; ++i) pool.emplace_back(bg_work);
+                bg_work();
+                for (auto& t : pool) t.join();
+                if (!complement_bg_stop_.load(std::memory_order_acquire) && !bg_failed.load(std::memory_order_acquire)) {
+                    close_startup_direct();
+                    complement_ready_.store(true, std::memory_order_release);
+                    const double bg_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - bg_t0).count();
+                    const double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count();
+                    std::fprintf(stderr, "FileExpertSource: FASTLOAD phase 2 ready: %.2f GiB copied in %.1f s (%.1f s total, already %s)\n",
+                                 (double) bg_copied.load() / 1073741824.0, bg_s, tot_s,
+                                 complement_pinned_ ? "page-locked" : "locked");
+                    std::fflush(stderr);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(complement_bg_mu_);
+                    complement_bg_active_.store(false, std::memory_order_release);
+                    complement_bg_cv_.notify_all();
+                }
+            });
+            return true;
         } else {
             std::fprintf(stderr, "FileExpertSource: FASTLOAD one pass: %llu GPU cache slots (%.2f GiB) written from the same reads; "
                                  "%d of %lld layers came from the start's prefetch (page cache)\n",
@@ -5191,11 +5471,16 @@ bool FileExpertSource::pin_cache_complement(
 
 const uint8_t* FileExpertSource::resident_blob(size_t index) const {
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host;
+    if (!complement_ready_.load(std::memory_order_acquire)) {
+        if (!complement_bg_active_.load(std::memory_order_acquire)) return nullptr;
+        const size_t layer = n_expert_ > 0 ? index / (size_t) n_expert_ : kMaxBgLayers;
+        if (layer >= kMaxBgLayers || !complement_layer_ready_[layer].load(std::memory_order_acquire)) return nullptr;
+    }
     return detail::cache_complement_blob_or_fallback(index, complement_offsets_, complement_host_, nullptr);
 }
 
 bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
-    if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    if (!complement_avail_() || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     return resident_blob(index) != nullptr;
 }
@@ -5575,7 +5860,7 @@ int64_t FileExpertSource::commit_flip() {
 }
 
 const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) const {
-    if (!complement_ready_ || complement_host_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ ||
+    if (!complement_avail_() || complement_host_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ ||
         expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (index >= complement_offsets_.size()) return nullptr;
@@ -5584,7 +5869,7 @@ const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) co
 
 const uint8_t* FileExpertSource::blob_stable(int64_t layer, int64_t expert) {
     if (io_pf_ && role_ptr_.empty() && direct_.empty()) {
-        if (complement_ready_ && layer >= 0 && expert >= 0 && layer < n_layers_ && expert < n_expert_) {
+        if (complement_avail_() && layer >= 0 && expert >= 0 && layer < n_layers_ && expert < n_expert_) {
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr)) return blob(layer, expert);
         }
@@ -5603,7 +5888,7 @@ int FileExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
         layer >= n_layers_ || expert >= n_expert_)
         return 0;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-    if (complement_ready_ && (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr))) return 0;
+    if (complement_avail_() && (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr))) return 0;
     Span sp[3];
     const int ns = spans(layer, expert, sp);
     for (int i = 0; i < ns; ++i) out[i] = {sp[i].p, sp[i].n, sp[i].at};
@@ -5619,7 +5904,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint8_t* result = nullptr;
     bool from_files = true;
-    if (complement_ready_) {
+    if (complement_avail_()) {
         result = resident_blob(index);
         if (result != nullptr) {
             ram_reads_.fetch_add(1, std::memory_order_relaxed);

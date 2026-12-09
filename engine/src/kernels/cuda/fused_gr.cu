@@ -18,7 +18,9 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/dp4a.hpp"
 #include "s26_tsum.cuh"
+#include <unordered_map>
 
 #include <cuda_fp16.h>
 #if !defined(__HIPCC__)
@@ -2412,6 +2414,327 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
     if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);   // S26 STRATA_QFUSE
 }
 
+
+#if defined(__HIPCC__)
+// ---- RDNA4 (gfx12) T32-SoA Q8_0 hyper-connection kernels (STRATA_HC_Q8_SOA, default ON on gfx12; 0 disables) ----
+// Exact same byte count as GGUF Q8_0 (0 extra VRAM):
+//   qs_t (offset 0, M*K bytes): int4 [M/32][K/32][2][32]  -> 32 lanes read 512 contiguous bytes in 1 dwordx4 load
+//   d_t  (offset M*K, M*(K/32)*2 bytes): uint32_t [M/32][K/64][32] -> paired half2 scales, 128 B coalesced load
+struct HcSoaShape { int64_t K, M; };
+static std::mutex g_hc_soa_mu;
+static std::unordered_map<const void*, HcSoaShape> g_hc_soa_map;
+static std::atomic<bool> g_hc_soa_any{false};
+
+static bool hc_soa_lookup(const void* p, HcSoaShape* out = nullptr) {
+    if (!g_hc_soa_any.load(std::memory_order_acquire) || p == nullptr) return false;
+    std::lock_guard<std::mutex> lk(g_hc_soa_mu);
+    const auto it = g_hc_soa_map.find(p);
+    if (it == g_hc_soa_map.end()) return false;
+    if (out) *out = it->second;
+    return true;
+}
+
+__global__ void __launch_bounds__(256) gr_pack_q8_t32_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                                             int K, int M) {
+    const int nb = K >> 5;
+    const int ntm = M >> 5;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t idx = (int64_t) blockIdx.x * 8 + warp;
+    const int64_t total = (int64_t) ntm * (nb >> 1);
+    if (idx >= total) return;
+    const int tile_m = (int) (idx / (nb >> 1));
+    const int k2 = (int) (idx - (int64_t) tile_m * (nb >> 1));
+    const int row = tile_m * 32 + lane;
+    const uint8_t* b0 = src + ((size_t) row * nb + (2 * k2)) * 34;
+    const uint8_t* b1 = b0 + 34;
+    const uint16_t d0 = (uint16_t) b0[0] | ((uint16_t) b0[1] << 8);
+    const uint16_t d1 = (uint16_t) b1[0] | ((uint16_t) b1[1] << 8);
+    int4 q0a, q0b, q1a, q1b;
+    __builtin_memcpy(&q0a, b0 + 2, 16);
+    __builtin_memcpy(&q0b, b0 + 18, 16);
+    __builtin_memcpy(&q1a, b1 + 2, 16);
+    __builtin_memcpy(&q1b, b1 + 18, 16);
+    int4* qs_t = reinterpret_cast<int4*>(dst);
+    uint32_t* d_t = reinterpret_cast<uint32_t*>(dst + (size_t) M * (size_t) K);
+    const size_t base0 = ((size_t) tile_m * nb + (2 * k2)) * 2;
+    qs_t[(base0 + 0) * 32 + lane] = q0a;
+    qs_t[(base0 + 1) * 32 + lane] = q0b;
+    qs_t[(base0 + 2) * 32 + lane] = q1a;
+    qs_t[(base0 + 3) * 32 + lane] = q1b;
+    d_t[((size_t) tile_m * (nb >> 1) + k2) * 32 + lane] = (uint32_t) d0 | ((uint32_t) d1 << 16);
+}
+
+__global__ void __launch_bounds__(256) gr_dequant_q8_t32_kernel(const uint8_t* __restrict__ src, uint16_t* __restrict__ out,
+                                                                int K, int M) {
+    const int nb = K >> 5;
+    const int ntm = M >> 5;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t idx = (int64_t) blockIdx.x * 8 + warp;
+    const int64_t total = (int64_t) ntm * nb;
+    if (idx >= total) return;
+    const int tile_m = (int) (idx / nb);
+    const int kb = (int) (idx - (int64_t) tile_m * nb);
+    const int4* qs_t = reinterpret_cast<const int4*>(src);
+    const uint32_t* d_t = reinterpret_cast<const uint32_t*>(src + (size_t) M * (size_t) K);
+    const uint32_t d01 = d_t[((size_t) tile_m * (nb >> 1) + (kb >> 1)) * 32 + lane];
+    const float d = __half2float(__ushort_as_half((unsigned short) ((kb & 1) ? (d01 >> 16) : (d01 & 0xffffu))));
+    const size_t base = ((size_t) tile_m * nb + kb) * 2;
+    const int4 qa = qs_t[(base + 0) * 32 + lane];
+    const int4 qb = qs_t[(base + 1) * 32 + lane];
+    const int w[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+    const int row = tile_m * 32 + lane;
+    uint16_t* dst = out + (size_t) row * K + (size_t) kb * 32;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t u = (uint32_t) w[j];
+        dst[4 * j + 0] = bf16_from_f32(d * (float) (int8_t) (u & 255u));
+        dst[4 * j + 1] = bf16_from_f32(d * (float) (int8_t) ((u >> 8) & 255u));
+        dst[4 * j + 2] = bf16_from_f32(d * (float) (int8_t) ((u >> 16) & 255u));
+        dst[4 * j + 3] = bf16_from_f32(d * (float) (int8_t) (u >> 24));
+    }
+}
+
+template <int T>
+__global__ void __launch_bounds__(128, 4) gr_down_q8_soa_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+    constexpr int KC_B = Q8_KC / 32;        // 20 Q8_0 blocks per K-chunk
+    constexpr int NB_ALL = D / 32;          // 320 Q8_0 blocks across D
+    __shared__ __align__(16) int8_t xs_q[T][KC_B][32];
+    __shared__ float xs_d[T][KC_B];
+    __shared__ float wsum[4][T][32];
+    __shared__ float red[4][T];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
+    const bool inj = rg == Q8_RG;
+
+    if (inj) {
+        if (m.a[0].w_inject == nullptr || warp >= HC) return;
+        float acc[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+        for (int kb = 0; kb < KC_B; ++kb) {
+            const int col = kc * Q8_KC + kb * 32 + lane;
+            const float g = m.a[0].w_norm[col];
+            const float w = __uint_as_float((uint32_t) m.a[0].w_inject[(size_t) warp * D + col] << 16);
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const FusedGrArgs& a = m.a[k];
+                float r = a.R[col];
+                if (a.apply) r = fmaf(a.bo_prev[col - c * N], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), r);
+                acc[k] = fmaf(w, r * g, acc[k]);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float v = warp_sum(acc[k]);
+            if (lane == 0) part[((size_t) k * Q8_NKC + kc) * PR + LR + warp] = v;
+        }
+        return;
+    }
+
+    // Single-pass load R + bo_prev + w_norm -> accumulate ssp AND quantize directly into LDS xs_q/xs_d (0 xs[] LDS!)
+    float ssp[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) ssp[k] = 0.0f;
+#pragma nounroll
+    for (int j = 0; j < (KC_B / 4); ++j) {
+        const int kb = warp * (KC_B / 4) + j;
+        const int col = kc * Q8_KC + kb * 32 + lane;
+        const float g = m.a[0].w_norm[col];
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const FusedGrArgs& a = m.a[k];
+            float r = a.R[col];
+            if (a.apply) r = fmaf(a.bo_prev[col - c * N], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), r);
+            ssp[k] = fmaf(r, r, ssp[k]);
+            const float xv = r * g;
+            float amax = fabsf(xv);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float d = amax * (1.0f / 127.0f);
+            const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            xs_q[k][kb][lane] = (int8_t) __float2int_rn(xv * id);
+            if (lane == 0) xs_d[k][kb] = d;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        const float v = warp_sum(ssp[k]);
+        if (lane == 0) red[warp][k] = v;
+    }
+    __syncthreads();
+    if (rg == 0 && t < T) {
+        float s = 0.0f;
+        for (int w = 0; w < 4; ++w) s += red[w][t];
+        ssg[t * Q8_NKC + kc] = s;
+    }
+
+    // Balanced 5-block dot product per warp (4 warps * 5 = 20 blocks = Q8_KC, 0% warp imbalance)
+    const int4* qs_t = reinterpret_cast<const int4*>(m.a[0].q8_down);
+    const uint32_t* d_t = reinterpret_cast<const uint32_t*>(m.a[0].q8_down + (size_t) LR * (size_t) D);
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+    const int kb_base = kc * KC_B;
+    constexpr int B_PER_W = KC_B / 4;       // 5 blocks per warp
+#pragma nounroll
+    for (int j = 0; j < B_PER_W; ++j) {
+        const int loc_kb = warp * B_PER_W + j;
+        const int kb = kb_base + loc_kb;
+        const uint32_t d01 = d_t[((size_t) rg * (NB_ALL >> 1) + (kb >> 1)) * 32 + lane];
+        const float wd = __half2float(__ushort_as_half((unsigned short) ((kb & 1) ? (d01 >> 16) : (d01 & 0xffffu))));
+        const size_t base = ((size_t) rg * NB_ALL + kb) * 2;
+        const int4 wa = qs_t[(base + 0) * 32 + lane];
+        const int4 wb = qs_t[(base + 1) * 32 + lane];
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const int* x0 = reinterpret_cast<const int*>(xs_q[k][loc_kb]);
+            int s0 = 0;
+            s0 = STRATA_DP4A(wa.x, x0[0], s0); s0 = STRATA_DP4A(wa.y, x0[1], s0);
+            s0 = STRATA_DP4A(wa.z, x0[2], s0); s0 = STRATA_DP4A(wa.w, x0[3], s0);
+            s0 = STRATA_DP4A(wb.x, x0[4], s0); s0 = STRATA_DP4A(wb.y, x0[5], s0);
+            s0 = STRATA_DP4A(wb.z, x0[6], s0); s0 = STRATA_DP4A(wb.w, x0[7], s0);
+            acc[k] = fmaf(wd * xs_d[k][loc_kb], (float) s0, acc[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) wsum[warp][k][lane] = acc[k];
+    __syncthreads();
+    if (warp == 0) {
+        const int row = rg * 32 + lane;
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float sum = wsum[0][k][lane] + wsum[1][k][lane] + wsum[2][k][lane] + wsum[3][k][lane];
+            part[((size_t) k * Q8_NKC + kc) * PR + row] = sum;
+        }
+    }
+}
+
+template <int T>
+__global__ void __launch_bounds__(128, 4) gr_up_q8_soa_kernel(GrMulti m, const float* __restrict__ part,
+                                                              const float* __restrict__ ssg) {
+    constexpr int NB_LR = LR / 32;          // 10 Q8_0 blocks per up row
+    constexpr int NP_LR = NB_LR / 2;        // 5 pairs of Q8_0 blocks
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float g_s[T][HC][32];
+    __shared__ float rsS[T][HC];
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * 32;
+    const float eps = m.a[0].eps;
+    const bool has_inj = blockIdx.x == 0 && (m.a[0].w_inject != nullptr || m.a[0].q8_inject != nullptr);
+    if (t < T * HC) {
+        const int k = t / HC, c = t - k * HC;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
+        const float r = rsqrtf(ss / (float) N + eps);
+        rsS[k][c] = r;
+        if (blockIdx.x == 0) {
+#pragma unroll
+            for (int kk = 0; kk < T; ++kk)
+                if (kk == k) m.a[kk].rs[c] = r;
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < T * PR; i += 128) {
+        const int k = i / PR, r = i - k * PR;
+        if (r >= LR && !has_inj) continue;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+            sum = fmaf(rsS[k][c], p, sum);
+        }
+        if (r < LR) {
+            const float x = sum / (float) HC;
+            lo[k][r] = x / (1.0f + __expf(-x));
+        } else {
+#pragma unroll
+            for (int kk = 0; kk < T; ++kk)
+                if (kk == k) m.a[kk].inject_out[r - LR] = sum;
+        }
+    }
+    __syncthreads();
+
+    // Wave `c = warp` (0..3) owns stream c, lane `dd = lane` (0..31) owns column d0 + dd.
+    // Exact FP32 `lo` (zero activation quantization -> 0 KL!) with 512 B coalesced dwordx4 weight loads.
+    const int c = warp;
+    const int tile_m = c * (N >> 5) + blockIdx.x;
+    const int4* qs_t = reinterpret_cast<const int4*>(m.a[0].q8_up);
+    const uint32_t* d_t = reinterpret_cast<const uint32_t*>(m.a[0].q8_up + (size_t) D * (size_t) LR);
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+    auto dot16 = [&](const int4& w, float wd, int v0) {
+        const uint32_t q0 = (uint32_t) w.x, q1 = (uint32_t) w.y, q2 = (uint32_t) w.z, q3 = (uint32_t) w.w;
+        const float4 f0 = q8_four(q0, wd), f1 = q8_four(q1, wd), f2 = q8_four(q2, wd), f3 = q8_four(q3, wd);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float4 x0 = *reinterpret_cast<const float4*>(&lo[k][v0 + 0]);
+            const float4 x1 = *reinterpret_cast<const float4*>(&lo[k][v0 + 4]);
+            const float4 x2 = *reinterpret_cast<const float4*>(&lo[k][v0 + 8]);
+            const float4 x3 = *reinterpret_cast<const float4*>(&lo[k][v0 + 12]);
+            acc[k] = fmaf(f0.x, x0.x, acc[k]); acc[k] = fmaf(f0.y, x0.y, acc[k]);
+            acc[k] = fmaf(f0.z, x0.z, acc[k]); acc[k] = fmaf(f0.w, x0.w, acc[k]);
+            acc[k] = fmaf(f1.x, x1.x, acc[k]); acc[k] = fmaf(f1.y, x1.y, acc[k]);
+            acc[k] = fmaf(f1.z, x1.z, acc[k]); acc[k] = fmaf(f1.w, x1.w, acc[k]);
+            acc[k] = fmaf(f2.x, x2.x, acc[k]); acc[k] = fmaf(f2.y, x2.y, acc[k]);
+            acc[k] = fmaf(f2.z, x2.z, acc[k]); acc[k] = fmaf(f2.w, x2.w, acc[k]);
+            acc[k] = fmaf(f3.x, x3.x, acc[k]); acc[k] = fmaf(f3.y, x3.y, acc[k]);
+            acc[k] = fmaf(f3.z, x3.z, acc[k]); acc[k] = fmaf(f3.w, x3.w, acc[k]);
+        }
+    };
+#pragma nounroll
+    for (int k2 = 0; k2 < NP_LR; ++k2) {
+        const uint32_t d01 = d_t[((size_t) tile_m * NP_LR + k2) * 32 + lane];
+        const float2 d2 = __half22float2(*reinterpret_cast<const half2*>(&d01));
+        const size_t base = ((size_t) tile_m * NB_LR + 2 * k2) * 2;
+        const int v_base = (2 * k2) * 32;
+        dot16(qs_t[(base + 0) * 32 + lane], d2.x, v_base + 0);
+        dot16(qs_t[(base + 1) * 32 + lane], d2.x, v_base + 16);
+        dot16(qs_t[(base + 2) * 32 + lane], d2.y, v_base + 32);
+        dot16(qs_t[(base + 3) * 32 + lane], d2.y, v_base + 48);
+    }
+    const int idx = c * N + d0 + lane;
+    const float wn = m.a[0].w_norm[idx];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        const FusedGrArgs& a = m.a[k];
+        float rv = a.R[idx];
+        if (a.apply) {
+            rv = fmaf(a.bo_prev[d0 + lane], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
+            a.R_out[idx] = rv;
+        }
+        g_s[k][c][lane] = rv * wn * rsS[k][c] * sigmoidf_(acc[k]);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        if ((k & 3) == warp) {
+            const float mix = (g_s[k][0][lane] + g_s[k][1][lane] + g_s[k][2][lane] + g_s[k][3][lane]) * (1.0f / (float) HC);
+            m.a[k].mixed[d0 + lane] = mix;
+            if (m.a[0].q8_mixed != nullptr) {
+                float amax = fabsf(mix), sum = mix;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                const float d = q8_1_finite(q81_div(amax, 127.0f));
+                const int8_t q = q8_1_quant(mix, d, amax);
+                GrQ81* y = reinterpret_cast<GrQ81*>(m.a[k].q8_mixed) + d0 / 32;
+                y->qs[lane] = q;
+                if (lane == 0) y->ds = q8_1_ds(d, sum);
+            }
+        }
+    }
+}
+#endif
 
 // STRATA_HC_Q8 on HIP gfx12: gr_up_q8_kernel with 32 columns / 512 threads a block, so a block owns a whole q8_1 group
 // (STRATA_QFUSE_HC: no counter, no fence; the same arithmetic per value as gr_up_q8_kernel)
@@ -4905,6 +5228,11 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+#if defined(__HIPCC__)
+    if (hc_soa_lookup(m.a[0].q8_down) && m.a[0].q8_inject == nullptr) {
+        gr_down_q8_soa_kernel<T><<<dim3(Q8_RG + 1, Q8_NKC), 128, 0, st>>>(m, part, ssg);
+    } else
+#endif
     if (ts && pfs) launch_down_fast_pfs<T>(m, part, ssg, st);
     else if (ts) {
 #if !defined(__HIPCC__)
@@ -4917,6 +5245,12 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 #endif
     } else gr_down_q8_kernel<T><<<dim3(Q8_RG + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+#if defined(__HIPCC__)
+    if (hc_soa_lookup(m.a[0].q8_up)) {
+        gr_up_q8_soa_kernel<T><<<Q32_BLOCKS, 128, 0, st>>>(m, part, ssg);
+        return;
+    }
+#endif
 #if !STRATA_GR_FAST_BUILD
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
         static const int upg = [] { const char* v = std::getenv("STRATA_GR_Q32_G"); const int g = v ? std::atoi(v) : 1; return g == 2 || g == 4 || g == 8 ? g : 1; }();
@@ -6723,7 +7057,70 @@ __global__ void __launch_bounds__(256) gr_dequant_q8_0_kernel(const uint8_t* __r
 }
 
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream) {
+#if defined(__HIPCC__)
+    HcSoaShape sh{};
+    if (hc_soa_lookup(q8, &sh) && sh.K * sh.M == n_blocks * 32) {
+        const int64_t tiles = (sh.M >> 5) * (sh.K >> 5);
+        gr_dequant_q8_t32_kernel<<<(unsigned) ((tiles + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, bf16, (int) sh.K, (int) sh.M);
+        return;
+    }
+#endif
     gr_dequant_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, bf16, n_blocks);
+}
+
+bool fused_gr_hc_soa_enabled() {
+#if defined(__HIPCC__)
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_HC_Q8_SOA");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0' ? 1 : 0;
+        return -1;
+    }();
+    if (env == 0) return false;
+    if (env == 1) return true;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+#else
+    return false;
+#endif
+}
+
+bool fused_gr_hc_soa_repack_inplace(void* q8_dev, int64_t K, int64_t M, void* stream) {
+#if defined(__HIPCC__)
+    if (!q8_dev || K <= 0 || M <= 0 || (K % 64) != 0 || (M % 32) != 0) return false;
+    const size_t bytes = (size_t) (K / 32) * 34 * (size_t) M;
+    void* tmp = nullptr;
+    if (cudaMalloc(&tmp, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    const int64_t pairs = (M >> 5) * (K >> 6);
+    cudaStream_t st = (cudaStream_t) stream;
+    gr_pack_q8_t32_kernel<<<(unsigned) ((pairs + 7) / 8), 256, 0, st>>>((const uint8_t*) q8_dev, (uint8_t*) tmp, (int) K, (int) M);
+    const cudaError_t c1 = cudaMemcpyAsync(q8_dev, tmp, bytes, cudaMemcpyDeviceToDevice, st);
+    const cudaError_t c2 = cudaStreamSynchronize(st);
+    (void) cudaFree(tmp);
+    if (c1 != cudaSuccess || c2 != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    {
+        std::lock_guard<std::mutex> lk(g_hc_soa_mu);
+        g_hc_soa_map[q8_dev] = {K, M};
+        g_hc_soa_any.store(true, std::memory_order_release);
+    }
+    return true;
+#else
+    (void) q8_dev; (void) K; (void) M; (void) stream;
+    return false;
+#endif
+}
+
+void fused_gr_hc_soa_unregister(const void* q8_dev) {
+#if defined(__HIPCC__)
+    if (!q8_dev || !g_hc_soa_any.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_hc_soa_mu);
+    g_hc_soa_map.erase(q8_dev);
+    if (g_hc_soa_map.empty()) g_hc_soa_any.store(false, std::memory_order_release);
+#else
+    (void) q8_dev;
+#endif
 }
 
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream) {

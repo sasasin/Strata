@@ -53,6 +53,8 @@ bool p1a_wanted();
 /// bytes of `ha`.  A call takes the P1A kernels only with an input, want_dm_f16(true) and room for FP16 H; p1a_used() says whether
 /// the last call did (it wrote FP16 down rows then, dm_f16_used() is true).
 void p1a_input(const void* x16, size_t h_bytes);
+/// sasasin-rdna4: pre-quantize layer input x16 [T, GU_ROWS_K] once per layer to per-token FP8 E4M3 (fits L3 cache).
+void prepare_fp8_x(const void* x16, int64_t T, void* stream);
 bool p1a_used();
 /// p1a_wanted() and a layer of this gate/up + down type pair would take the P1A kernels (the buffers grow only for such a pack).
 bool p1a_takes_pair(int gu_type, int d_type);
