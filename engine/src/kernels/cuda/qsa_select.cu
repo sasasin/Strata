@@ -965,10 +965,10 @@ __global__ void __launch_bounds__(128) block_scores_wmma1_f16_kernel(const float
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
     const int64_t q0 = (int64_t) blockIdx.y * QT;
     // Per-query amax across all 4 heads * 128 dims (4 threads per query -> 2 shuffles)
-    {
-        const int qr = t >> 2, sub = t & 3;
+    for (int qr = t >> 2; qr < QT; qr += 32) {
+        const int sub = t & 3;
         float mx = 0.0f;
-        if (qr < QT && q0 + qr < nq) {
+        if (q0 + qr < nq) {
             const float4* qp = reinterpret_cast<const float4*>(q_idx + (q0 + qr) * IDX_HEADS * IDX_DIM);
             for (int c = sub; c < IDX_HEADS * (IDX_DIM / 4); c += 4) {
                 const float4 v = qp[c];
@@ -977,7 +977,7 @@ __global__ void __launch_bounds__(128) block_scores_wmma1_f16_kernel(const float
         }
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-        if (sub == 0 && qr < QT) {
+        if (sub == 0) {
             // Keep q scaled to O(1) so FP16 has full 11-bit mantissa precision and never overflows/underflows
             const float sc = mx > 1e-12f ? mx : 1.0f;
             s_qsc[qr] = sc;
@@ -1043,12 +1043,12 @@ __global__ void __launch_bounds__(128) block_scores_wmma1_f16_kernel(const float
                 if constexpr (!GM)
                     if (!ok) continue;
                 float score = 0.0f;
-                const float qsc = s_qsc[qr];
 #pragma unroll
                 for (int h = 0; h < IDX_HEADS; ++h) {
-                    const float d = acc[n][h][i] * qsc;
+                    const float d = acc[n][h][i];
                     score += d > 0.0f ? d : 0.0f;
                 }
+                score *= s_qsc[qr];
                 if (ok) out[qi * max_blocks + b] = score;
                 if constexpr (GM) {
                     uint32_t k = ok ? order_key(score) : 0u;
@@ -3277,7 +3277,7 @@ __global__ void __launch_bounds__(GT) block_topk_gm_exact_kernel(
         if (nc > EC_CAP) { fail(); return; }
     }
     __syncthreads();
-    // 1-pass approximate threshold over candidates to locate the +-1% boundary band
+    // 1-pass approximate threshold over candidates to locate the tight adaptive boundary band
     uint32_t k_lo, k_hi;
     {
         uint32_t mx = 0;
@@ -4650,12 +4650,15 @@ struct GmaxToken {
     bool exact_refine = false;
 };
 GmaxToken g_gmax;
-bool exact_boundary_on() {
-    static const bool on = [] {
+// STRATA_SELECT_EXACT_BOUNDARY: 0=off (upstream BF16), 1=default bit-exact coarse-to-fine (FP16 + exact boundary),
+// 2=11-bit FP16 WMMA scorer + fast block_topk_gm_lite (no boundary rescore, supports qt=2 and qt=3 with gk)
+int exact_boundary_mode() {
+    static const int mode = [] {
         const char* v = std::getenv("STRATA_SELECT_EXACT_BOUNDARY");
-        return !(v != nullptr && v[0] == '0');
+        if (v == nullptr || v[0] == '\0') return 1;
+        return std::atoi(v);
     }();
-    return on;
+    return mode;
 }
 bool gmax_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_TOPK_GMAX"); return v && v[0] == '1'; }();
@@ -5076,16 +5079,27 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         static const int qt = [] { const char* v = std::getenv("STRATA_SELECT_QT"); return v ? std::atoi(v) : 0; }();
         // sasasin (STRATA_TOPK_GMAX=1, gfx120x, the prompt path's call with its block count, not captured): the group
         // maxima for the top-k (every WMMA scorer but STRATA_SELECT_QT=3's)
+        const int eb_mode = exact_boundary_mode();
         uint32_t* gk = nullptr;
         const int64_t gstride = max_blocks, ngr = (reach + 7) / 8;
-        if (gmax_on() && active_blocks > 0 && !(terms == 1 && qt == 3) && reach + ngr <= max_blocks && gfx120_device())
+        if (gmax_on() && active_blocks > 0 && (!(terms == 1 && qt == 3) || eb_mode == 2) && reach + ngr <= max_blocks && gfx120_device())
             gk = reinterpret_cast<uint32_t*>(scores) + (max_blocks - ngr);
-        const bool eb = exact_boundary_on() && terms == 1 && qt == 2;
+        const bool eb = eb_mode == 1 && terms == 1 && qt == 2;
         const bool eb_ok = eb && gk != nullptr && nq <= TS_MAXQ && reach <= 131072;
+        const bool f16_fast = eb_mode == 2 && terms == 1 && (qt == 2 || qt == 3);
         if (eb_ok) {
             const dim3 g2(grid.x, (unsigned) ((nq + WQT * 2 - 1) / (WQT * 2)));
             block_scores_wmma1_f16_kernel<2, true><<<g2, 128, 0, (cudaStream_t) stream>>>(
                 pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+        } else if (f16_fast) {
+            const dim3 g2(grid.x, (unsigned) ((nq + WQT * qt - 1) / (WQT * qt)));
+            if (qt == 3) {
+                if (gk) block_scores_wmma1_f16_kernel<3, true><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+                else block_scores_wmma1_f16_kernel<3, false><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            } else {
+                if (gk) block_scores_wmma1_f16_kernel<2, true><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+                else block_scores_wmma1_f16_kernel<2, false><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            }
         } else if (eb) {
             // Context past 131072 blocks or no gmax room: use exact 6-term WMMA instead of unrefined 1-term BF16
             if (gk)

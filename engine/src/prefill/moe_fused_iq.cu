@@ -3019,7 +3019,8 @@ __device__ unsigned g_nh_work[4];
 template <int WT, bool GU, bool D16 = false, bool DYN = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
-                   const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
+                   const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm,
+                   bool dm_q16 = false) {
 #if STRATA_NAT_WMMA
     constexpr int KD = GU ? GU_ROWS_K : D_ROWS_K;
     constexpr int NS = KD / 64;
@@ -3352,6 +3353,49 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             }
         } else {
             if (on) {
+#if STRATA_NAT_W12
+                if constexpr (D16 && (kMoeEmbd & 31) == 0) {
+                    if (dm_q16) {
+                        constexpr size_t kQ16RowBytes = (size_t) kMoeEmbd * 2 + (size_t) (kMoeEmbd / 32) * 4;
+                        auto pack2_i16 = [](float a, float b, float inv) -> uint32_t {
+                            const int16_t qa = (int16_t) __float2int_rn(__builtin_amdgcn_fmed3f(a * inv, -32767.0f, 32767.0f));
+                            const int16_t qb = (int16_t) __float2int_rn(__builtin_amdgcn_fmed3f(b * inv, -32767.0f, 32767.0f));
+                            return ((uint32_t) (uint16_t) qa) | (((uint32_t) (uint16_t) qb) << 16);
+                        };
+#pragma unroll
+                        for (int nt = 0; nt < 4; ++nt) {
+                            const int r = 64 * wn + 16 * nt + l16;
+                            float v0[8], v1[8], am = 0.0f;
+                            if (r < nrows) {
+#pragma unroll
+                                for (int i = 0; i < 8; ++i) {
+                                    v0[i] = acc[0][nt][i];
+                                    v1[i] = acc[1][nt][i];
+                                    if constexpr (WT == T_NVFP4) { v0[i] *= t_down; v1[i] *= t_down; }
+                                    am = fmaxf(am, fmaxf(fabsf(v0[i]), fabsf(v1[i])));
+                                }
+                            }
+                            am = fmaxf(am, __shfl_xor(am, 16, 32));
+                            if (r < nrows) {
+                                const float sc = am > 1e-30f ? (am * (1.0f / 32767.0f)) : 0.0f;
+                                const float inv = am > 1e-30f ? (32767.0f / am) : 0.0f;
+                                uint8_t* rp = reinterpret_cast<uint8_t*>(dm) + (size_t) (row0 + r) * kQ16RowBytes;
+                                const size_t c0 = (size_t) (rbase + 32 * wm + 8 * hi);
+                                uint32_t hw0[4], hw1[4];
+#pragma unroll
+                                for (int j = 0; j < 4; ++j) {
+                                    hw0[j] = pack2_i16(v0[2 * j], v0[2 * j + 1], inv);
+                                    hw1[j] = pack2_i16(v1[2 * j], v1[2 * j + 1], inv);
+                                }
+                                *reinterpret_cast<uint4*>(rp + c0 * 2) = make_uint4(hw0[0], hw0[1], hw0[2], hw0[3]);
+                                *reinterpret_cast<uint4*>(rp + (c0 + 16) * 2) = make_uint4(hw1[0], hw1[1], hw1[2], hw1[3]);
+                                if (hi == 0) *reinterpret_cast<float*>(rp + (size_t) kMoeEmbd * 2 + (size_t) ((rbase + 32 * wm) >> 5) * 4) = sc;
+                            }
+                        }
+                        goto nh11p_ep_done;
+                    }
+                }
+#endif
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
@@ -3401,6 +3445,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                             }
                         }
                     }
+#if STRATA_NAT_W12
+            nh11p_ep_done:;
+#endif
             }
         }
         if constexpr (DYN) {   // the next item from the counter (items 0 .. gridDim.x - 1 are the blocks' first)
@@ -3526,7 +3573,7 @@ template <int WT, bool GU, bool D16 = false, bool DYN = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(6)))
 native_h12_fp8_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act8,
                       const float* __restrict__ act_sc, const int32_t* __restrict__ src, _Float16* __restrict__ out,
-                      float* __restrict__ dm, uint32_t* __restrict__ h_amax_u) {
+                      float* __restrict__ dm, uint32_t* __restrict__ h_amax_u, bool dm_q16 = false) {
 #if STRATA_NAT_W12
     constexpr float kWScale = 128.0f;
     constexpr int KD = GU ? GU_ROWS_K : D_ROWS_K;
@@ -3799,6 +3846,47 @@ native_h12_fp8_kernel(const Batch b, const NativeGeom geo, const Tables tb, cons
             }
         } else {
             if (on) {
+                if constexpr (D16 && (kMoeEmbd & 31) == 0) {
+                    if (dm_q16) {
+                        constexpr size_t kQ16RowBytes = (size_t) kMoeEmbd * 2 + (size_t) (kMoeEmbd / 32) * 4;
+                        auto pack2_i16 = [](float a, float b, float inv) -> uint32_t {
+                            const int16_t qa = (int16_t) __float2int_rn(__builtin_amdgcn_fmed3f(a * inv, -32767.0f, 32767.0f));
+                            const int16_t qb = (int16_t) __float2int_rn(__builtin_amdgcn_fmed3f(b * inv, -32767.0f, 32767.0f));
+                            return ((uint32_t) (uint16_t) qa) | (((uint32_t) (uint16_t) qb) << 16);
+                        };
+#pragma unroll
+                        for (int nt = 0; nt < 4; ++nt) {
+                            const int r = 64 * wn + 16 * nt + l16;
+                            float v0[8], v1[8], am = 0.0f;
+                            if (r < nrows) {
+                                const float sc_out = s_asc[r];
+#pragma unroll
+                                for (int i = 0; i < 8; ++i) {
+                                    v0[i] = acc[0][nt][i] * sc_out;
+                                    v1[i] = acc[1][nt][i] * sc_out;
+                                    am = fmaxf(am, fmaxf(fabsf(v0[i]), fabsf(v1[i])));
+                                }
+                            }
+                            am = fmaxf(am, __shfl_xor(am, 16, 32));
+                            if (r < nrows) {
+                                const float sc = am > 1e-30f ? (am * (1.0f / 32767.0f)) : 0.0f;
+                                const float inv = am > 1e-30f ? (32767.0f / am) : 0.0f;
+                                uint8_t* rp = reinterpret_cast<uint8_t*>(dm) + (size_t) (row0 + r) * kQ16RowBytes;
+                                const size_t c0 = (size_t) (rbase + 32 * wm + 8 * hi);
+                                uint32_t hw0[4], hw1[4];
+#pragma unroll
+                                for (int j = 0; j < 4; ++j) {
+                                    hw0[j] = pack2_i16(v0[2 * j], v0[2 * j + 1], inv);
+                                    hw1[j] = pack2_i16(v1[2 * j], v1[2 * j + 1], inv);
+                                }
+                                *reinterpret_cast<uint4*>(rp + c0 * 2) = make_uint4(hw0[0], hw0[1], hw0[2], hw0[3]);
+                                *reinterpret_cast<uint4*>(rp + (c0 + 16) * 2) = make_uint4(hw1[0], hw1[1], hw1[2], hw1[3]);
+                                if (hi == 0) *reinterpret_cast<float*>(rp + (size_t) kMoeEmbd * 2 + (size_t) ((rbase + 32 * wm) >> 5) * 4) = sc;
+                            }
+                        }
+                        goto nh12_ep_done;
+                    }
+                }
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
@@ -3825,6 +3913,7 @@ native_h12_fp8_kernel(const Batch b, const NativeGeom geo, const Tables tb, cons
                             }
                         }
                     }
+            nh12_ep_done:;
             }
         }
         if constexpr (DYN) {
@@ -5582,8 +5671,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #if defined(__HIPCC__)
     {
         const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+        static const int dm16_mode = [] {
+            const char* e = std::getenv("STRATA_PF_DM16");
+            return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+        }();
         // STRATA_PF_P1A=1 (gfx11 WMMA; p1a_input set only then): gate/up and down on moe_p1a.cu's kernels, H as FP16 in `ha`, the down rows as FP16 in `dm`
-        if (g_p1a_x16 != nullptr && g_dm16_want && !g_rot_on && d.g11_wmma && p1a::takes(g.gu_type, g.d_type, p1a_l2()) && tiles <= 65535 &&
+        if (g_p1a_x16 != nullptr && g_dm16_want && dm16_mode == 1 && !g_rot_on && d.g11_wmma && p1a::takes(g.gu_type, g.d_type, p1a_l2()) && tiles <= 65535 &&
             (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
             p1a::gate_up(b, g, tb.ts, tb.tiles, tb.off, tiles, g_p1a_x16, src, ha, s);
             p1a::down(b, g, tb.ts, tb.tiles, tb.off, tiles, ha, dm, s);
@@ -5593,14 +5686,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             return;
         }
         // STRATA_PF_F16=2 (gfx11 WMMA): 128-token pair FP16 WMMA kernel (native_h11p_kernel) on FP16 layer input (m.mixed_h)
-        // with empty-column skip, 128B nibble sign LUT (3 blocks/WGP), and optional FP16 down output (moe_combine16).
+        // with empty-column skip, 128B nibble sign LUT (3 blocks/WGP), and optional FP16/Q16 down output (moe_combine16).
         if (h11p_wanted() && g_p1a_x16 != nullptr && !g_rot_on && (d.g11_wmma || d.w12) && h11p_takes_pair(g.gu_type, g.d_type) &&
             (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
             const int64_t gp_gu_items = (tiles / 2 + (b.e1 - b.e0)) * (GU_ROWS_N / NW_ROWS);
             const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
             const _Float16* x16 = (const _Float16*) g_p1a_x16;
             _Float16* h16 = (_Float16*) ha;
-            const bool d16_h = g_dm16_want;
+            const bool dm_q16 = g_dm16_want && dm16_mode == 2 && d.w12 && ((kMoeEmbd & 31) == 0);
+            const bool d16_h = (g_dm16_want && dm16_mode == 1) || dm_q16;
             g_dm16_used = d16_h;
             // sasasin (gfx12): the work items from a counter (native_h11p_kernel's DYN; STRATA_NH_DYN=0 keeps the fixed stride)
             static const bool dyn = [] { const char* v = std::getenv("STRATA_NH_DYN"); return v == nullptr || v[0] != '0'; }();
@@ -5649,15 +5743,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             }
 #define STRATA_NH_D(T) do { \
     if (fp8_d_ok) { \
-        if (nh_dyn && d16_h) native_h12_fp8_kernel<T, false, true, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_fp8_blocks_wgp<T, false, true, true>()), NW_THREADS, 0, s>>>(b, g, tb, g_fp8_h, g_fp8_hsc, src, nullptr, dm, nullptr); \
-        else if (nh_dyn) native_h12_fp8_kernel<T, false, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_fp8_blocks_wgp<T, false, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, g_fp8_h, g_fp8_hsc, src, nullptr, dm, nullptr); \
-        else if (d16_h) native_h12_fp8_kernel<T, false, true, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_fp8_blocks_wgp<T, false, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, g_fp8_h, g_fp8_hsc, src, nullptr, dm, nullptr); \
-        else native_h12_fp8_kernel<T, false, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_fp8_blocks_wgp<T, false, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, g_fp8_h, g_fp8_hsc, src, nullptr, dm, nullptr); \
+        if (nh_dyn && d16_h) native_h12_fp8_kernel<T, false, true, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_fp8_blocks_wgp<T, false, true, true>()), NW_THREADS, 0, s>>>(b, g, tb, g_fp8_h, g_fp8_hsc, src, nullptr, dm, nullptr, dm_q16); \
+        else if (nh_dyn) native_h12_fp8_kernel<T, false, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_fp8_blocks_wgp<T, false, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, g_fp8_h, g_fp8_hsc, src, nullptr, dm, nullptr, false); \
+        else if (d16_h) native_h12_fp8_kernel<T, false, true, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_fp8_blocks_wgp<T, false, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, g_fp8_h, g_fp8_hsc, src, nullptr, dm, nullptr, dm_q16); \
+        else native_h12_fp8_kernel<T, false, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_fp8_blocks_wgp<T, false, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, g_fp8_h, g_fp8_hsc, src, nullptr, dm, nullptr, false); \
     } else { \
-        if (nh_dyn && d16_h) native_h11p_kernel<T, false, true, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-        else if (nh_dyn) native_h11p_kernel<T, false, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-        else if (d16_h) native_h11p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-        else native_h11p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        if (nh_dyn && d16_h) native_h11p_kernel<T, false, true, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm, dm_q16); \
+        else if (nh_dyn) native_h11p_kernel<T, false, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm, false); \
+        else if (d16_h) native_h11p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm, dm_q16); \
+        else native_h11p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm, false); \
     } \
 } while (0)
             if (g.d_type == T_Q2_0) STRATA_NH_D(T_Q2_0);
@@ -5665,10 +5759,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else if (g.d_type == T_Q5_1) STRATA_NH_D(T_Q5_1);
             else if (g.d_type == T_Q8_0) STRATA_NH_D(T_Q8_0);
             else if (g.d_type == T_NVFP4) {
-                if (nh_dyn && d16_h) native_h11p_kernel<T_NVFP4, false, true, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T_NVFP4, false, true, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm);
-                else if (nh_dyn) native_h11p_kernel<T_NVFP4, false, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T_NVFP4, false, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm);
-                else if (d16_h) native_h11p_kernel<T_NVFP4, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T_NVFP4, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm);
-                else native_h11p_kernel<T_NVFP4, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T_NVFP4, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm);
+                if (nh_dyn && d16_h) native_h11p_kernel<T_NVFP4, false, true, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T_NVFP4, false, true, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm, dm_q16);
+                else if (nh_dyn) native_h11p_kernel<T_NVFP4, false, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T_NVFP4, false, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm, false);
+                else if (d16_h) native_h11p_kernel<T_NVFP4, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T_NVFP4, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm, dm_q16);
+                else native_h11p_kernel<T_NVFP4, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T_NVFP4, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm, false);
             }
             else if constexpr (D_ROWS_K % 256 == 0) {
                 if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
@@ -5694,7 +5788,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             uint8_t* ha8 = (uint8_t*) ha;
             const unsigned g_rd_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / 128), (int64_t) d.sms * 8);
             const unsigned g_rd_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / 128), (int64_t) d.sms * 8);
-            const bool d16_rd = g_dm16_want;
+            const bool d16_rd = g_dm16_want && dm16_mode == 1;
             g_dm16_used = d16_rd;
             if (g.gu_type == T_Q6_K)
                 k_gfx1151_regdirect_wmma_q6k_t<true, false><<<g_rd_gu, 128, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr);
@@ -5754,7 +5848,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         const bool f16_q8d = !f16 && g.d_type == T_Q8_0 && q8d_f16_default(d);   // (the Q8_0 down only)
         const bool f16_wide = f16::pick_bn(n, n_expert) == 2 * kTileRows;
         // STRATA_PF_DM16 (the prompt path asks per call): when this layer's down runs on an F16 kernel its rows go to `dm` as FP16 (moe_combine16 reads them)
-        const bool d16 = g_dm16_want && ((f16 && (f16kq::covers_down(g.d_type) || f16_d(g.d_type))) || f16_q8d);
+        const bool d16 = g_dm16_want && dm16_mode == 1 && ((f16 && (f16kq::covers_down(g.d_type) || f16_d(g.d_type))) || f16_q8d);
         g_dm16_used = d16;
 #define STRATA_F16_LAUNCH(T, GU, NFB, ACT, OUT, DM) do { \
     const unsigned grid_f = (unsigned) std::max<int64_t>(1, tiles * (NFB)); \

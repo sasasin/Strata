@@ -537,19 +537,23 @@ __device__ __forceinline__ pf_v8i pf_wmma_i8(pf_v2i a, pf_v2i b, pf_v8i c) {
 
 // sasasin-rdna4: zero-LDS, zero-barrier per-128-element block INT8 quantization (20x finer than per-row K=2560,
 // eliminates activation outlier crushing while running at full memory bandwidth!).
-// 16 lanes = 128 elements (8 elements = 1 uint4 per lane), 16 blocks per 256-thread workgroup.
-template <bool IS_BF16>
+// 16 lanes = 128 elements (BLK=128) or 32 lanes = 256 elements (BLK=256), 8 elements = 1 uint4 per lane.
+template <bool IS_BF16, int BLK = 128>
 __global__ void __launch_bounds__(256) i8_blk128_quant_kernel(
     const uint16_t* __restrict__ src, int64_t rows, int64_t cols, int64_t ld,
     float* __restrict__ scales_out, int8_t* __restrict__ dst) {
-    const int sub = (int) threadIdx.x >> 4;    // 0..15 within workgroup
-    const int lane16 = (int) threadIdx.x & 15; // 0..15 within 128-elem block
-    const int64_t nblk = cols >> 7;
-    const int64_t gblk = (int64_t) blockIdx.x * 16 + sub;
+    static_assert(BLK == 128 || BLK == 256, "BLK must be 128 or 256");
+    constexpr int LPB = BLK / 8;         // 16 or 32 lanes per block
+    constexpr int BPG = 256 / LPB;       // 16 or 8 blocks per CTA
+    constexpr int SH_B = BLK == 128 ? 7 : 8;
+    const int sub = (int) threadIdx.x / LPB;
+    const int lane_b = (int) threadIdx.x & (LPB - 1);
+    const int64_t nblk = cols >> SH_B;
+    const int64_t gblk = (int64_t) blockIdx.x * BPG + sub;
     const int64_t r = gblk / nblk;
     if (r >= rows) return;
     const int64_t blk = gblk - r * nblk;
-    const uint4 v = reinterpret_cast<const uint4*>(src + r * ld + (blk << 7))[lane16];
+    const uint4 v = reinterpret_cast<const uint4*>(src + r * ld + (blk << SH_B))[lane_b];
     float f0, f1, f2, f3, f4, f5, f6, f7;
     if constexpr (!IS_BF16) {
         const float2 p0 = __half22float2(__builtin_bit_cast(__half2, v.x));
@@ -566,21 +570,22 @@ __global__ void __launch_bounds__(256) i8_blk128_quant_kernel(
     }
     float mx = fmaxf(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))),
                      fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
-    mx = fmaxf(mx, __shfl_xor(mx, 8, 16));
-    mx = fmaxf(mx, __shfl_xor(mx, 4, 16));
-    mx = fmaxf(mx, __shfl_xor(mx, 2, 16));
-    mx = fmaxf(mx, __shfl_xor(mx, 1, 16));
+    if constexpr (LPB == 32) mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
+    mx = fmaxf(mx, __shfl_xor(mx, 8, LPB));
+    mx = fmaxf(mx, __shfl_xor(mx, 4, LPB));
+    mx = fmaxf(mx, __shfl_xor(mx, 2, LPB));
+    mx = fmaxf(mx, __shfl_xor(mx, 1, LPB));
     const float sc = fmaxf(mx * (1.0f / 127.0f), 1e-12f);
-    if (lane16 == 0) scales_out[blk * rows + r] = sc;
+    if (lane_b == 0) scales_out[blk * rows + r] = sc;
     const float inv = 1.0f / sc;
-    reinterpret_cast<uint2*>(dst + r * cols + (blk << 7))[lane16] =
+    reinterpret_cast<uint2*>(dst + r * cols + (blk << SH_B))[lane_b] =
         make_uint2(i8_pack4(f0, f1, f2, f3, inv), i8_pack4(f4, f5, f6, f7, inv));
 }
 
-// sasasin-rdna4: zero-spill double-buffered 128x128x64 gfx12 Block-128 Scaled INT8 WMMA GEMM.
-// Accumulates exact INT32 over 2 stages (128 K-elements) with single LDS B-load & sched_group_barrier,
-// then folds per-128 block scales into FP32 facc (zero scratch spill, ~280+ TOPS on R9700).
-template <bool HAS_BETA>
+// sasasin-rdna4: zero-spill double-buffered 128x128x64 gfx12 Block-Scaled INT8 WMMA GEMM (BK=128 or BK=256).
+// Accumulates exact INT32 over STAGES stages (STAGES=2 -> 128 K, STAGES=4 -> 256 K) with scale prefetch overlapped
+// with the flush stage's 32 INT8 WMMAs, then folds block scales into FP32 facc.
+template <bool HAS_BETA, int STAGES = 2>
 __global__ void __launch_bounds__(256, 2) gemm_i8_blk128_wmma_g12_db(
     const int8_t* __restrict__ A, const int8_t* __restrict__ B,
     const float* __restrict__ sA, const float* __restrict__ sB,
@@ -652,6 +657,24 @@ __global__ void __launch_bounds__(256, 2) gemm_i8_blk128_wmma_g12_db(
             a0 = Asrc[off]; a1 = Asrc[off + 1];
             b0 = Bsrc[off]; b1 = Bsrc[off + 1];
         }
+        const bool do_flush = (s & (STAGES - 1)) == (STAGES - 1);
+        float sb_v[4], sa_v[2][8];
+        if (do_flush) {
+            const int blk = s / STAGES;
+            const float* sA_b = sA + (size_t) blk * N;
+            const float* sB_b = sB + (size_t) blk * T;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int t_idx = n0 + 64 * wn + 16 * nt + l16;
+                sb_v[nt] = (t_idx < T) ? sB_b[t_idx] : 0.0f;
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int rbase = m0 + 32 * wm + 16 * mt + 8 * hi;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sa_v[mt][i] = (rbase + i < N) ? sA_b[rbase + i] : 0.0f;
+            }
+        }
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int kc = 2 * q + hi;
@@ -675,28 +698,15 @@ __global__ void __launch_bounds__(256, 2) gemm_i8_blk128_wmma_g12_db(
             __builtin_amdgcn_sched_group_barrier(0x100, 6, 0);
             __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
         }
-        if ((s & 1) == 1) {
-            const int blk = s >> 1;
-            const float* sA_b = sA + (size_t) blk * N;
-            const float* sB_b = sB + (size_t) blk * T;
-            float sb_v[4];
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int t_idx = n0 + 64 * wn + 16 * nt + l16;
-                sb_v[nt] = (t_idx < T) ? sB_b[t_idx] : 0.0f;
-            }
+        if (do_flush) {
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
-                const int rbase = m0 + 32 * wm + 16 * mt + 8 * hi;
-                float sa_v[8];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) sa_v[i] = (rbase + i < N) ? sA_b[rbase + i] : 0.0f;
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const float sbt = sb_v[nt];
 #pragma unroll
                     for (int i = 0; i < 8; ++i)
-                        facc[mt][nt][i] = fmaf((float) iacc[mt][nt][i], sa_v[i] * sbt, facc[mt][nt][i]);
+                        facc[mt][nt][i] = fmaf((float) iacc[mt][nt][i], sa_v[mt][i] * sbt, facc[mt][nt][i]);
                     iacc[mt][nt] = pf_v8i{0, 0, 0, 0, 0, 0, 0, 0};
                 }
             }
@@ -930,8 +940,9 @@ static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x
         const char* v = std::getenv("STRATA_PF_I8_BLK");
         return v ? std::atoi(v) : 0;
     }();
-    const bool use_blk128 = (blk_mode == 128) && ((k & 127) == 0);
-    const size_t nblk = use_blk128 ? (size_t) (k >> 7) : 1u;
+    const bool use_blk256 = ((blk_mode == 256) || (blk_mode == 4 && k > 2560)) && ((k & 255) == 0);
+    const bool use_blk128 = !use_blk256 && ((blk_mode == 128) || (blk_mode == 2 && k > 2560)) && ((k & 127) == 0);
+    const size_t nblk = use_blk256 ? (size_t) (k >> 8) : (use_blk128 ? (size_t) (k >> 7) : 1u);
     if (!ensure_fp8_bufs(*state, bytes_a, bytes_b, (size_t) n * nblk, (size_t) t * nblk)) return false;
 
     hipStream_t hs = (hipStream_t) stream;
@@ -940,20 +951,35 @@ static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x
     float* sA = state->fp8_sa_vec;
     float* sB = state->fp8_sb_vec;
     const unsigned grid = (unsigned) (((n + 127) >> 7) * ((t + 127) >> 7));
-    if (use_blk128) {
+    if (use_blk256) {
+        const unsigned ga = (unsigned) (((size_t) n * nblk + 7u) >> 3);
+        const unsigned gb = (unsigned) (((size_t) t * nblk + 7u) >> 3);
+        if (is_bf16) {
+            i8_blk128_quant_kernel<true, 256><<<ga, 256, 0, hs>>>(w, n, k, k, sA, dA);
+            i8_blk128_quant_kernel<true, 256><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
+        } else {
+            i8_blk128_quant_kernel<false, 256><<<ga, 256, 0, hs>>>(w, n, k, k, sA, dA);
+            i8_blk128_quant_kernel<false, 256><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
+        }
+        if (beta == 0.0f) {
+            gemm_i8_blk128_wmma_g12_db<false, 4><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, 0.0f);
+        } else {
+            gemm_i8_blk128_wmma_g12_db<true, 4><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, beta);
+        }
+    } else if (use_blk128) {
         const unsigned ga = (unsigned) (((size_t) n * nblk + 15u) >> 4);
         const unsigned gb = (unsigned) (((size_t) t * nblk + 15u) >> 4);
         if (is_bf16) {
-            i8_blk128_quant_kernel<true><<<ga, 256, 0, hs>>>(w, n, k, k, sA, dA);
-            i8_blk128_quant_kernel<true><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
+            i8_blk128_quant_kernel<true, 128><<<ga, 256, 0, hs>>>(w, n, k, k, sA, dA);
+            i8_blk128_quant_kernel<true, 128><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
         } else {
-            i8_blk128_quant_kernel<false><<<ga, 256, 0, hs>>>(w, n, k, k, sA, dA);
-            i8_blk128_quant_kernel<false><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
+            i8_blk128_quant_kernel<false, 128><<<ga, 256, 0, hs>>>(w, n, k, k, sA, dA);
+            i8_blk128_quant_kernel<false, 128><<<gb, 256, 0, hs>>>(x, t, k, ldx_eff, sB, dB);
         }
         if (beta == 0.0f) {
-            gemm_i8_blk128_wmma_g12_db<false><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, 0.0f);
+            gemm_i8_blk128_wmma_g12_db<false, 2><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, 0.0f);
         } else {
-            gemm_i8_blk128_wmma_g12_db<true><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, beta);
+            gemm_i8_blk128_wmma_g12_db<true, 2><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, beta);
         }
     } else {
         auto launch_q = [&](const uint16_t* src, int64_t rows, int64_t ld, float* sc, int8_t* dst) {

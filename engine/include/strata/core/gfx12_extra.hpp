@@ -121,18 +121,24 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(
     if (!strata::kernels::gfx_arch_is_gfx12(gcn_arch)) return t;
     const char* on = std::getenv("STRATA_SASASIN_OPTIN");
     if (on == nullptr || on[0] != '1') return t;
-    // KL-audited opt-in set (2026-12-09 redesign):
-    // - Eliminated KL-wasting pre-#3 switches: global-12-head STRATA_PA_FAST=1 (0.00238 KL -> replaced by per-head Q +
-    //   per-chunk-max P FP16 STRATA_PA_FAST=2), STRATA_PF_DM16 (0.00100 KL -> bit-exact FP32 COMBFUSE=2), dead
-    //   STRATA_PF_GEMM/_WIDE/_SMALL (0.00084 KL for 0 ms).
+    // KL-audited high-speed opt-in set (2026-12-09 redesign):
+    // - Eliminated KL-wasting pre-#3 switches: global-12-head STRATA_PA_FAST=1 (0.00238 KL), floorf-biased PA_I8_G12=2
+    //   (0.00294 KL), 11-bit clamping FP16 PF_DM16=1 (0.00100 KL), dead STRATA_PF_GEMM/_WIDE/_SMALL (0.00084 KL for 0 ms).
+    // - Replaced with higher-precision, full-speed gfx12 kernels:
+    //   * STRATA_PA_I8_G12=3: 15-bit 2-term INT8 Q.K + unbiased RNE 8-bit UINT8 P.V (standalone KL 0.00105, 345 TOPS).
+    //   * STRATA_PF_DM16=2: per-32-col 15-bit Q16 Dm + FP32 scale (32x finer than FP16, full FP32 range, 53% bandwidth).
+    //   * STRATA_PF_I8_MAX_K=6144 + STRATA_PF_I8_BLK=4: per-row INT8 for K<=2560, scale-prefetched BK=256 for K=6144.
+    //   * STRATA_SELECT_EXACT_BOUNDARY=2: 11-bit FP16 1-WMMA scorer + block_topk_gm_lite (OPTIN=0 stays =1 bit-exact 0.00000).
     // - Fixed STRATA_HC_INJFUSE BF16 input quantization bug (max err 3.94e-2 -> 2.86e-4, 138x lower).
-    // - Promoted STRATA_SELECT_TERMS/QT to gfx12_exact_extra_env (0.00000 KL via exact-boundary QSA; keeps upstream
-    //   28672 threshold so empty-18K avoids slow warp boundary fallback).
     for (const char* k : {"STRATA_HC_UPMIX", "STRATA_HC_INJFUSE", "STRATA_PF_I8_GFX12",
                           "STRATA_GFX12_CHUNK_20K", "STRATA_VERIFY_DEVICE_HITS"})
         t.push_back({k, "1"});
     t.push_back({"STRATA_PF_F16", "2"});
-    t.push_back({"STRATA_PA_FAST", "2"});
+    t.push_back({"STRATA_PF_DM16", "2"});
+    t.push_back({"STRATA_PA_I8_G12", "3"});
+    t.push_back({"STRATA_PF_I8_MAX_K", "6144"});
+    t.push_back({"STRATA_PF_I8_BLK", "4"});
+    t.push_back({"STRATA_SELECT_EXACT_BOUNDARY", "2"});
     t.push_back({"STRATA_SELECT_ALT_MIN_TOKENS", "8192"});
     return t;
 }

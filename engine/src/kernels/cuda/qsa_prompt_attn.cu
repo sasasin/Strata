@@ -2935,6 +2935,13 @@ __device__ __forceinline__ void pa_pack4_i8_x2(float f0, float f1, float f2, flo
     lo_out = ((uint32_t) (uint8_t) (int8_t) l0) | (((uint32_t) (uint8_t) (int8_t) l1) << 8) |
              (((uint32_t) (uint8_t) (int8_t) l2) << 16) | (((uint32_t) (uint8_t) (int8_t) l3) << 24);
 }
+__device__ __forceinline__ uint32_t pa_pack4_u8_rne(float f0, float f1, float f2, float f3, float inv) {
+    const unsigned q0 = (unsigned) __float2int_rn(__builtin_amdgcn_fmed3f(f0 * inv, 0.0f, 255.0f));
+    const unsigned q1 = (unsigned) __float2int_rn(__builtin_amdgcn_fmed3f(f1 * inv, 0.0f, 255.0f));
+    const unsigned q2 = (unsigned) __float2int_rn(__builtin_amdgcn_fmed3f(f2 * inv, 0.0f, 255.0f));
+    const unsigned q3 = (unsigned) __float2int_rn(__builtin_amdgcn_fmed3f(f3 * inv, 0.0f, 255.0f));
+    return (q0 & 0xFFu) | ((q1 & 0xFFu) << 8) | ((q2 & 0xFFu) << 16) | ((q3 & 0xFFu) << 24);
+}
 __device__ __forceinline__ void pa_pack4_u8_x2(float f0, float f1, float f2, float f3, float inv,
                                                uint32_t& hi_out, uint32_t& lo_out) {
     const float u0 = __builtin_amdgcn_fmed3f(f0 * inv, 0.0f, 255.0f);
@@ -2952,7 +2959,7 @@ __device__ __forceinline__ void pa_pack4_u8_x2(float f0, float f1, float f2, flo
 }
 #endif
 
-template <bool GATE, bool SPLIT2 = true>
+template <bool GATE, bool QK2 = true, bool PV2 = true>
 __global__ void __launch_bounds__(THREADS) prompt_attn_i8_g12_kernel(
     const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
     int n_kv_heads, int page_size, float scale_log2, float* __restrict__ attn, int cap,
@@ -3006,7 +3013,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_g12_kernel(
     pa_i2 q_i8[4], q_i8_lo[4];
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
-        if constexpr (SPLIT2) {
+        if constexpr (QK2) {
             uint32_t h0, l0, h1, l1;
             pa_pack4_i8_x2(qx[kk][0], qx[kk][1], qx[kk][2], qx[kk][3], qinv, qsc, h0, l0);
             pa_pack4_i8_x2(qx[kk][4], qx[kk][5], qx[kk][6], qx[kk][7], qinv, qsc, h1, l1);
@@ -3076,7 +3083,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_g12_kernel(
             S.vs[warp][lane] = cd.vsc;
             if (warp == 0) S.valid[lane] = cd.row >= 0;
         }
-        // Direct INT8 x INT8 Q.K WMMA (345 TOPS, zero i8_to_h conversion! SPLIT2: 15-bit 2-term Q)
+        // Direct INT8 x INT8 Q.K WMMA (345 TOPS, zero i8_to_h conversion! QK2: 15-bit 2-term Q)
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             pa_i8 s = pa_i8{0, 0, 0, 0, 0, 0, 0, 0};
@@ -3085,17 +3092,17 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_g12_kernel(
             for (int kk = 0; kk < 4; ++kk) {
                 const pa_i2 kb = {(int) cd.kx[nt][kk].x, (int) cd.kx[nt][kk].y};
                 s = pa_wmma_i8_ss(q_i8[kk], kb, s);
-                if constexpr (SPLIT2) sl = pa_wmma_i8_ss(q_i8_lo[kk], kb, sl);
+                if constexpr (QK2) sl = pa_wmma_i8_ss(q_i8_lo[kk], kb, sl);
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 asm volatile("" : "+v"(s[i]));
-                if constexpr (SPLIT2) asm volatile("" : "+v"(sl[i]));
+                if constexpr (QK2) asm volatile("" : "+v"(sl[i]));
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i)
                 if (half * 8 + i < G) {
-                    const float qk = SPLIT2 ? fmaf((float) sl[i], 1.0f / 254.0f, (float) s[i]) : (float) s[i];
+                    const float qk = QK2 ? fmaf((float) sl[i], 1.0f / 254.0f, (float) s[i]) : (float) s[i];
                     S.part[warp][half * 8 + i][nt * 16 + col] = qk * (cd.ksc[nt] * qrow_sc[i]);
                 }
         }
@@ -3158,7 +3165,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_g12_kernel(
             const float psc = pm * (1.0f / 255.0f);
             const float pinv = pm > 0.0f ? (255.0f / pm) : 0.0f;
             pa_i2 pa0, pa1, pa0_lo, pa1_lo;
-            if constexpr (SPLIT2) {
+            if constexpr (PV2) {
                 uint32_t h0, l0, h1, l1;
                 pa_pack4_u8_x2(pv0[0], pv0[1], pv0[2], pv0[3], pinv, h0, l0);
                 pa_pack4_u8_x2(pv0[4], pv0[5], pv0[6], pv0[7], pinv, h1, l1);
@@ -3167,13 +3174,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_g12_kernel(
                 pa_pack4_u8_x2(pv1[4], pv1[5], pv1[6], pv1[7], pinv, h1, l1);
                 pa1 = {(int) h0, (int) h1}; pa1_lo = {(int) l0, (int) l1};
             } else {
-                uint32_t h0, l0, h1, l1;
-                pa_pack4_u8_x2(pv0[0], pv0[1], pv0[2], pv0[3], pinv, h0, l0);
-                pa_pack4_u8_x2(pv0[4], pv0[5], pv0[6], pv0[7], pinv, h1, l1);
+                const uint32_t h0 = pa_pack4_u8_rne(pv0[0], pv0[1], pv0[2], pv0[3], pinv);
+                const uint32_t h1 = pa_pack4_u8_rne(pv0[4], pv0[5], pv0[6], pv0[7], pinv);
                 pa0 = {(int) h0, (int) h1}; pa0_lo = {0, 0};
-                pa_pack4_u8_x2(pv1[0], pv1[1], pv1[2], pv1[3], pinv, h0, l0);
-                pa_pack4_u8_x2(pv1[4], pv1[5], pv1[6], pv1[7], pinv, h1, l1);
-                pa1 = {(int) h0, (int) h1}; pa1_lo = {0, 0};
+                const uint32_t h2 = pa_pack4_u8_rne(pv1[0], pv1[1], pv1[2], pv1[3], pinv);
+                const uint32_t h3 = pa_pack4_u8_rne(pv1[4], pv1[5], pv1[6], pv1[7], pinv);
+                pa1 = {(int) h2, (int) h3}; pa1_lo = {0, 0};
             }
             // Low-VGPR 2-term P.V: rescale acc once, accumulate per (ks, j) with 16 VGPRs instead of 64!
 #pragma unroll
@@ -3204,7 +3210,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_g12_kernel(
                     const uint32_t b1 = __builtin_amdgcn_perm(t3, t2, 0x05040100u);
                     const pa_i2 vb = {(int) b0, (int) b1};
                     const pa_i8 th = pa_wmma_i8_us(pa, vb, pa_i8{0, 0, 0, 0, 0, 0, 0, 0});
-                    if constexpr (SPLIT2) {
+                    if constexpr (PV2) {
                         const pa_i8 tl = pa_wmma_i8_us(pal, vb, pa_i8{0, 0, 0, 0, 0, 0, 0, 0});
 #pragma unroll
                         for (int i = 0; i < 8; ++i)
@@ -3360,7 +3366,8 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
     // above (i8_to_h_xv, the XV p.v): the same output bits (the checksum of hip_prompt_attn_wmma), fewer VALU and LDS ops.
     static const bool xv = [] { const char* e = std::getenv("STRATA_PA_XV"); return !(e != nullptr && e[0] == '0'); }();
 #define STRATA_PA_L(R, T) prompt_attn_wmma_kernel<SPLIT, GATE, R, T><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
-    // STRATA_PA_I8_G12: 0=off (default: bit-exact PA_XV SPLIT=true), 1=2-term INT8/UINT8 WMMA, 2=1-term INT8/UINT8
+    // STRATA_PA_I8_G12: 0=off (default: bit-exact PA_XV SPLIT=true), 1=2-term QK + 2-term PV,
+    // 2=1-term QK + 1-term RNE PV (when !SPLIT), 3=15-bit 2-term QK + unbiased 8-bit RNE PV (369 TOPS)
     static const int pa_i8 = [] {
         const char* e = std::getenv("STRATA_PA_I8_G12");
         if (e == nullptr || e[0] == '\0') return 0;
@@ -3369,10 +3376,12 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
     int xv_dev = 0;
     if (xv && trim >= 2 && rpf && hipGetDevice(&xv_dev) == hipSuccess && hip_wmma_arch(xv_dev) == 2) {   // gfx12's fragment layout only
         if (pa_i8 > 0) {
-            if (pa_i8 == 2 && !SPLIT)
-                prompt_attn_i8_g12_kernel<GATE, false><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
+            if (pa_i8 == 3)
+                prompt_attn_i8_g12_kernel<GATE, true, false><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
+            else if (pa_i8 == 2 && !SPLIT)
+                prompt_attn_i8_g12_kernel<GATE, false, false><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
             else
-                prompt_attn_i8_g12_kernel<GATE, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
+                prompt_attn_i8_g12_kernel<GATE, true, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
             return;
         }
         prompt_attn_wmma_kernel<SPLIT, GATE, true, 2, true, PH><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
