@@ -16572,7 +16572,6 @@ int main(int argc, char** argv) {
                 for (int64_t l = 0; l <= g.n_layers; ++l) agate.ticks[(size_t) l] = {&agate.landed, (int32_t) l};
                 agate.has.assign((size_t) g.n_layers, 0);
                 agate.peer_has.assign((size_t) g.n_layers, 0);
-                if (!ver.set_adapt_gate(&agate)) aov_why = "the device-planned layers (STRATA_VERIFY_DEVICE_PLAN) are on";
                 // #2188: on Windows the default is the host function.  Under WDDM a stream's work sits in the driver's
                 // command buffer until something flushes it, and nothing does while the host only spins on the pinned
                 // int: the first request stopped with "copies for layer 45 never landed".  STRATA_ADAPT_SIGNAL=copy asks
@@ -16583,24 +16582,27 @@ int main(int argc, char** argv) {
 #else
                 const bool sig_copy = !(asig != nullptr && asig[0] == 'h');
 #endif
-                if (aov_why == nullptr && !sig_copy)
-                    std::fprintf(stderr, "strata serve: adaptive overlap signal: host functions%s\n",
-                                 asig == nullptr ? " (the Windows default, #2188; STRATA_ADAPT_SIGNAL=copy: a stream-ordered copy)" : "");
-                if (aov_why == nullptr && sig_copy) {
+                if (sig_copy) {
                     // the landing of each layer's copies is told by a stream-ordered D2H copy of the layer number into pinned memory
-                    // (STRATA_ADAPT_SIGNAL=host: a host function instead). No callback thread has to be scheduled while the pool's workers spin on every other CPU
-                    int32_t* vals = nullptr; void* hp = nullptr;
+                    // (STRATA_ADAPT_SIGNAL=host: a host function instead). Mapped so device-hits graphs can gate per layer on-device too.
+                    int32_t* vals = nullptr; void* hp = nullptr; void* dp = nullptr;
                     std::vector<int32_t> iota((size_t) g.n_layers + 1);
                     for (size_t i = 0; i < iota.size(); ++i) iota[i] = (int32_t) i;
                     if (cudaMalloc((void**) &vals, iota.size() * 4) == cudaSuccess &&
                         cudaMemcpy(vals, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
-                        cudaHostAlloc(&hp, 64, cudaHostAllocPortable) == cudaSuccess) {
+                        cudaHostAlloc(&hp, 64, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
                         *(volatile int32_t*) hp = -1;
                         agate.hland = (volatile int32_t*) hp;
                         agate.dvals = vals;
+                        if (cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) agate.dland = (const int32_t*) dp;
+                        else (void) cudaGetLastError();
                         std::fprintf(stderr, "strata serve: adaptive overlap signal: stream-ordered copies (STRATA_ADAPT_SIGNAL=host: a host function)\n");
                     } else { (void) cudaGetLastError(); }
                 }
+                if (!ver.set_adapt_gate(&agate)) aov_why = "the device-planned layers (STRATA_VERIFY_DEVICE_PLAN) are on";
+                if (aov_why == nullptr && !sig_copy)
+                    std::fprintf(stderr, "strata serve: adaptive overlap signal: host functions%s\n",
+                                 asig == nullptr ? " (the Windows default, #2188; STRATA_ADAPT_SIGNAL=copy: a stream-ordered copy)" : "");
                 // the peer tier's copies land over its own link and are gated the same way, with the same kind of signal
                 if (aov_why == nullptr && peer.valid())
                     agate.peer_hland = peer.set_overlap_gate(&agate.peer_landed, &agate.peer_has, &agate.peer_last, sig_copy);
@@ -16658,11 +16660,14 @@ int main(int argc, char** argv) {
             }
             pending.clear();
             pending_age = 0;
+            const bool was_flipped = aflipped;
             agate.active.store(false, std::memory_order_release);   // 0.1.43: the copies have landed (STRATA_ADAPT_OVERLAP)
             aflipped = false;
-            if (res_upload() == cudaSuccess) {   // the whole table: the hook has nothing left
-                drive.d.res_dirty = false;
-                drive.d.res_dirty_idx.clear();
+            if (!was_flipped) {
+                if (res_upload() == cudaSuccess) {   // the whole table: the hook has nothing left
+                    drive.d.res_dirty = false;
+                    drive.d.res_dirty_idx.clear();
+                }
             }
         };
         // Where the tier does not wait for its copies (STRATA_ADAPT_NOWAIT=1, STRATA_ADAPT_LAG > 1), its evictions reach
@@ -16699,7 +16704,7 @@ int main(int argc, char** argv) {
         constexpr size_t kResPatchCap = 16384;
         std::vector<int> res_devs{-1};
         for (auto& st : stages) res_devs.push_back(st->dev);
-        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync))
+        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || aov))
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
         auto res_sync = [&](bool check, std::string& e) -> bool {
             if (drive.d.res_dirty) {
@@ -16917,7 +16922,7 @@ int main(int argc, char** argv) {
                 }
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
             }
-            if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
+            if ((drive.d.evict_sync || aov) && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook / aov flip)
                 for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
                 drive.d.res_dirty = true;
             }
@@ -24956,9 +24961,19 @@ int main(int argc, char** argv) {
                     if (src.complement_ready() && !src.soft_commit_exchanges()) {
                         apply_pending(true);   // not possible here: the plain wait
                     } else {
-                        for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
+                        for (const auto& [i, slot] : pending) {
+                            host_res[(size_t) i] = slot;
+                            drive.d.res_dirty_idx.push_back(i);
+                        }
                         if (peer.valid()) peer.flip_pending();   // its copies land over its own link, gated the same way
-                        res_upload();
+                        if (res_pairs != nullptr && !pending.empty()) {
+                            // Patch changed residency entries on ver.stream() without blocking behind adapt_stream's copy engine.
+                            drive.d.res_dirty = true;
+                            std::string rerr;
+                            if (!res_sync(false, rerr)) res_upload();
+                        } else {
+                            res_upload();
+                        }
                         aflipped = true;
                         ++aov_flips;
                         agate.active.store(true, std::memory_order_release);

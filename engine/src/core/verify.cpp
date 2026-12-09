@@ -718,6 +718,7 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
     for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_})   // + an overlapped split's hand-off wait
         if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
+    if (adapt_gate_ != nullptr && adapt_gate_->hland != nullptr) *adapt_gate_->hland = INT32_MAX;
     // an autonomous peer window (STRATA_PEER_AUTONOMOUS): the second card's wait kernels spin on the doorbell word h_seq_, which the
     // graph's doorbell kernels increment (UINT32_MAX + 1 would wrap to 0): a value far past every ring that survives the increments
     if (peer_autonomous_ && h_seq_ != nullptr) *(volatile uint32_t*) h_seq_ = 0x40000000u;
@@ -901,9 +902,9 @@ Verifier::~Verifier() {
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
+                     h_flagA_, h_plan_, h_adapt_want_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
 #else
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
+                     h_flagA_, h_plan_, h_adapt_want_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
 #endif
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -1387,6 +1388,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (hflag_in_d_ != nullptr && herr_h_ == nullptr &&
         !mapped(64, (void**) &herr_h_, (void**) &herr_d_)) { err = "verify: hand-off error word allocation failed"; return false; }
+    if (h_adapt_want_ == nullptr && mapped((size_t) g.n_layers * sizeof(int32_t), (void**) &h_adapt_want_, (void**) &m_adapt_want_)) {
+        for (int64_t l = 0; l < g.n_layers; ++l) h_adapt_want_[l] = -1;
+    }
     if (g_trace && trace_h_ == nullptr) {   // #649: the breadcrumbs, mapped so they read while the GPU hangs
         trace_n_ = (size_t) (g.n_layers + 1) * kProfPer * 2;
         if (!mapped(trace_n_ * 8, (void**) &trace_h_, (void**) &trace_m_)) {
@@ -1774,7 +1778,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // is computed by the code of its own launch: bitwise.  2..6 rows (the router launch's instantiations).
     auto shfuse_on = [&](int n, int tb) {
         static const bool env = [] { const char* v = std::getenv("STRATA_SASASIN_SHFUSE"); return v != nullptr && v[0] == '1'; }();
-        return env && !ar_on() && g_lfuse_gate() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 6 &&
+        return env && !ar_on() && g_lfuse_gate() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
                shared_expert_native_bf16_enabled() && fuse_hits_on() && !prof_on_ && !remote_opt_ &&
                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
     };
@@ -3508,10 +3512,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else if (fuse_rp) {   // sasasin-rdna4: the top-10 (skipped above), the dev_hits plan and the doorbell, one launch
             const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
             try {
+                const bool use_dev_gate = dev_hits && adapt_gate_ != nullptr && adapt_gate_->dland != nullptr && m_adapt_want_ != nullptr;
                 native_router_top10_multi_publish(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, layer_res, (int) g.n_expert,
                                                   hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                                   dev_hits ? plan_ + (size_t) grp * (size_t) (plan_i32_ + 16) : nullptr,
-                                                  (long long) max_t_ * K, xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+                                                  (long long) max_t_ * K, xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs,
+                                                  use_dev_gate ? (m_adapt_want_ + l) : nullptr,
+                                                  use_dev_gate ? adapt_gate_->dland : nullptr);
             } catch (const std::exception& e) { err = "verify route+publish: " + std::string(e.what()); return false; }
             if (sh_fork_late) {
                 note_prio_fork(cs);
@@ -4853,7 +4860,15 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
-    if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
+    if (h_adapt_want_ != nullptr) {
+        const bool active = adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire);
+        for (int64_t l = 0; l < g_->n_layers; ++l)
+            h_adapt_want_[l] = (active && (size_t) l < adapt_gate_->has.size() && adapt_gate_->has[(size_t) l] != 0)
+                                   ? std::min<int32_t>((int32_t) l, adapt_gate_->last) : -1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) &&
+        (ar_on() || (device_hits_ && (T == 1 || adapt_gate_->dland == nullptr))) &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
@@ -5066,8 +5081,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         VDBG("staged; launching\n");
         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
         if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
-        // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
-        if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
+        // 0.1.43: with the all-resident graph (or T==1 device_hits which skips route_plan_publish) every copy lands first
+        if (h_adapt_want_ != nullptr) {
+            const bool active = adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire);
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                h_adapt_want_[l] = (active && (size_t) l < adapt_gate_->has.size() && adapt_gate_->has[(size_t) l] != 0)
+                                       ? std::min<int32_t>((int32_t) l, adapt_gate_->last) : -1;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) &&
+            (ar_on() || (device_hits_ && (T == 1 || adapt_gate_->dland == nullptr))) &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.

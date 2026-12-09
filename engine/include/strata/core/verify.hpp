@@ -63,6 +63,7 @@ struct AdaptGate {
     std::vector<Tick> ticks;              ///< host-function contexts, one per layer and the final one (stable storage)
     const int32_t* dvals = nullptr;       ///< device [0..n_layers]: the source of those copies
     volatile int32_t* hland = nullptr;   ///< pinned host int the copy stream writes (a D2H copy of the layer number), instead of a host function; null: host functions
+    const int32_t* dland = nullptr;       ///< device pointer to hland (when hland is mapped): lets device-hits graphs gate per layer on-device
     int32_t reached() const {
         const int32_t a = landed.load(std::memory_order_acquire);
         if (hland == nullptr) return a;
@@ -426,7 +427,7 @@ public:
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host.  The pointer must outlive the verifier's windows.
     bool set_adapt_gate(AdaptGate* g) {
-        if (g != nullptr && (device_plan_ || device_hits_)) return false;
+        if (g != nullptr && (device_plan_ || (device_hits_ && g->dland == nullptr))) return false;
         adapt_gate_ = g;
         return true;
     }
@@ -899,6 +900,7 @@ private:
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
     void raise_flag_b_ordered(uint32_t want);
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
+    int32_t* h_adapt_want_ = nullptr; int32_t* m_adapt_want_ = nullptr; // [n_layers] per-layer AdaptGate target for device_hits_
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)
     GpuPlanSink sink_;
