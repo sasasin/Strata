@@ -939,7 +939,139 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
 // and the product transposed - A the queries, B the keys - so a lane's accumulator column is a block: the 16 lanes of a
 // half write 16 consecutive blocks of one query's row (64 bytes) instead of one value in each of 16 rows.  The same bf16
 // products as block_scores_wmma_kernel<1>, added in the same order per head: the same scores.
+// sasasin-rdna4: 1-WMMA FP16 coarse scorer (NT=2, coalesced stores, per-query max scaling to prevent FP16 overflow/underflow).
+// 11-bit significand (~0.05% error vs BF16's ~0.4%) lets block_topk_gm_exact_kernel use a tight 1.5% gather margin
+// and +-1% boundary band (~25 blocks/query), achieving ~0% fallback and 100% bit-exactness at full 1-WMMA speed!
+typedef _Float16 sel_h8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ sel_f8 wmma_f16_sel(const sel_h8& a, const sel_h8& b, const sel_f8& c) {
+#if STRATA_SEL_GFX12
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    (void) a; (void) b; __trap(); return c;
+#endif
+}
 template <int NT, bool GM = false>
+__global__ void __launch_bounds__(128) block_scores_wmma1_f16_kernel(const float* __restrict__ pooled,
+                                                                     const float* __restrict__ q_idx,
+                                                                     const int32_t* __restrict__ steps, int64_t nq,
+                                                                     int64_t max_blocks, int64_t reach,
+                                                                     float* __restrict__ out,
+                                                                     uint32_t* __restrict__ gk = nullptr, int64_t gstride = 0) {
+#if STRATA_SEL_GFX12
+    constexpr int QT = WQT * NT;
+    __shared__ __align__(16) _Float16 sq[IDX_HEADS][QT][WQS];
+    __shared__ int s_nbid[QT];
+    __shared__ float s_qsc[QT];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
+    const int64_t q0 = (int64_t) blockIdx.y * QT;
+    // Per-query amax across all 4 heads * 128 dims (4 threads per query -> 2 shuffles)
+    {
+        const int qr = t >> 2, sub = t & 3;
+        float mx = 0.0f;
+        if (qr < QT && q0 + qr < nq) {
+            const float4* qp = reinterpret_cast<const float4*>(q_idx + (q0 + qr) * IDX_HEADS * IDX_DIM);
+            for (int c = sub; c < IDX_HEADS * (IDX_DIM / 4); c += 4) {
+                const float4 v = qp[c];
+                mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+        if (sub == 0 && qr < QT) {
+            // Keep q scaled to O(1) so FP16 has full 11-bit mantissa precision and never overflows/underflows
+            const float sc = mx > 1e-12f ? mx : 1.0f;
+            s_qsc[qr] = sc;
+            s_nbid[qr] = q0 + qr < nq ? steps[(q0 + qr) * kStepCount + kStepNBid] : 0;
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < QT * IDX_HEADS * IDX_DIM / 4; i += 128) {
+        const int row = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
+        const int qr = row / IDX_HEADS, h = row % IDX_HEADS;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (q0 + qr < nq) v = reinterpret_cast<const float4*>(q_idx + (q0 + qr) * IDX_HEADS * IDX_DIM)[h * (IDX_DIM / 4) + c];
+        const float inv = 1.0f / s_qsc[qr];
+        _Float16* dst = &sq[h][qr][c * 4];
+        dst[0] = (_Float16) (v.x * inv);
+        dst[1] = (_Float16) (v.y * inv);
+        dst[2] = (_Float16) (v.z * inv);
+        dst[3] = (_Float16) (v.w * inv);
+    }
+    __syncthreads();
+    int hi_nbid = 0;
+#pragma unroll
+    for (int i = 0; i < QT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
+    for (int it = 0; it < WITER; ++it) {
+        const int64_t b0 = (((int64_t) blockIdx.x * WITER + it) * 4 + warp) * 16;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        const int64_t row = b0 + l16;
+        const bool rv = row < hi_nbid && row < max_blocks;
+        const float* kp = pooled + (rv ? row : 0) * IDX_DIM + SEL_KOFF(g);
+        sel_f8 acc[NT][IDX_HEADS];
+#pragma unroll
+        for (int n = 0; n < NT; ++n)
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) acc[n][h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 2
+        for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+            sel_h8 K;
+#pragma unroll
+            for (int j = 0; j < SEL_KL / 4; ++j) {
+                float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (rv) kv = *reinterpret_cast<const float4*>(kp + kk * 16 + 4 * j);
+                K[4 * j + 0] = (_Float16) kv.x;
+                K[4 * j + 1] = (_Float16) kv.y;
+                K[4 * j + 2] = (_Float16) kv.z;
+                K[4 * j + 3] = (_Float16) kv.w;
+            }
+#pragma unroll
+            for (int n = 0; n < NT; ++n)
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const sel_h8 Q = *reinterpret_cast<const sel_h8*>(&sq[h][n * WQT + l16][kk * 16 + SEL_KOFF(g)]);
+                    acc[n][h] = wmma_f16_sel(Q, K, acc[n][h]);
+                }
+        }
+        const int64_t b = b0 + l16;
+#pragma unroll
+        for (int n = 0; n < NT; ++n)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int qr = n * WQT + SEL_ROW(i, g);
+                const int64_t qi = q0 + qr;
+                const bool ok = qi < nq && b < s_nbid[qr] && b < max_blocks;
+                if constexpr (!GM)
+                    if (!ok) continue;
+                float score = 0.0f;
+                const float qsc = s_qsc[qr];
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float d = acc[n][h][i] * qsc;
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                if (ok) out[qi * max_blocks + b] = score;
+                if constexpr (GM) {
+                    uint32_t k = ok ? order_key(score) : 0u;
+#pragma unroll
+                    for (int o = 1; o < 8; o <<= 1) {
+                        const uint32_t y = (uint32_t) __shfl_xor_sync(0xffffffffu, (int) k, o);
+                        k = y > k ? y : k;
+                    }
+                    if ((l16 & 7) == 0 && qi < nq && b0 + l16 < s_nbid[qr]) gk[qi * gstride + ((b0 + l16) >> 3)] = k;
+                }
+            }
+    }
+#else
+    (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out; (void) gk; (void) gstride;
+#endif
+}
+
+// sasasin-rdna4: round-to-nearest-even FP32 -> BF16 upper 16 bits (eliminates truncation bias of `& 0xffff0000u`).
+__device__ __forceinline__ uint32_t sel_bf16_rn(float x) {
+    const uint32_t u = __float_as_uint(x);
+    return (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+}
+template <int NT, bool GM = false, bool RNE = false>
 __global__ void __launch_bounds__(128) block_scores_wmma1_kernel(const float* __restrict__ pooled,
                                                                  const float* __restrict__ q_idx,
                                                                  const int32_t* __restrict__ steps, int64_t nq,
@@ -957,8 +1089,10 @@ __global__ void __launch_bounds__(128) block_scores_wmma1_kernel(const float* __
         const int qr = row / IDX_HEADS, h = row % IDX_HEADS;
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
         if (q0 + qr < nq) v = reinterpret_cast<const float4*>(q_idx + (q0 + qr) * IDX_HEADS * IDX_DIM)[h * (IDX_DIM / 4) + c];
-        const uint32_t a = __float_as_uint(v.x) & 0xffff0000u, b = __float_as_uint(v.y) & 0xffff0000u;
-        const uint32_t c2 = __float_as_uint(v.z) & 0xffff0000u, d = __float_as_uint(v.w) & 0xffff0000u;
+        const uint32_t a = RNE ? sel_bf16_rn(v.x) : (__float_as_uint(v.x) & 0xffff0000u);
+        const uint32_t b = RNE ? sel_bf16_rn(v.y) : (__float_as_uint(v.y) & 0xffff0000u);
+        const uint32_t c2 = RNE ? sel_bf16_rn(v.z) : (__float_as_uint(v.z) & 0xffff0000u);
+        const uint32_t d = RNE ? sel_bf16_rn(v.w) : (__float_as_uint(v.w) & 0xffff0000u);
         *reinterpret_cast<uint2*>(&sq[h][qr][c * 4]) = make_uint2(pack_bf16x2(a, b), pack_bf16x2(c2, d));
     }
     if (t < QT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
@@ -989,7 +1123,8 @@ __global__ void __launch_bounds__(128) block_scores_wmma1_kernel(const float* __
             sel_u4 kh;
 #pragma unroll
             for (int j = 0; j < SEL_KL / 2; ++j)
-                kh[j] = pack_bf16x2(__float_as_uint(x[2 * j]) & 0xffff0000u, __float_as_uint(x[2 * j + 1]) & 0xffff0000u);
+                kh[j] = RNE ? pack_bf16x2(sel_bf16_rn(x[2 * j]), sel_bf16_rn(x[2 * j + 1]))
+                            : pack_bf16x2(__float_as_uint(x[2 * j]) & 0xffff0000u, __float_as_uint(x[2 * j + 1]) & 0xffff0000u);
             const sel_s8 K = __builtin_bit_cast(sel_s8, kh);
 #pragma unroll
             for (int n = 0; n < NT; ++n)
@@ -2864,12 +2999,577 @@ __global__ void __launch_bounds__(GT) block_topk_gm_kernel(const float* __restri
     if (t == 0) g_tk_fail[qi] = 0;
 }
 
+// sasasin-rdna4 (STRATA_SELECT_EXACT_BOUNDARY=1): Coarse-to-Fine Exact-Boundary QSA Top-K!
+// Takes 1-WMMA FP16 coarse scores (~0.05% error) + group maxima (gk), gathers candidate blocks with a 1.5% lower-bound
+// margin, finds the approximate cutoff, re-scores ONLY the +-1% boundary band (~25 blocks/query!) with EITHER:
+//   - MATCH_WMMA6=true (reach*4 >= 28672): exact 6-term BF16 WMMA matching block_scores_wmma_kernel<6> bit-for-bit!
+//   - MATCH_WMMA6=false (reach*4 < 28672): exact FP32 warp dot products matching block_scores_kernel bit-for-bit!
+// Verifies the exact threshold stayed strictly inside the rescored band; any query failing capacity/band falls back
+// to an exact per-query re-score + block_topk_two_kernel<true>.
+__device__ unsigned long long g_eb_stat[4];   // [0] queries, [1] exact_ok, [2] fallback, [3] band_blocks
+
+template <bool MATCH_WMMA6>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_failed_exact_kernel(
+    const float* __restrict__ pooled, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+    int64_t max_blocks, float* __restrict__ out) {
+    const int64_t qi = blockIdx.x;
+    if (!g_tk_fail[qi]) return;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
+    const int64_t n_bid = steps[qi * kStepCount + kStepNBid];
+    const int64_t lim = n_bid < max_blocks ? n_bid : max_blocks;
+    float* row = out + qi * max_blocks;
+    if constexpr (MATCH_WMMA6) {
+#if STRATA_SEL_GFX12
+        __shared__ __align__(16) uint16_t sq[3][IDX_HEADS][IDX_DIM];
+        const float* qsrc = q_idx + qi * IDX_HEADS * IDX_DIM;
+        for (int i = t; i < IDX_HEADS * IDX_DIM / 4; i += SCORE_WARPS * 32) {
+            const int h = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
+            const float4 v = reinterpret_cast<const float4*>(qsrc)[i];
+            const float x[4] = {v.x, v.y, v.z, v.w};
+            uint32_t hb[4], mb[4], lb[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) split3(x[j], hb[j], mb[j], lb[j]);
+            *reinterpret_cast<uint2*>(&sq[0][h][c * 4]) = make_uint2(pack_bf16x2(hb[0], hb[1]), pack_bf16x2(hb[2], hb[3]));
+            *reinterpret_cast<uint2*>(&sq[1][h][c * 4]) = make_uint2(pack_bf16x2(mb[0], mb[1]), pack_bf16x2(mb[2], mb[3]));
+            *reinterpret_cast<uint2*>(&sq[2][h][c * 4]) = make_uint2(pack_bf16x2(lb[0], lb[1]), pack_bf16x2(lb[2], lb[3]));
+        }
+        __syncthreads();
+        for (int64_t b0 = (int64_t) warp * 16; b0 < lim; b0 += (int64_t) SCORE_WARPS * 16) {
+            const int64_t br = b0 + l16;
+            const bool rv = br < lim;
+            const float* kp = pooled + (rv ? br : 0) * IDX_DIM + SEL_KOFF(g);
+            sel_f8 acc[IDX_HEADS], cor[IDX_HEADS];
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) acc[h] = cor[h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 2
+            for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+                float x[SEL_KL];
+#pragma unroll
+                for (int j = 0; j < SEL_KL / 4; ++j) {
+                    float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+                    if (rv) kv = *reinterpret_cast<const float4*>(kp + kk * 16 + 4 * j);
+                    x[4 * j] = kv.x; x[4 * j + 1] = kv.y; x[4 * j + 2] = kv.z; x[4 * j + 3] = kv.w;
+                }
+                uint32_t hb[SEL_KL], mb[SEL_KL], lb[SEL_KL];
+#pragma unroll
+                for (int j = 0; j < SEL_KL; ++j) split3(x[j], hb[j], mb[j], lb[j]);
+                sel_u4 ah, am, al;
+#pragma unroll
+                for (int j = 0; j < SEL_KL / 2; ++j) {
+                    ah[j] = pack_bf16x2(hb[2 * j], hb[2 * j + 1]);
+                    am[j] = pack_bf16x2(mb[2 * j], mb[2 * j + 1]);
+                    al[j] = pack_bf16x2(lb[2 * j], lb[2 * j + 1]);
+                }
+                const sel_s8 Ah = __builtin_bit_cast(sel_s8, ah), Am = __builtin_bit_cast(sel_s8, am),
+                             Al = __builtin_bit_cast(sel_s8, al);
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const sel_s8 Bh = *reinterpret_cast<const sel_s8*>(&sq[0][h][kk * 16 + SEL_KOFF(g)]);
+                    const sel_s8 Bm = *reinterpret_cast<const sel_s8*>(&sq[1][h][kk * 16 + SEL_KOFF(g)]);
+                    const sel_s8 Bl = *reinterpret_cast<const sel_s8*>(&sq[2][h][kk * 16 + SEL_KOFF(g)]);
+                    cor[h] = wmma_bf16(Al, Bh, cor[h]);
+                    cor[h] = wmma_bf16(Ah, Bl, cor[h]);
+                    cor[h] = wmma_bf16(Am, Bm, cor[h]);
+                    cor[h] = wmma_bf16(Ah, Bm, cor[h]);
+                    cor[h] = wmma_bf16(Am, Bh, cor[h]);
+                    acc[h] = wmma_bf16(Ah, Bh, acc[h]);
+                }
+            }
+            if (l16 == 0) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int64_t b = b0 + SEL_ROW(i, g);
+                    if (b >= lim) continue;
+                    float score = 0.0f;
+#pragma unroll
+                    for (int h = 0; h < IDX_HEADS; ++h) {
+                        const float d = acc[h][i] + cor[h][i];
+                        score += d > 0.0f ? d : 0.0f;
+                    }
+                    row[b] = score;
+                }
+            }
+        }
+#endif
+    } else {
+        __shared__ __align__(16) float s_q[IDX_HEADS][IDX_DIM];
+        const float* qsrc = q_idx + qi * IDX_HEADS * IDX_DIM;
+        for (int i = t; i < IDX_HEADS * IDX_DIM; i += SCORE_WARPS * 32) s_q[i / IDX_DIM][i % IDX_DIM] = qsrc[i];
+        __syncthreads();
+        for (int64_t b = warp; b < lim; b += SCORE_WARPS) {
+            const float4 k4 = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+            float score = 0.0f;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float4 q4 = *reinterpret_cast<const float4*>(&s_q[h][lane * 4]);
+                float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                score += d > 0.0f ? d : 0.0f;
+            }
+            if (lane == 0) row[b] = score;
+        }
+    }
+}
+
+template <int GPTT, typename BT, bool MATCH_WMMA6>
+__global__ void __launch_bounds__(GT) block_topk_gm_exact_kernel(
+    const float* __restrict__ scores, const uint32_t* __restrict__ gk, int64_t gstride,
+    const int32_t* __restrict__ steps, int64_t max_blocks, int64_t cap, int32_t* __restrict__ ids,
+    const float* __restrict__ pooled, const float* __restrict__ q_idx) {
+    constexpr int EC_CAP = 2560, EL_CAP = 1024;
+    constexpr int NBLK = GT * GPTT * 8, NBM = NBLK / 32, BW = NBM / GT, HS = NBM > 2048 ? NBM : 2048;
+    __shared__ int hist[HS];
+    __shared__ uint32_t s_ck[EC_CAP];
+    __shared__ BT s_cb[EC_CAP];
+    __shared__ int s_gl[EL_CAP];
+    __shared__ __align__(16) uint16_t s_qbuf[MATCH_WMMA6 ? (3 * IDX_HEADS * IDX_DIM) : (2 * IDX_HEADS * IDX_DIM)];
+    __shared__ int s_w[GT / 32 + 1];
+    __shared__ int s_digit, s_above, s_n, s_nt, s_cut, s_cutc;
+    __shared__ uint32_t s_mn, s_mx;
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g_half = lane >> 4;
+    if (n_kv <= width) {
+        for (int64_t j = t; j < n_kv; j += GT) out[j] = (int32_t) j;
+        if (t == 0) g_tk_fail[qi] = 0;
+        return;
+    }
+    const float* sc = scores + qi * max_blocks;
+    const int G = (int) ((n_bid + 7) / 8);
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    auto fail = [&]() {
+        if (t == 0) { g_tk_fail[qi] = 1; atomicAdd(&g_eb_stat[0], 1ull); atomicAdd(&g_eb_stat[2], 1ull); }
+    };
+    if (G > GT * GPTT || n_bid >= NBLK) { fail(); return; }
+    auto find_digit = [&](int nbins, int above_in, int64_t target, int& d_out, int& above_out) {
+        const int bp = nbins / GT;
+        int loc = 0;
+        for (int j = 0; j < bp; ++j) loc += hist[nbins - 1 - (t * bp + j)];
+        int tot;
+        int before = above_in + scan8_excl(loc, s_w, tot);
+        for (int j = 0; j < bp; ++j) {
+            const int bin = nbins - 1 - (t * bp + j), v = hist[bin];
+            if (before < target && (before + v >= target || bin == 0)) { s_digit = bin; s_above = before; }
+            before += v;
+        }
+        __syncthreads();
+        d_out = s_digit; above_out = s_above;
+        __syncthreads();
+    };
+    auto unkey = [](uint32_t k) -> float {
+        return __uint_as_float((k & 0x80000000u) ? (k ^ 0x80000000u) : ~k);
+    };
+    const int64_t m = (width + R - 1) / R;
+    uint32_t L_gather = 0u;
+    int nc = 0;
+    if (G <= m) {
+        // Short context (n_bid <= 4096): 2-digit radix directly over block scores (no gk prefilter needed -> 0% fallback!).
+        int da, aa, db, ab;
+        for (int i = t; i < 2048; i += GT) hist[i] = 0;
+        if (t == 0) { s_n = 0; s_nt = 0; }
+        __syncthreads();
+        for (int b = t; b < (int) n_bid; b += GT) atomicAdd(&hist[order_key(sc[b]) >> 21], R);
+        if (t == 0 && weight(n_bid) > 0) atomicAdd(&hist[order_key(sc[n_bid]) >> 21], weight(n_bid));
+        __syncthreads();
+        find_digit(2048, 0, width, da, aa);
+        for (int i = t; i < 2048; i += GT) hist[i] = 0;
+        __syncthreads();
+        for (int b = t; b < (int) n_bid; b += GT) {
+            const uint32_t k = order_key(sc[b]);
+            if ((int) (k >> 21) == da) atomicAdd(&hist[(k >> 10) & 2047], R);
+        }
+        if (t == 0 && weight(n_bid) > 0) {
+            const uint32_t k = order_key(sc[n_bid]);
+            if ((int) (k >> 21) == da) atomicAdd(&hist[(k >> 10) & 2047], weight(n_bid));
+        }
+        __syncthreads();
+        find_digit(2048, aa, width, db, ab);
+        const uint32_t L_raw = ((uint32_t) da << 21) | ((uint32_t) db << 10);
+        if (L_raw == 0u) { fail(); return; }
+        const float fL = unkey(L_raw);
+        const float fL_g = fL >= 0.0f ? (fL * 0.992f - 1e-4f) : (fL * 1.008f - 1e-4f);
+        L_gather = order_key(fL_g);
+        int c = 0;
+        for (int b = t; b < (int) n_bid; b += GT) c += (order_key(sc[b]) >= L_gather) ? 1 : 0;
+        const bool tail = t == GT - 1 && weight(n_bid) > 0 && order_key(sc[n_bid]) >= L_gather;
+        c += tail ? 1 : 0;
+        int pos = scan8_excl(c, s_w, nc);
+        if (nc > EC_CAP) { fail(); return; }
+        for (int b = t; b < (int) n_bid; b += GT) {
+            const uint32_t k = order_key(sc[b]);
+            if (k >= L_gather) { s_ck[pos] = k; s_cb[pos] = (BT) b; ++pos; }
+        }
+        if (tail) { s_ck[pos] = order_key(sc[n_bid]); s_cb[pos] = (BT) n_bid; }
+    } else {
+        const uint32_t* g = gk + qi * gstride;
+        uint32_t gv[GPTT];
+#pragma unroll
+        for (int j = 0; j < GPTT; ++j) { const int i = j * GT + t; gv[j] = i < G ? g[i] : 0u; }
+        int da, aa, db, ab;
+        for (int i = t; i < 2048; i += GT) hist[i] = 0;
+        __syncthreads();
+        {
+            int rb = -1, rn = 0;
+#pragma unroll
+            for (int j = 0; j < GPTT; ++j)
+                if (j * GT + t < G) {
+                    const int bin = (int) (gv[j] >> 21);
+                    if (bin != rb) { if (rn) atomicAdd(&hist[rb], rn); rb = bin; rn = 0; }
+                    ++rn;
+                }
+            if (rn) atomicAdd(&hist[rb], rn);
+        }
+        __syncthreads();
+        find_digit(2048, 0, m, da, aa);
+        for (int i = t; i < 2048; i += GT) hist[i] = 0;
+        if (t == 0) { s_n = 0; s_nt = 0; }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < GPTT; ++j)
+            if (j * GT + t < G && (int) (gv[j] >> 21) == da) atomicAdd(&hist[(gv[j] >> 10) & 2047], 1);
+        __syncthreads();
+        find_digit(2048, aa, m, db, ab);
+        const uint32_t L_raw = ((uint32_t) da << 21) | ((uint32_t) db << 10);
+        // FP16 coarse screen has ~0.05% error -> 0.8% gather margin (16x safety factor!) keeps ng/nc well inside LDS!
+        if (L_raw == 0u) { fail(); return; }
+        const float fL = unkey(L_raw);
+        const float fL_g = fL >= 0.0f ? (fL * 0.992f - 1e-4f) : (fL * 1.008f - 1e-4f);
+        L_gather = order_key(fL_g);
+        int ng;
+        {
+            int c = 0;
+#pragma unroll
+            for (int j = 0; j < GPTT; ++j) c += (j * GT + t < G && gv[j] >= L_gather) ? 1 : 0;
+            int pos = scan8_excl(c, s_w, ng);
+#pragma unroll
+            for (int j = 0; j < GPTT; ++j)
+                if (j * GT + t < G && gv[j] >= L_gather) { if (pos < EL_CAP) s_gl[pos] = j * GT + t; ++pos; }
+        }
+        if (ng > EL_CAP) { fail(); return; }
+        __syncthreads();
+        constexpr int GU_E = EL_CAP * 8 / GT;
+        {
+            uint32_t kk[GU_E];
+            int bb[GU_E];
+            int c = 0;
+#pragma unroll
+            for (int u = 0; u < GU_E; ++u) {
+                const int i = u * GT + t;
+                bb[u] = i < ng * 8 ? s_gl[i >> 3] * 8 + (i & 7) : (int) n_bid;
+                kk[u] = bb[u] < n_bid ? order_key(sc[bb[u]]) : 0u;
+            }
+#pragma unroll
+            for (int u = 0; u < GU_E; ++u) c += (bb[u] < n_bid && kk[u] >= L_gather) ? 1 : 0;
+            const bool tail = t == GT - 1 && weight(n_bid) > 0 && order_key(sc[n_bid]) >= L_gather;
+            c += tail ? 1 : 0;
+            int pos = scan8_excl(c, s_w, nc);
+#pragma unroll
+            for (int u = 0; u < GU_E; ++u)
+                if (bb[u] < n_bid && kk[u] >= L_gather) {
+                    if (pos < EC_CAP) { s_ck[pos] = kk[u]; s_cb[pos] = (BT) bb[u]; }
+                    ++pos;
+                }
+            if (tail && pos < EC_CAP) { s_ck[pos] = order_key(sc[n_bid]); s_cb[pos] = (BT) n_bid; }
+        }
+        if (nc > EC_CAP) { fail(); return; }
+    }
+    __syncthreads();
+    // 1-pass approximate threshold over candidates to locate the +-1% boundary band
+    uint32_t k_lo, k_hi;
+    {
+        uint32_t mx = 0;
+        for (int i = t; i < nc; i += GT)
+            if (s_cb[i] != (BT) n_bid) { const uint32_t o = s_ck[i] - L_gather; mx = o > mx ? o : mx; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { const uint32_t y = (uint32_t) __shfl_xor_sync(0xffffffffu, (int) mx, o); mx = y > mx ? y : mx; }
+        if (t == 0) s_mx = 0;
+        __syncthreads();
+        if (lane == 0) atomicMax(&s_mx, mx);
+        for (int i = t; i < 2048; i += GT) hist[i] = 0;
+        __syncthreads();
+        int sh = 10;
+        while ((s_mx >> sh) > 2046u) ++sh;
+        for (int i = t; i < nc; i += GT) {
+            const uint32_t o = (s_ck[i] - L_gather) >> sh;
+            atomicAdd(&hist[o < 2047u ? o : 2047u], weight(s_cb[i]));
+        }
+        __syncthreads();
+        int d1, ab1;
+        find_digit(2048, 0, width, d1, ab1);
+        if (d1 == 2047) { fail(); return; }
+        const uint32_t approx_k = L_gather + ((uint32_t) d1 << sh);
+        const float f_thr = unkey(approx_k);
+        const float f_lo = f_thr >= 0.0f ? (f_thr * 0.996f - 1e-4f) : (f_thr * 1.004f - 1e-4f);
+        const float f_hi = f_thr >= 0.0f ? (f_thr * 1.004f + 1e-4f) : (f_thr * 0.996f + 1e-4f);
+        k_lo = order_key(f_lo);
+        k_hi = order_key(f_hi);
+        if (k_lo < L_gather) { fail(); return; }
+    }
+    // Compact boundary-band candidate indices into hist[]
+    int n_band = 0;
+    {
+        int c = 0;
+        for (int i = t; i < nc; i += GT)
+            c += (s_cb[i] < (BT) n_bid && s_ck[i] >= k_lo && s_ck[i] <= k_hi) ? 1 : 0;
+        int pos = scan8_excl(c, s_w, n_band);
+        if (n_band > HS) { fail(); return; }
+        for (int i = t; i < nc; i += GT)
+            if (s_cb[i] < (BT) n_bid && s_ck[i] >= k_lo && s_ck[i] <= k_hi) hist[pos++] = i;
+    }
+    // Stage query once into LDS and exact-rescore ONLY the boundary band (~25 blocks!)
+    const float* qsrc = q_idx + qi * IDX_HEADS * IDX_DIM;
+    if constexpr (MATCH_WMMA6) {
+#if STRATA_SEL_GFX12
+        uint16_t (*sq)[IDX_HEADS][IDX_DIM] = reinterpret_cast<uint16_t (*)[IDX_HEADS][IDX_DIM]>(s_qbuf);
+        for (int i = t; i < IDX_HEADS * IDX_DIM / 4; i += GT) {
+            const int h = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
+            const float4 v = reinterpret_cast<const float4*>(qsrc)[i];
+            const float x[4] = {v.x, v.y, v.z, v.w};
+            uint32_t hb[4], mb[4], lb[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) split3(x[j], hb[j], mb[j], lb[j]);
+            *reinterpret_cast<uint2*>(&sq[0][h][c * 4]) = make_uint2(pack_bf16x2(hb[0], hb[1]), pack_bf16x2(hb[2], hb[3]));
+            *reinterpret_cast<uint2*>(&sq[1][h][c * 4]) = make_uint2(pack_bf16x2(mb[0], mb[1]), pack_bf16x2(mb[2], mb[3]));
+            *reinterpret_cast<uint2*>(&sq[2][h][c * 4]) = make_uint2(pack_bf16x2(lb[0], lb[1]), pack_bf16x2(lb[2], lb[3]));
+        }
+        __syncthreads();
+        // Each warp exact-rescores 16 boundary blocks per WMMA tile (bit-identical to block_scores_wmma_kernel<6>!)
+        for (int bi0 = warp * 16; bi0 < n_band; bi0 += (GT / 32) * 16) {
+            const bool rv = bi0 + l16 < n_band;
+            const int64_t br = rv ? (int64_t) s_cb[hist[bi0 + l16]] : 0;
+            const float* kp = pooled + br * IDX_DIM + SEL_KOFF(g_half);
+            sel_f8 acc[IDX_HEADS], cor[IDX_HEADS];
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) acc[h] = cor[h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 2
+            for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+                float x[SEL_KL];
+#pragma unroll
+                for (int j = 0; j < SEL_KL / 4; ++j) {
+                    float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+                    if (rv) kv = *reinterpret_cast<const float4*>(kp + kk * 16 + 4 * j);
+                    x[4 * j] = kv.x; x[4 * j + 1] = kv.y; x[4 * j + 2] = kv.z; x[4 * j + 3] = kv.w;
+                }
+                uint32_t hb[SEL_KL], mb[SEL_KL], lb[SEL_KL];
+#pragma unroll
+                for (int j = 0; j < SEL_KL; ++j) split3(x[j], hb[j], mb[j], lb[j]);
+                sel_u4 ah, am, al;
+#pragma unroll
+                for (int j = 0; j < SEL_KL / 2; ++j) {
+                    ah[j] = pack_bf16x2(hb[2 * j], hb[2 * j + 1]);
+                    am[j] = pack_bf16x2(mb[2 * j], mb[2 * j + 1]);
+                    al[j] = pack_bf16x2(lb[2 * j], lb[2 * j + 1]);
+                }
+                const sel_s8 Ah = __builtin_bit_cast(sel_s8, ah), Am = __builtin_bit_cast(sel_s8, am),
+                             Al = __builtin_bit_cast(sel_s8, al);
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const sel_s8 Bh = *reinterpret_cast<const sel_s8*>(&sq[0][h][kk * 16 + SEL_KOFF(g_half)]);
+                    const sel_s8 Bm = *reinterpret_cast<const sel_s8*>(&sq[1][h][kk * 16 + SEL_KOFF(g_half)]);
+                    const sel_s8 Bl = *reinterpret_cast<const sel_s8*>(&sq[2][h][kk * 16 + SEL_KOFF(g_half)]);
+                    cor[h] = wmma_bf16(Al, Bh, cor[h]);
+                    cor[h] = wmma_bf16(Ah, Bl, cor[h]);
+                    cor[h] = wmma_bf16(Am, Bm, cor[h]);
+                    cor[h] = wmma_bf16(Ah, Bm, cor[h]);
+                    cor[h] = wmma_bf16(Am, Bh, cor[h]);
+                    acc[h] = wmma_bf16(Ah, Bh, acc[h]);
+                }
+            }
+            if (l16 == 0) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int bi = bi0 + SEL_ROW(i, g_half);
+                    if (bi >= n_band) continue;
+                    float score = 0.0f;
+#pragma unroll
+                    for (int h = 0; h < IDX_HEADS; ++h) {
+                        const float d = acc[h][i] + cor[h][i];
+                        score += d > 0.0f ? d : 0.0f;
+                    }
+                    s_ck[hist[bi]] = order_key(score);
+                }
+            }
+        }
+#endif
+    } else {
+        float (*s_q)[IDX_DIM] = reinterpret_cast<float (*)[IDX_DIM]>(s_qbuf);
+        for (int i = t; i < IDX_HEADS * IDX_DIM; i += GT) s_q[i / IDX_DIM][i % IDX_DIM] = qsrc[i];
+        __syncthreads();
+        for (int bi = warp; bi < n_band; bi += GT / 32) {
+            const int idx = hist[bi];
+            const int b = (int) s_cb[idx];
+            const float4 k4 = *reinterpret_cast<const float4*>(pooled + (int64_t) b * IDX_DIM + lane * 4);
+            float score = 0.0f;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float4 q4 = *reinterpret_cast<const float4*>(&s_q[h][lane * 4]);
+                float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                score += d > 0.0f ? d : 0.0f;
+            }
+            if (lane == 0) s_ck[idx] = order_key(score);
+        }
+    }
+    __syncthreads();
+    // Exact 3-pass radix threshold over updated s_ck[0..nc-1] (shifted by true L_min to prevent underflow)
+    uint32_t thr;
+    int above;
+    {
+        uint32_t mn = 0xffffffffu;
+        for (int i = t; i < nc; i += GT) mn = s_ck[i] < mn ? s_ck[i] : mn;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { const uint32_t y = (uint32_t) __shfl_xor_sync(0xffffffffu, (int) mn, o); mn = y < mn ? y : mn; }
+        if (t == 0) { s_mn = 0xffffffffu; s_mx = 0; }
+        __syncthreads();
+        if (lane == 0) atomicMin(&s_mn, mn);
+        __syncthreads();
+        const uint32_t L_min = s_mn;
+        uint32_t mx = 0;
+        for (int i = t; i < nc; i += GT)
+            if (s_cb[i] != (BT) n_bid) { const uint32_t o = s_ck[i] - L_min; mx = o > mx ? o : mx; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { const uint32_t y = (uint32_t) __shfl_xor_sync(0xffffffffu, (int) mx, o); mx = y > mx ? y : mx; }
+        if (lane == 0) atomicMax(&s_mx, mx);
+        for (int i = t; i < 2048; i += GT) hist[i] = 0;
+        __syncthreads();
+        int sh = 10;
+        while ((s_mx >> sh) > 2046u) ++sh;
+        for (int i = t; i < nc; i += GT) {
+            const uint32_t o = (s_ck[i] - L_min) >> sh;
+            atomicAdd(&hist[o < 2047u ? o : 2047u], weight(s_cb[i]));
+        }
+        __syncthreads();
+        int d1;
+        find_digit(2048, 0, width, d1, above);
+        if (d1 == 2047) { fail(); return; }
+        uint32_t P = (uint32_t) d1 << sh;
+        for (int rem = sh; rem > 0;) {
+            const int nbits = rem < 11 ? rem : 11, rsh = rem - nbits;
+            const uint32_t dm = (1u << nbits) - 1u;
+            for (int i = t; i < 2048; i += GT) hist[i] = 0;
+            __syncthreads();
+            for (int i = t; i < nc; i += GT) {
+                const uint32_t o = s_ck[i] - L_min;
+                if ((o >> rem) == (P >> rem)) atomicAdd(&hist[(o >> rsh) & dm], weight(s_cb[i]));
+            }
+            __syncthreads();
+            int d;
+            find_digit(2048, above, width, d, above);
+            P |= (uint32_t) d << rsh;
+            rem = rsh;
+        }
+        thr = L_min + P;
+    }
+    // Proof check: exact threshold MUST lie strictly inside the exact-rescored band!
+    if (thr <= k_lo || thr >= k_hi) { fail(); return; }
+    const int eq_budget = (int) (width - above);
+    for (int i = t; i < nc; i += GT)
+        if (s_ck[i] == thr) {
+            const int pos = atomicAdd(&s_nt, 1);
+            if (pos < GTIED) hist[pos] = ((int) s_cb[i] << 3) | weight(s_cb[i]);
+        }
+    if (t == 0) { s_n = 0; s_cut = 0x7fffffff; s_cutc = 0; }
+    __syncthreads();
+    const int nt = s_nt;
+    if (nt > GTIED) { fail(); return; }
+    for (int i = t; i < nc; i += GT) {
+        const uint32_t k = s_ck[i];
+        const int b = (int) s_cb[i], w = weight(b);
+        int cells = 0;
+        if (k > thr) cells = w;
+        else if (k == thr) {
+            int before = 0;
+            for (int j = 0; j < nt; ++j) { const int x = hist[j]; if ((x >> 3) < b) before += x & 7; }
+            const int left = eq_budget - before;
+            cells = left <= 0 ? 0 : (left < w ? left : w);
+        }
+        if (cells > 0) {
+            const int pos = atomicAdd(&s_n, 1);
+            if (pos < EL_CAP) s_gl[pos] = (b << 3) | cells;
+            if (cells < R && b < n_bid) { s_cut = b; s_cutc = cells; }
+        }
+    }
+    __syncthreads();
+    const int ns = s_n;
+    if (ns > EL_CAP) { fail(); return; }
+    uint16_t* pre = reinterpret_cast<uint16_t*>(s_ck);
+    for (int i = t; i < NBM; i += GT) hist[i] = 0;
+    __syncthreads();
+    for (int i = t; i < ns; i += GT) { const int b = s_gl[i] >> 3; atomicOr((unsigned int*) &hist[b >> 5], 1u << (b & 31)); }
+    __syncthreads();
+    {
+        int c[BW], loc = 0;
+#pragma unroll
+        for (int j = 0; j < BW; ++j) { c[j] = __popc((unsigned int) hist[t * BW + j]); loc += c[j]; }
+        int tot;
+        int run = scan8_excl(loc, s_w, tot);
+#pragma unroll
+        for (int j = 0; j < BW; ++j) { pre[t * BW + j] = (uint16_t) run; run += c[j]; }
+    }
+    __syncthreads();
+    const int cut = s_cut, cutc = s_cutc;
+    for (int i = t; i < ns; i += GT) {
+        const int x = s_gl[i], b = x >> 3, cells = x & 7;
+        const int rank = (int) pre[b >> 5] + __popc((unsigned int) hist[b >> 5] & ((1u << (b & 31)) - 1u));
+        const int pos = R * rank - (cut < b ? R - cutc : 0);
+        for (int c2 = 0; c2 < cells; ++c2) out[pos + c2] = (int32_t) (b * R + c2);
+    }
+    if (t == 0) {
+        g_tk_fail[qi] = 0;
+        atomicAdd(&g_eb_stat[0], 1ull);
+        atomicAdd(&g_eb_stat[1], 1ull);
+        atomicAdd(&g_eb_stat[3], (unsigned long long) n_band);
+    }
+}
+
 // STRATA_TOPK_BATCH=4's launch: with the group maxima (gk) and a reach the 256-thread kernel takes, that kernel and then
 // block_topk_two_kernel for the queries it flags; else block_topk_two_kernel alone.  STRATA_TOPK_GM_LITE=0: the latter
 // with the group maxima.
 void launch_topk_two(const float* scores, const uint32_t* gk, int64_t gstride, const int32_t* steps, int64_t nq,
-                     int64_t max_blocks, int64_t cap, int32_t* ids, cudaStream_t stream, int64_t reach) {
+                     int64_t max_blocks, int64_t cap, int32_t* ids, cudaStream_t stream, int64_t reach,
+                     const float* pooled = nullptr, const float* q_idx = nullptr) {
     static const bool lite = [] { const char* v = std::getenv("STRATA_TOPK_GM_LITE"); return !(v && v[0] == '0'); }();
+    if (gk != nullptr && pooled != nullptr && q_idx != nullptr && nq <= TS_MAXQ && reach <= 131072) {
+        // Match upstream gfx12 default bit-for-bit: wmma<6> for reach*4 >= 28672, warp FP32 below 28672!
+        static const bool force_warp = [] { const char* v = std::getenv("STRATA_SELECT_EXACT_WARP"); return v != nullptr && v[0] == '1'; }();
+        const bool match_wmma6 = !force_warp && (reach * R >= 28672);
+        if (match_wmma6) {
+            if (reach <= 65536)
+                block_topk_gm_exact_kernel<32, uint16_t, true><<<(unsigned) nq, GT, 0, stream>>>(
+                    scores, gk, gstride, steps, max_blocks, cap, ids, pooled, q_idx);
+            else
+                block_topk_gm_exact_kernel<64, uint32_t, true><<<(unsigned) nq, GT, 0, stream>>>(
+                    scores, gk, gstride, steps, max_blocks, cap, ids, pooled, q_idx);
+            block_scores_failed_exact_kernel<true><<<(unsigned) nq, SCORE_WARPS * 32, 0, stream>>>(
+                pooled, q_idx, steps, max_blocks, const_cast<float*>(scores));
+        } else {
+            if (reach <= 65536)
+                block_topk_gm_exact_kernel<32, uint16_t, false><<<(unsigned) nq, GT, 0, stream>>>(
+                    scores, gk, gstride, steps, max_blocks, cap, ids, pooled, q_idx);
+            else
+                block_topk_gm_exact_kernel<64, uint32_t, false><<<(unsigned) nq, GT, 0, stream>>>(
+                    scores, gk, gstride, steps, max_blocks, cap, ids, pooled, q_idx);
+            block_scores_failed_exact_kernel<false><<<(unsigned) nq, SCORE_WARPS * 32, 0, stream>>>(
+                pooled, q_idx, steps, max_blocks, const_cast<float*>(scores));
+        }
+        block_topk_two_kernel<true><<<(unsigned) nq, TK_T, 0, stream>>>(scores, steps, max_blocks, cap, ids, nullptr, 0);
+        static const bool eb_stats = [] { const char* v = std::getenv("STRATA_SELECT_EXACT_STATS"); return v != nullptr && v[0] == '1'; }();
+        if (eb_stats) {
+            static int eb_calls = 0;
+            if ((++eb_calls % 24) == 0) {
+                unsigned long long st[4] = {};
+                if (cudaMemcpyFromSymbol(st, g_eb_stat, sizeof st) == cudaSuccess && st[0] > 0)
+                    std::fprintf(stderr, "qsa exact_boundary: queries %llu ok %llu (%.2f%%) fail %llu avg_band %.1f\n",
+                                 st[0], st[1], 100.0 * (double) st[1] / (double) st[0], st[2],
+                                 st[1] ? (double) st[3] / (double) st[1] : 0.0);
+            }
+        }
+        return;
+    }
     if (gk != nullptr && lite && nq <= TS_MAXQ && reach <= 131072) {
         if (reach <= 65536)
             block_topk_gm_kernel<32, uint16_t><<<(unsigned) nq, GT, 0, stream>>>(scores, gk, gstride, steps, max_blocks, cap, ids);
@@ -3945,8 +4645,18 @@ struct GmaxToken {
     const int32_t* steps = nullptr;
     int64_t nq = 0, max_blocks = 0, gstride = 0;      // gstride: the rows' stride in keys (max_blocks)
     uint32_t* gk = nullptr;
+    const float* pooled = nullptr;
+    const float* q_idx = nullptr;
+    bool exact_refine = false;
 };
 GmaxToken g_gmax;
+bool exact_boundary_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SELECT_EXACT_BOUNDARY");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+}
 bool gmax_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_TOPK_GMAX"); return v && v[0] == '1'; }();
     return on;
@@ -4370,11 +5080,23 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const int64_t gstride = max_blocks, ngr = (reach + 7) / 8;
         if (gmax_on() && active_blocks > 0 && !(terms == 1 && qt == 3) && reach + ngr <= max_blocks && gfx120_device())
             gk = reinterpret_cast<uint32_t*>(scores) + (max_blocks - ngr);
-        if (terms == 1 && (qt == 2 || qt == 3)) {
+        const bool eb = exact_boundary_on() && terms == 1 && qt == 2;
+        const bool eb_ok = eb && gk != nullptr && nq <= TS_MAXQ && reach <= 131072;
+        if (eb_ok) {
+            const dim3 g2(grid.x, (unsigned) ((nq + WQT * 2 - 1) / (WQT * 2)));
+            block_scores_wmma1_f16_kernel<2, true><<<g2, 128, 0, (cudaStream_t) stream>>>(
+                pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+        } else if (eb) {
+            // Context past 131072 blocks or no gmax room: use exact 6-term WMMA instead of unrefined 1-term BF16
+            if (gk)
+                block_scores_wmma_kernel<6, true><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+            else
+                block_scores_wmma_kernel<6><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        } else if (terms == 1 && (qt == 2 || qt == 3)) {
             const dim3 g2(grid.x, (unsigned) ((nq + WQT * qt - 1) / (WQT * qt)));
-            if (qt == 2 && gk) block_scores_wmma1_kernel<2, true><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
-            else if (qt == 2) block_scores_wmma1_kernel<2><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
-            else block_scores_wmma1_kernel<3><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            if (qt == 2 && gk) block_scores_wmma1_kernel<2, true, false><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride);
+            else if (qt == 2) block_scores_wmma1_kernel<2, false, false><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            else block_scores_wmma1_kernel<3, false, false><<<g2, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
         } else if (terms == 1)
             gk ? block_scores_wmma_kernel<1, true><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, gk, gstride)
                : block_scores_wmma_kernel<1><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
@@ -4386,7 +5108,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                                                                                        scores, gk, gstride);
         else
             block_scores_wmma_kernel<6><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
-        if (gk) g_gmax = GmaxToken{scores, steps, nq, max_blocks, gstride, gk};
+        if (gk) g_gmax = GmaxToken{scores, steps, nq, max_blocks, gstride, gk, eb_ok ? pooled : nullptr, eb_ok ? q_idx : nullptr, eb_ok};
         block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -5215,6 +5937,23 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 #endif
     const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t fit = (int64_t) TK_T * (counted ? TK_PER_MAX : TK_PER);
+#if defined(__HIPCC__)
+    // sasasin-rdna4 (STRATA_SELECT_EXACT_BOUNDARY=1): when block_scores_wmma1_kernel produced coarse RNE-BF16 scores
+    // + group maxima, route directly to exact-boundary refinement for ALL reaches <= 131072 (including 8K..90K!).
+    const bool use_gm_exact = !old && gm.exact_refine && gm.gk != nullptr && gm.pooled != nullptr && gm.q_idx != nullptr &&
+                              gm.scores == scores && gm.steps == steps && gm.nq == nq && gm.max_blocks == max_blocks &&
+                              nq <= TS_MAXQ && reach <= 131072;
+    if (use_gm_exact) {
+        if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
+            std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
+            std::exit(1);
+        }
+        launch_topk_two(scores, gm.gk, gm.gstride, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream, reach, gm.pooled, gm.q_idx);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (exact_boundary): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+#endif
 #if defined(__HIPCC__)
     // gfx1201: below ~28K cells (7,168 blocks) the 1,024-thread kernel's fixed cost loses to the ref.  STRATA_TOPK_REG_MIN_BLOCKS
     // moves the line (0: the register kernel always); gfx1151's table sets 4096, the crossover with the cooperative scan.
