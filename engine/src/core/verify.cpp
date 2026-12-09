@@ -5476,7 +5476,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
         }
         if (judged) ++spec_windows;
-        else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        else if (active_tree_ != nullptr && !sp.greedy) {
+            // Lossless tree sampling: each node draws from target p(. | path(u)) using depth-indexed counter
+            // independent of sibling branches, so exact-match tree walks preserve target distribution (KL = 0).
+            for (int u = 0; u < T; ++u) {
+                SamplerParams sp_u = sp;
+                sp_u.counter = (uint64_t) (pos0 + active_tree_->depth[u]);
+                const int32_t* hu = (hist_d_ != nullptr && hist_len_ > 0) ? (hist_d_ + (size_t) u * (size_t) hist_len_) : nullptr;
+                sample_tokens(head_logits_ + (size_t) u * (size_t) n_vocab_, 1, (int) n_vocab_, hu, hist_len_, sp_u, m_out_ + u, cs_);
+            }
+        } else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
@@ -5904,6 +5913,9 @@ bool Verifier::capture_commit_tree(std::string& err) {
         }
         if (ok && tap_dev_ != nullptr && !tap_layers_.empty()) {
             tap_tree_compact(tap_dev_, (int64_t) tap_layers_.size() * N, d_tree_commit_, cs_);
+        }
+        if (ok && R_ != nullptr) {
+            tap_tree_compact(R_, (int64_t) g.hc * N, d_tree_commit_, cs_);
         }
     } catch (const std::exception& e) {
         err = std::string("verify tree commit: ") + e.what();

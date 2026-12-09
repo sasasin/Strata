@@ -229,6 +229,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             else if (key == "rank") rank_ = std::atoi(c);
             else if (key == "mask_token") mask_token_ = std::atoi(c);
             else if (key == "vocab") vocab_ = std::atoll(c);
+            else if (key == "dmtp_mode" && std::strcmp(c, "t1_fusion") == 0) dmtp_t1_fusion_ = true;
             else if (key == "taps") {
                 taps_.clear();
                 for (const char* q = c; *q;) { taps_.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q == ',') ++q; }
@@ -307,6 +308,16 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             matrix(p + "mlp.down_proj.weight", N_, I_);
         }
         matrix("candidate_selector.hidden_projection.weight", rank_, N_);
+        auto has_tensor = [&](const std::string& name) {
+            for (const Tensor& t : tensors_) if (t.name == name) return true;
+            return false;
+        };
+        if (dmtp_t1_fusion_ || has_tensor("mtp_prefix_conditioner.linear_fc.weight")) {
+            dmtp_t1_fusion_ = true;
+            matrix("mtp_prefix_conditioner.linear_fc.weight", N_, 2 * N_);
+            vector("mtp_prefix_conditioner.norm1.weight", N_);
+            vector("mtp_prefix_conditioner.norm2.weight", N_);
+        }
         const auto& pred = find("candidate_selector.predecessor_codebook");
         const auto& succ = find("candidate_selector.successor_codebook");
         if ((pred.dtype != "bf16" && pred.dtype != "q4_0") || pred.dtype != succ.dtype ||
@@ -652,6 +663,16 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         stamp("df2_rope_table");
         embed_(d_meta_ + 24, B, h_, cs);
         stamp("embed_");
+        const bool dmtp_active = dmtp_t1_fusion_ && dmtp_h_mtp_ != nullptr;
+        if (dmtp_active) {
+            // DMTP T1 residual injection on slot 1: E(T1) += linear_fc([RMS(E(T1), norm1); RMS(h_MTP, norm2)])
+            df2_rms_quant(h_ + N_, f32("mtp_prefix_conditioner.norm1.weight"), nullptr, 1, N_, eps_, xqp_, xdp_, cs);
+            df2_rms_quant(dmtp_h_mtp_, f32("mtp_prefix_conditioner.norm2.weight"), nullptr, 1, N_, eps_,
+                          xqp_ + N_, xdp_ + (N_ / 32), cs);
+            gemm({"mtp_prefix_conditioner.linear_fc.weight"}, {mlp_}, 1, cs, xqp_, xdp_);
+            df2_add_row(h_ + N_, mlp_, N_, cs);
+            stamp("dmtp_cond");
+        }
         df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
         stamp("df2_rms_quant");
         for (int l = 0; l < L_; ++l) {
@@ -697,37 +718,39 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
         }
-        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
-        // Layer L-1's df2_conv_rms_quant already quantized fn_[0..B-1] into xqp_/xdp_; reuse rows 1..ndraft_ directly (0-ULP).
+        const int sel_rows = dmtp_active ? std::max(1, std::min(ndraft_ - 1, kDrafts - 1)) : ndraft_;
+        const int32_t* sel_anchor = dmtp_active ? (d_meta_ + 25) : (d_meta_ + 16);
+        native_quantize_q8_1(fn_ + N_, xq_, N_, sel_rows, cs);   // rows 1..sel_rows (DFlash2: T1..T7; DMTP: T2..T7)
+        // Layer L-1's df2_conv_rms_quant already quantized fn_[0..B-1] into xqp_/xdp_; reuse rows 1..sel_rows directly (0-ULP).
         const uint8_t* sel_xq = xqp_;
         const float* sel_xd = xdp_;
         if (!skip_part("small")) {
             sel_xq = xqp_ + N_;
             sel_xd = xdp_ + (N_ / 32);
         } else {
-            df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);
+            df2_quant_rows(fn_ + N_, N_, sel_rows, xqp_, xdp_, cs);
         }
         const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
         if (hs_fork) {
             cudaEventRecord(ev_hs_[0], cs);
             cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
-            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs2_, sel_xq, sel_xd);
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, sel_rows, cs2_, sel_xq, sel_xd);
             cudaEventRecord(ev_hs_[1], cs2_);
         }
         if (!skip_part("head")) {
             // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-            if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
-                native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
-                native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+            if (il_on && native_mmvq_il_supported(head_type_, sel_rows, (int) n_dvocab_)) {
+                native_q8_1_interleave(xq_, xil_, N_, sel_rows, cs);
+                native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, sel_rows, cs);
             } else
-                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, sel_rows, cs);
         }
         stamp("native_mmvq");
-        df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
+        df2_topk(logits_, (int) n_dvocab_, dvocab_, sel_rows, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
-        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, sel_xq, sel_xd);
+        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, sel_rows, cs, sel_xq, sel_xd);
         stamp("gemm:candidate_selector.hidden_projection");
         const auto& pred_t = find("candidate_selector.predecessor_codebook");
         const auto& succ_t = find("candidate_selector.successor_codebook");
@@ -742,20 +765,20 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         df2_select(hsel_, topval_, toptok_,
                    reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
                    reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                   rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
+                   rank_, sel_rows, sel_anchor, out_tok_, out_prob_, cs, cb_q4,
                    reinterpret_cast<float*>(topscratch_));
         if (tree_mode_) {
             cudaStream_t tcs = tree_fork ? cs2_ : cs;
             float* d_lzt = nullptr;
             if (tree_sink_) {
                 d_lzt = reinterpret_cast<float*>(out_tok_ + 72);
-                df2_logits_tail_sink(logits_, (int) n_dvocab_, topval_, ndraft_, d_lzt, tcs,
+                df2_logits_tail_sink(logits_, (int) n_dvocab_, topval_, sel_rows, d_lzt, tcs,
                                      tree_fork ? fn_ : reinterpret_cast<float*>(topscratch_));
             }
             df2_select_tree(hsel_, topval_, toptok_,
                             reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
                             reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                            rank_, ndraft_, d_meta_ + 16,
+                            rank_, sel_rows, sel_anchor,
                             out_tok_ + 32, out_tok_ + 40, out_tok_ + 48,
                             reinterpret_cast<uint32_t*>(out_tok_ + 56),
                             reinterpret_cast<float*>(out_tok_ + 64),
@@ -937,11 +960,29 @@ void Dflash2Drafter::set_tree_mode(bool on, bool tail_sink) {
 void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const {
     plan = {};
     if (!tree_mode_ || h_out_ == nullptr) return;
-    const int n_nodes = std::min(ndraft_ + 1, strata::spec::TreePlan::kMaxT);
-    plan.T = n_nodes;
     const volatile int32_t* pi = h_out_;
     const volatile uint32_t* pu = reinterpret_cast<const volatile uint32_t*>(h_out_);
     const volatile float* pf = reinterpret_cast<const volatile float*>(h_out_);
+    if (dmtp_round_) {
+        const int sel_rows = std::max(1, std::min(ndraft_ - 1, kDrafts - 1));
+        const int sub_nodes = std::min(sel_rows + 1, strata::spec::TreePlan::kMaxT - 1);
+        plan.T = sub_nodes + 1;
+        plan.tok[0] = dmtp_anchor_;
+        plan.parent[0] = -1;
+        plan.depth[0] = 0;
+        plan.anc_mask[0] = 0u;
+        plan.reach[0] = 1.0f;
+        for (int u = 0; u < sub_nodes; ++u) {
+            plan.tok[u + 1] = (u == 0) ? dmtp_t1_ : pi[32 + u];
+            plan.parent[u + 1] = (u == 0) ? 0 : (pi[40 + u] + 1);
+            plan.depth[u + 1] = pi[48 + u] + 1;
+            plan.anc_mask[u + 1] = (pu[56 + u] << 1) | 1u;
+            plan.reach[u + 1] = pf[64 + u] * dmtp_t1_prob_;
+        }
+        return;
+    }
+    const int n_nodes = std::min(ndraft_ + 1, strata::spec::TreePlan::kMaxT);
+    plan.T = n_nodes;
     for (int u = 0; u < n_nodes; ++u) {
         plan.tok[u] = pi[32 + u];
         plan.parent[u] = pi[40 + u];
@@ -1405,13 +1446,35 @@ bool Dflash2Drafter::context_wait(std::string& err) {
 }
 
 bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+    dmtp_round_ = false;
     return draft_launch(taps, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
+}
+
+bool Dflash2Drafter::draft_dmtp(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t t1, float t1_prob,
+                                int32_t* drafts, float* probs, std::string& err) {
+    return draft_dmtp_launch(taps, n_new, pos0, anchor, t1, t1_prob, err) && draft_finish(drafts, probs, err);
+}
+
+bool Dflash2Drafter::draft_dmtp_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t t1, float t1_prob,
+                                       std::string& err) {
+    if (!dmtp_t1_fusion_ || dmtp_h_mtp_ == nullptr) {
+        err = "dflash2: draft_dmtp requires a DMTP pack and bind_dmtp()";
+        return false;
+    }
+    dmtp_anchor_ = anchor;
+    dmtp_t1_ = t1;
+    dmtp_t1_prob_ = t1_prob;
+    dmtp_round_ = true;
+    const bool ok = draft_launch(taps, n_new, pos0, anchor, err);
+    if (!ok) dmtp_round_ = false;
+    return ok;
 }
 
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;
     if (n_new < 1) { err = "dflash2: draft rows out of range"; return false; }
+    const bool is_dmtp = dmtp_round_;
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     const bool wide = n_new > kRows;
@@ -1437,7 +1500,8 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[18] = epoch_;
     h_meta_[17] = (int32_t) s;
     h_meta_[24] = anchor;
-    for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+    h_meta_[25] = is_dmtp ? dmtp_t1_ : mask_token_;
+    for (int i = 2; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wide) log_stage(pos0, n_new);
@@ -1465,16 +1529,27 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
 bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err) {
     if (!launched_) { err = "dflash2: draft_finish without draft_launch"; return false; }
     launched_ = false;
+    const bool is_dmtp = dmtp_round_;
     const OnDevice on_device(device_);
     const int n_new = launch_n_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     log_flush();
-    for (int i = 0; i < kDrafts; ++i) {
-        const bool made = i < ndraft_;
-        drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
-        if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
+    if (is_dmtp) {
+        drafts[0] = dmtp_t1_;
+        if (probs) probs[0] = dmtp_t1_prob_;
+        for (int i = 1; i < kDrafts; ++i) {
+            const bool made = i < ndraft_;
+            drafts[i] = made ? ((volatile int32_t*) h_out_)[i - 1] : 0;
+            if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i - 1] : 0.0f;
+        }
+    } else {
+        for (int i = 0; i < kDrafts; ++i) {
+            const bool made = i < ndraft_;
+            drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
+            if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
+        }
     }
     if (timing_) {
         float ms = 0;
