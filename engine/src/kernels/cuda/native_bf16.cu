@@ -1251,12 +1251,12 @@ static bool bf16_gfx12_wave32_try(const float* x, int64_t ldx, const uint16_t* w
 #endif
 
 // sasasin-rdna4: bf16_gemv_fp32_mmvf_multi of w (n_out rows) plus one more block for row 0 of w_aux into y_aux[k * ldy_aux],
-// where both calls would take bf16_f32_mmvf_multi_kernel<N, n_tok, true> (no STRATA_MMVF_ROWS, 2..6 tokens): each output is
+// where both calls would take bf16_f32_mmvf_multi_kernel<N, n_tok, true> (no STRATA_MMVF_ROWS, 2..8 tokens): each output is
 // computed by the same code as in its own launch, so bitwise the two launches.  false: nothing launched.
 bool bf16_gemv_fp32_mmvf_multi_aux1(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in,
                                     int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux, int64_t ldy_aux, void* stream) {
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
-    if (rows || n_tok < 2 || n_tok > 6 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || n_out <= 0 || x == nullptr ||
+    if (rows || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || n_out <= 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
         n_in > std::numeric_limits<int>::max() || n_out >= std::numeric_limits<int>::max())
         return false;
@@ -1271,7 +1271,9 @@ bool bf16_gemv_fp32_mmvf_multi_aux1(const float* x, int64_t ldx, const uint16_t*
         case 3: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 3>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
         case 4: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 4>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
         case 5: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 5>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
-        default: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 6>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
+        case 6: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 6>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
+        case 7: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 7>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
+        default: launch_pdl(bf16_f32_mmvf_multi_aux_kernel<N, 8>, dim3((unsigned) no + 1), dim3(N), 0, st, x, ldx, w, y, ldy, ni, n_tok, mmvf_fast(), no, w_aux, y_aux, ldy_aux); break; \
     } break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_A(32); STRATA_MMVF_A(64); STRATA_MMVF_A(96); STRATA_MMVF_A(128);

@@ -273,7 +273,8 @@ __global__ void route_plan_publish(const float* __restrict__ logits, int32_t* __
                                    float* __restrict__ weights_all, int n_tok,
                                    const int32_t* __restrict__ res, int n_expert, const uint8_t* cache_base,
                                    const unsigned long long* slot_off, long long blob, int32_t* __restrict__ pl, long long capx,
-                                   const float* __restrict__ x, int nx, float* x_out, int32_t* ids_out, uint32_t* seq, int v4) {
+                                   const float* __restrict__ x, int nx, float* x_out, int32_t* ids_out, uint32_t* seq, int v4,
+                                   const int32_t* adapt_want, const int32_t* adapt_land) {
     const int tk = (int) threadIdx.y;
     if (tk < n_tok) {   // --- route_multi
         const float* logits_t = logits + (size_t) tk * 512;
@@ -327,6 +328,22 @@ __global__ void route_plan_publish(const float* __restrict__ logits, int32_t* __
     }
     __syncthreads();
     const int tid = (int) threadIdx.y * 32 + (int) threadIdx.x;
+    if constexpr (PLAN) {
+        if (tid == 0 && adapt_want != nullptr && adapt_land != nullptr) {
+            const int32_t want = *adapt_want;
+            if (want >= 0) {
+#if defined(__HIPCC__)
+                while (__hip_atomic_load(const_cast<int32_t*>(adapt_land), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+#else
+                const volatile int32_t* vland = adapt_land;
+                while (*vland < want) {}
+                __threadfence_system();
+#endif
+            }
+        }
+    }
     const int n = n_tok * 10, k = 10;
     if constexpr (PLAN) {   // --- resident_hits_plan_kernel<256>
         constexpr int NT = 256, NW = NT / 32;
@@ -474,7 +491,8 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
 void native_router_top10_multi_publish(const float* logits, int32_t* ids, float* weights, int n_tok, const int32_t* res_layer,
                                        int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                                        int32_t* plan, long long capx, const float* x, int64_t nx, float* x_out, int32_t* ids_out,
-                                       uint32_t* d_seq, void* stream) {
+                                       uint32_t* d_seq, void* stream,
+                                       const int32_t* adapt_want, const int32_t* adapt_land) {
     if (!stream || n_tok < 1 || n_tok > 8 || nx > INT32_MAX || !valid(logits, (size_t) n_tok * 512 * 4) ||
         !valid(ids, (size_t) n_tok * 10 * 4) || !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (fused publish) needs 1..8 tokens, a stream and aligned buffers");
@@ -482,10 +500,10 @@ void native_router_top10_multi_publish(const float* logits, int32_t* ids, float*
     static const int v4 = [] { const char* v = std::getenv("STRATA_SASASIN_ROUTE_V4"); return v != nullptr && v[0] == '1' ? 1 : 0; }();
     if (plan != nullptr)
         route_plan_publish<true><<<1, dim3(32, 8), 0, s>>>(logits, ids, weights, n_tok, res_layer, n_expert, cache_base, slot_off, blob,
-                                                           plan, capx, x, (int) nx, x_out, ids_out, d_seq, v4);
+                                                           plan, capx, x, (int) nx, x_out, ids_out, d_seq, v4, adapt_want, adapt_land);
     else
         route_plan_publish<false><<<1, dim3(32, 8), 0, s>>>(logits, ids, weights, n_tok, res_layer, n_expert, cache_base, slot_off, blob,
-                                                            plan, capx, x, (int) nx, x_out, ids_out, d_seq, v4);
+                                                            plan, capx, x, (int) nx, x_out, ids_out, d_seq, v4, nullptr, nullptr);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
