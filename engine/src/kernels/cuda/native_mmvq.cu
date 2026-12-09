@@ -58,10 +58,16 @@
 #include <cstdio>
 #include <vector>
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_unsloth_wmma.hpp"
+#endif
+
 namespace strata::kernels {
 
 bool rdna_q6k_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q6k_mmvq2_direct(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
+                           const void* w2, float* y2, int n_out2);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
@@ -2904,6 +2910,126 @@ static void q8p_gfx12_launch(const Q8Packed& w, const Q81Block* x, float* y, cud
         q8p_gfx12_mmvq_kernel<NCOLS, 8><<<grid, 128, 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out);
     }
 }
+static bool gfx12_wmma_q6k_on() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_GFX12_WMMA_Q6K");
+        return (e != nullptr && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+    }();
+    return v == 1;
+}
+
+static int gfx12_wmma_q6k_min_t() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_GFX12_WMMA_Q6K_MIN");
+        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 2;
+    }();
+    return v;
+}
+
+static bool gfx12_wmma_q80_on() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_GFX12_WMMA_Q80");
+        return (e != nullptr && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+    }();
+    return v == 1;
+}
+
+// sasasin-rdna4: Wave32 INT8 WMMA verify GEMM directly on SoA Q8_0 (w.qs + w.d) for wide windows (T = 9..16).
+// Single weight pass over all 16 columns instead of two 8-col passes (+11-19% on large matrices at T=12..16).
+__global__ void __launch_bounds__(128) q8p_gfx12_wmma_kernel(
+    const int8_t* __restrict__ qs, const half* __restrict__ dpl,
+    const Q81Block* __restrict__ X, float* __restrict__ Y,
+    int n_in, int n_out, int ncols) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using Traits = strata::kernels::hip_unsloth::WmmaWave32<int8_t>;
+    using frag_t = typename Traits::frag_t;
+    using i32x8_t = strata::kernels::hip_unsloth::i32x8_t;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * 16;
+    const int row = row0 + l16;
+    const bool row_ok = (row < n_out);
+    const int nb = n_in >> 5;
+
+    __shared__ int s_x[2][16][64] __attribute__((aligned(16)));
+    __shared__ float s_xd[2][16][8];
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const i32x8_t zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int rbase = hi * 8;
+    const int base = hi * 2;
+    const half* wd_row = row_ok ? (dpl + static_cast<size_t>(row) * nb) : nullptr;
+    const int8_t* wq_row = row_ok ? (qs + static_cast<size_t>(row) * n_in) : nullptr;
+
+    int step = 0;
+    for (int blk0 = 0; blk0 < nb; blk0 += 8, ++step) {
+        const int buf = step & 1;
+        const int blks = (nb - blk0 < 8) ? (nb - blk0) : 8;
+        const int tot_words = ncols * blks * 8;
+        const int tot_d = ncols * blks;
+        for (int i = tid; i < tot_words; i += 128) {
+            const int c = i / (blks * 8);
+            const int rem = i - c * (blks * 8);
+            const int bi = rem >> 3;
+            const int wi = rem & 7;
+            const Q81Block* xb = X + static_cast<size_t>(c) * nb + blk0 + bi;
+            s_x[buf][c][bi * 8 + wi] = reinterpret_cast<const int*>(xb->qs)[wi];
+        }
+        for (int i = tid; i < tot_d; i += 128) {
+            const int c = i / blks;
+            const int bi = i - c * blks;
+            const Q81Block* xb = X + static_cast<size_t>(c) * nb + blk0 + bi;
+            s_xd[buf][c][bi] = __low2float(xb->ds);
+        }
+        strata::kernels::hip_unsloth::hip_lds_barrier();
+
+        for (int bi = 0; bi < blks; ++bi) {
+            const int kb = blk0 + bi;
+            frag_t a0 = {0, 0}, a1 = {0, 0};
+            float wd = 0.0f;
+            if (row_ok) {
+                const int2* wp2 = reinterpret_cast<const int2*>(wq_row + static_cast<size_t>(kb) * 32);
+                const int2 v0 = wp2[hi];
+                const int2 v1 = wp2[2 + hi];
+                a0 = {v0.x, v0.y};
+                a1 = {v1.x, v1.y};
+                wd = __half2float(wd_row[kb]);
+            }
+            frag_t b0 = {0, 0}, b1 = {0, 0};
+            float xd = 0.0f;
+            if (l16 < ncols) {
+                const int* px = &s_x[buf][l16][bi * 8];
+                b0 = {px[base], px[base + 1]};
+                b1 = {px[4 + base], px[4 + base + 1]};
+                xd = s_xd[buf][l16][bi];
+            }
+            i32x8_t ci = Traits::mma(a0, b0, zero8);
+            ci = Traits::mma(a1, b1, ci);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float d_row = __shfl(wd, rbase + i, 32);
+                acc[i] = fmaf(d_row * xd, static_cast<float>(ci[i]), acc[i]);
+            }
+        }
+    }
+
+    if (l16 < ncols) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int out_row = row0 + rbase + i;
+            if (out_row < n_out) {
+                Y[static_cast<size_t>(l16) * n_out + out_row] = acc[i];
+            }
+        }
+    }
+#else
+    (void) qs; (void) dpl; (void) X; (void) Y; (void) n_in; (void) n_out; (void) ncols;
+#endif
+}
 #endif
 
 bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -2918,6 +3044,12 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
             validate_stream(stream);
             const auto* x = static_cast<const Q81Block*>(x_q8_1);
             const auto s = static_cast<cudaStream_t>(stream);
+            if (gfx12_wmma_q80_on() && ncols >= 9 && ncols <= 16 && n_out >= 4096) {
+                const unsigned grid = (unsigned) ((n_out + 63) / 64);
+                q8p_gfx12_wmma_kernel<<<grid, 128, 0, s>>>(found->second.qs, found->second.d, x, y, n_in, n_out, ncols);
+                launch_check();
+                return true;
+            }
             for (int c0 = 0; c0 < ncols; c0 += 8) {
                 const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
                 const Q81Block* xc = x + (size_t) c0 * (size_t) (n_in >> 5);
@@ -3313,6 +3445,33 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
     native_q8_0_packed_register(weights, weights, n_in, n_out);
     q8_sm60_owned()[weights] = nullptr;
     return true;   // the caller says what it packed
+#endif
+}
+
+bool native_q8_0_gfx12_pack_in_place(void* weights, int n_in, int n_out) {
+#if !defined(__HIPCC__)
+    (void) weights; (void) n_in; (void) n_out;
+    return false;
+#else
+    if (!q8_gfx12_soa_on() || !weights || !native_q8_0_inplace_eligible(n_in, n_out)) return false;
+    if (reinterpret_cast<std::uintptr_t>(weights) % 16 != 0) return false;
+    if (q8_packed_registry().count(weights)) return true;
+    const std::size_t bytes = std::size_t(n_in / 32) * std::size_t(n_out) * 34;
+    std::vector<uint8_t> blocks(bytes), planes(bytes);
+    if (cudaMemcpy(blocks.data(), weights, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    native_q8_0_pack_host(blocks.data(), planes.data(), n_in, n_out);
+    if (cudaMemcpy(weights, planes.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError();
+        (void) cudaMemcpy(weights, blocks.data(), bytes, cudaMemcpyHostToDevice);
+        cudaGetLastError();
+        return false;
+    }
+    native_q8_0_packed_register(weights, weights, n_in, n_out);
+    q8_sm60_owned()[weights] = nullptr;
+    return true;
 #endif
 }
 
@@ -3783,6 +3942,20 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (gfx12_wmma_q6k_on() && ncols >= gfx12_wmma_q6k_min_t() && ncols <= 16) {
+        if ((n_out >= 4096 || ncols >= 9) &&
+            strata::kernels::hip_unsloth::hip_unsloth_wmma_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+            launch_check();
+            return;
+        }
+        if (n_out < 4096 && ncols <= 8 &&
+            rdna_q6k_mmvq2_direct(weights, x_q8_1, y, n_in, n_out, ncols, stream, nullptr, nullptr, 0)) {
+            launch_check();
+            return;
+        }
+    }
+#endif
     if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q6KTraits)
     if (ncols > 1) {
@@ -3856,6 +4029,21 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (ggml_type == 14 && gfx12_wmma_q6k_on() && ncols >= gfx12_wmma_q6k_min_t() && ncols <= 16 &&
+        n_out > 0 && n_in > 0 && (n_in % 256) == 0 && w1 && w2 && x_q8_1 && y1 && y2 && stream) {
+        if ((n_out >= 4096 || ncols >= 9) && (n_out % 64) == 0 &&
+            strata::kernels::hip_unsloth::hip_unsloth_wmma_q6k_mmvq2(w1, x_q8_1, y1, n_in, n_out, ncols, stream, w2, y2, n_out)) {
+            launch_check();
+            return true;
+        }
+        if ((n_out % 8) == 0 && ncols <= 8 &&
+            rdna_q6k_mmvq2_direct(w1, x_q8_1, y1, n_in, n_out, ncols, stream, w2, y2, n_out)) {
+            launch_check();
+            return true;
+        }
+    }
+#endif
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||

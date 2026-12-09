@@ -88,7 +88,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     t.push_back({"STRATA_HC_COMBFUSE", "2"});
     t.push_back({"STRATA_PF_SKIPQ", "1"});
     // sasasin decode (2026-12-01, tools/sasasin/README.md): the same outputs bit for bit (parity.sh), faster windows
-    for (const char* k : {"STRATA_SASASIN_ROUTE_V4", "STRATA_GR_Q32_TSUM", "STRATA_SASASIN_SHFUSE", "STRATA_SASASIN_PAIR2",
+    t.push_back({"STRATA_SASASIN_ROUTE_V4", "2"});
+    for (const char* k : {"STRATA_GR_Q32_TSUM", "STRATA_SASASIN_SHFUSE", "STRATA_SASASIN_PAIR2",
                           "STRATA_SASASIN_SHQ", "STRATA_SASASIN_GU_GRID"})
         t.push_back({k, "1"});
     // sasasin prefill (2026-12-04, tools/sasasin/README.md): the streamed experts' copies through ROCr on SDMA engine 1 (prefill.cpp
@@ -121,6 +122,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     // sasasin-rdna4 (2026-12-10, Priority C): bit-exact coalesced 16-byte Q6_K/Q4_K/Q5_K/IQ4_XS dequantization
     // (cuts Q6_K dense weight dequant from 34.5 ms -> ~6 ms on R9700 18K prefill, zero KL change).
     t.push_back({"STRATA_DEQUANT_WIDE", "1"});
+    // sasasin-rdna4 (2026-12-10, Phase 3): bit-exact AVX2 single-token CPU miss kernel (IQ2_XS/IQ2_XXS/IQ3_XXS/IQ3_S).
+    t.push_back({"STRATA_CPU_IQ_ALL_EXACT1", "1"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {
@@ -151,7 +154,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(
     for (const char* k : {"STRATA_HC_UPMIX", "STRATA_HC_INJFUSE", "STRATA_PF_I8_GFX12",
                           "STRATA_GFX12_CHUNK_20K", "STRATA_VERIFY_DEVICE_HITS",
                           "STRATA_PF_HC_REGION", "STRATA_EMB_REUSE_ACCOUNT", "STRATA_PF_OWN_REGION",
-                          "STRATA_HC_Q8_SOA_V2", "STRATA_PF_I8_XCACHE"})
+                          "STRATA_HC_Q8_SOA_V2", "STRATA_PF_I8_XCACHE",
+                          "STRATA_GFX12_WMMA_Q6K", "STRATA_GFX12_WMMA_Q80"})
         t.push_back({k, "1"});
     t.push_back({"STRATA_PF_F16", "2"});
     t.push_back({"STRATA_PF_DM16", "2"});

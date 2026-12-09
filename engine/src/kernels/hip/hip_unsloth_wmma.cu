@@ -40,6 +40,19 @@ bool hip_device_is_wmma(int dev) {
     return c == 1;
 }
 
+bool hip_device_is_gfx12(int dev) {
+    static std::atomic<int> cache[64];  // 0 unknown, 1 yes, 2 no
+    if (dev < 0 || dev >= 64) return false;
+    int c = cache[dev].load(std::memory_order_acquire);
+    if (c == 0) {
+        hipDeviceProp_t prop{};
+        const bool ok = (hipGetDeviceProperties(&prop, dev) == hipSuccess) && gcn_is_gfx12_wmma(prop.gcnArchName);
+        c = ok ? 1 : 2;
+        cache[dev].store(c, std::memory_order_release);
+    }
+    return c == 1;
+}
+
 // ===========================================================================
 // 1. Dense FP16 / BF16 Wave32 WMMA GEMM (supports BOTH gfx11* and gfx12*)
 //    Y[t, n] = beta * Y[t, n] + sum_k X[t, k] * W[n, k]
@@ -451,7 +464,90 @@ bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int6
 __global__ void __launch_bounds__(128) hip_wmma_q80_mmvq_kernel(
     const block_q8_0* __restrict__ W, const block_q8_1* __restrict__ X,
     float* __restrict__ Y, int n_in, int n_out, int ncols) {
-#if STRATA_HIP_UNSLOTH_HAS_WMMA
+#if STRATA_HIP_UNSLOTH_WMMA_GFX12
+    using Traits = WmmaWave32<int8_t>;
+    using frag_t = typename Traits::frag_t;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * 16;
+    const int row = row0 + l16;
+    const bool row_ok = (row < n_out);
+    const int nb = n_in >> 5;
+
+    // Double-buffered 8-block (256-elem) staging -> 1 LDS barrier per 256 elements (16x fewer barriers).
+    __shared__ int s_x[2][16][64] __attribute__((aligned(16)));
+    __shared__ float s_xd[2][16][8];
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const i32x8_t zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int base = 2 * hi;
+    const int rbase = 8 * hi;
+
+    int step = 0;
+    for (int blk0 = 0; blk0 < nb; blk0 += 8, ++step) {
+        const int buf = step & 1;
+        const int blks = (nb - blk0 < 8) ? (nb - blk0) : 8;
+        const int tot_words = ncols * blks * 8;
+        const int tot_d = ncols * blks;
+        for (int i = tid; i < tot_words; i += 128) {
+            const int c = i / (blks * 8);
+            const int rem = i - c * (blks * 8);
+            const int bi = rem >> 3;
+            const int wi = rem & 7;
+            const block_q8_1* xb = X + static_cast<std::size_t>(c) * nb + blk0 + bi;
+            s_x[buf][c][bi * 8 + wi] = reinterpret_cast<const int*>(xb->qs)[wi];
+        }
+        for (int i = tid; i < tot_d; i += 128) {
+            const int c = i / blks;
+            const int bi = i - c * blks;
+            const block_q8_1* xb = X + static_cast<std::size_t>(c) * nb + blk0 + bi;
+            s_xd[buf][c][bi] = __low2float(xb->ds);
+        }
+        hip_lds_barrier();
+
+        for (int bi = 0; bi < blks; ++bi) {
+            frag_t a0 = {0, 0}, a1 = {0, 0};
+            float wd = 0.0f;
+            if (row_ok) {
+                const block_q8_0* wb = W + static_cast<std::size_t>(row) * nb + blk0 + bi;
+                wd = __half2float(wb->d);
+                a0[0] = hip_ld_b2(wb->qs, base + 0);
+                a0[1] = hip_ld_b2(wb->qs, base + 1);
+                a1[0] = hip_ld_b2(wb->qs, 4 + base + 0);
+                a1[1] = hip_ld_b2(wb->qs, 4 + base + 1);
+            }
+            frag_t b0 = {0, 0}, b1 = {0, 0};
+            float xd = 0.0f;
+            if (l16 < ncols) {
+                const int* px = &s_x[buf][l16][bi * 8];
+                b0 = {px[base + 0], px[base + 1]};
+                b1 = {px[4 + base + 0], px[4 + base + 1]};
+                xd = s_xd[buf][l16][bi];
+            }
+            i32x8_t ci = Traits::mma(a0, b0, zero8);
+            ci = Traits::mma(a1, b1, ci);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float wdk = __shfl(wd, rbase + k, 32);
+                acc[k] = fmaf(wdk * xd, static_cast<float>(ci[k]), acc[k]);
+            }
+        }
+    }
+
+    if (l16 < ncols) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int out_row = row0 + rbase + k;
+            if (out_row < n_out) {
+                Y[static_cast<std::size_t>(l16) * n_out + out_row] = acc[k];
+            }
+        }
+    }
+#elif STRATA_HIP_UNSLOTH_WMMA_GFX11
     using Traits = WmmaWave32<int8_t>;
     using frag_t = typename Traits::frag_t;
 
@@ -485,24 +581,6 @@ __global__ void __launch_bounds__(128) hip_wmma_q80_mmvq_kernel(
         float wd = 0.0f;
         i32x8_t ci = {0, 0, 0, 0, 0, 0, 0, 0};
 
-#if STRATA_HIP_UNSLOTH_WMMA_GFX12
-        // gfx12: lane (hi, l16) holds 8 int8 (2 int32) at k = 8*hi .. 8*hi+7 for each 16-wide WMMA
-        frag_t a0 = {0, 0}, a1 = {0, 0};
-        if (row < n_out) {
-            const block_q8_0* wb = W + static_cast<std::size_t>(row) * nb + blk;
-            wd = __half2float(wb->d);
-            const int base = 2 * hi;
-            a0[0] = hip_ld_b2(wb->qs, base + 0);
-            a0[1] = hip_ld_b2(wb->qs, base + 1);
-            a1[0] = hip_ld_b2(wb->qs, 4 + base + 0);
-            a1[1] = hip_ld_b2(wb->qs, 4 + base + 1);
-        }
-        const int xb_base = 2 * hi;
-        const frag_t b0 = {s_x[l16][xb_base + 0], s_x[l16][xb_base + 1]};
-        const frag_t b1 = {s_x[l16][4 + xb_base + 0], s_x[l16][4 + xb_base + 1]};
-        ci = Traits::mma(a0, b0, ci);
-        ci = Traits::mma(a1, b1, ci);
-#elif STRATA_HIP_UNSLOTH_WMMA_GFX11
         // gfx11: lane (hi, l16) holds all 16 int8 (4 int32), duplicated across halves
         frag_t a0 = {0, 0, 0, 0}, a1 = {0, 0, 0, 0};
         if (row < n_out) {
@@ -517,7 +595,6 @@ __global__ void __launch_bounds__(128) hip_wmma_q80_mmvq_kernel(
         const frag_t b1 = {s_x[l16][4], s_x[l16][5], s_x[l16][6], s_x[l16][7]};
         ci = Traits::mma(a0, b0, ci);
         ci = Traits::mma(a1, b1, ci);
-#endif
 
         const float xd = s_xd[l16];
 #pragma unroll
@@ -540,6 +617,190 @@ __global__ void __launch_bounds__(128) hip_wmma_q80_mmvq_kernel(
     }
 #else
     (void) W; (void) X; (void) Y; (void) n_in; (void) n_out; (void) ncols;
+#endif
+}
+
+// ===========================================================================
+// 2b. Wave32 INT8 WMMA Q6_K x Q8_1 verify GEMM (T = 1..16, gfx12 RDNA4)
+//     Reads raw GGUF block_q6_K directly (0 extra VRAM, 0 repacking).
+//     64 rows/CTA (4 waves), double-buffered LDS (1 barrier / 256 elems),
+//     zero duplicate loads of ql/qh, exact int32 sub-block scale dot products.
+// ===========================================================================
+__device__ __forceinline__ uint32_t hip_ld32_unaligned(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+__device__ __forceinline__ int hip_q6_unpack4(uint32_t l_word, int ns, uint32_t h_word, int hs) {
+    const uint32_t lo = (l_word >> ns) & 0x0f0f0f0fu;
+    const uint32_t hi = ((h_word >> hs) & 0x03030303u) << 4;
+    return static_cast<int>(((lo | hi) + 0x60606060u) ^ 0x80808080u);
+}
+
+__device__ __forceinline__ int hip_extract_s8(uint32_t pack, int byte_idx) {
+    return static_cast<int>(static_cast<int8_t>(pack >> (byte_idx * 8)));
+}
+
+__global__ void __launch_bounds__(128) hip_wmma_q6k_mmvq_kernel(
+    const block_q6_K* __restrict__ W, const block_q8_1* __restrict__ X,
+    float* __restrict__ Y, int n_in, int n_out, int ncols,
+    const block_q6_K* __restrict__ W2, float* __restrict__ Y2, int n_out2) {
+#if STRATA_HIP_UNSLOTH_WMMA_GFX12
+    using Traits = WmmaWave32<int8_t>;
+    using frag_t = typename Traits::frag_t;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+
+    const int cta_row0 = static_cast<int>(blockIdx.x) * 64;
+    int row0 = cta_row0 + wave * 16;
+    if (W2 != nullptr && cta_row0 >= n_out) {
+        row0 -= n_out;
+        W = W2;
+        Y = Y2;
+        n_out = n_out2;
+    }
+
+    const int nsb = n_in >> 8;
+    const int xs = n_in >> 5;
+    const int row = row0 + l16;
+    const bool row_ok = (row < n_out);
+
+    __shared__ int s_x[2][16][64] __attribute__((aligned(16)));
+    __shared__ float s_xd[2][16][8];
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const i32x8_t zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int off = hi * 8;
+    const int x_base0 = hi * 2;
+    const int x_base1 = 4 + hi * 2;
+    const int rbase = hi * 8;
+    const int tot_words = ncols * 64;
+    const int tot_d = ncols * 8;
+
+    const uint8_t* wrow = row_ok ? reinterpret_cast<const uint8_t*>(W + static_cast<std::size_t>(row) * nsb) : nullptr;
+
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int buf = sb & 1;
+        for (int i = tid; i < tot_words; i += 128) {
+            const int c = i >> 6;
+            const int r64 = i & 63;
+            const int blk8 = r64 >> 3;
+            const int w8 = r64 & 7;
+            const block_q8_1* xb = X + static_cast<std::size_t>(c) * xs + sb * 8 + blk8;
+            s_x[buf][c][r64] = reinterpret_cast<const int*>(xb->qs)[w8];
+        }
+        for (int i = tid; i < tot_d; i += 128) {
+            const int c = i >> 3;
+            const int blk8 = i & 7;
+            const block_q8_1* xb = X + static_cast<std::size_t>(c) * xs + sb * 8 + blk8;
+            s_xd[buf][c][blk8] = __low2float(xb->ds);
+        }
+        hip_lds_barrier();
+
+        const uint8_t* b = row_ok ? (wrow + static_cast<std::size_t>(sb) * 210) : nullptr;
+        float wd = 0.0f;
+        uint32_t sc_pack[4] = {0, 0, 0, 0};
+        if (row_ok) {
+            __half dh;
+            std::memcpy(&dh, b + 208, 2);
+            wd = __half2float(dh);
+            sc_pack[0] = hip_ld32_unaligned(b + 192);
+            sc_pack[1] = hip_ld32_unaligned(b + 196);
+            sc_pack[2] = hip_ld32_unaligned(b + 200);
+            sc_pack[3] = hip_ld32_unaligned(b + 204);
+        }
+
+        float sb_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            uint32_t ql0_s0 = 0, ql0_s1 = 0, ql1_s0 = 0, ql1_s1 = 0, qh_s0 = 0, qh_s1 = 0;
+            uint32_t ql0_h0 = 0, ql0_h1 = 0, ql1_h0 = 0, ql1_h1 = 0, qh_h0 = 0, qh_h1 = 0;
+            if (row_ok) {
+                const uint8_t* pql = b + n * 64 + off;
+                const uint8_t* pqh = b + 128 + n * 32 + off;
+                ql0_s0 = hip_ld32_unaligned(pql + 0);  ql0_s1 = hip_ld32_unaligned(pql + 4);
+                ql1_s0 = hip_ld32_unaligned(pql + 32); ql1_s1 = hip_ld32_unaligned(pql + 36);
+                qh_s0  = hip_ld32_unaligned(pqh + 0);  qh_s1  = hip_ld32_unaligned(pqh + 4);
+
+                ql0_h0 = hip_ld32_unaligned(pql + 16); ql0_h1 = hip_ld32_unaligned(pql + 20);
+                ql1_h0 = hip_ld32_unaligned(pql + 48); ql1_h1 = hip_ld32_unaligned(pql + 52);
+                qh_h0  = hip_ld32_unaligned(pqh + 16); qh_h1  = hip_ld32_unaligned(pqh + 20);
+            }
+
+            uint32_t sp_row[8];
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t my_sp = sc_pack[n * 2 + p];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sp_row[i] = static_cast<uint32_t>(__shfl(static_cast<int>(my_sp), rbase + i, 32));
+                }
+
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int qd = p * 2 + q;
+                    const int ns = p * 4;
+                    const int hs = qd * 2;
+                    const uint32_t l_s0 = (q == 0) ? ql0_s0 : ql1_s0;
+                    const uint32_t l_s1 = (q == 0) ? ql0_s1 : ql1_s1;
+                    const uint32_t l_h0 = (q == 0) ? ql0_h0 : ql1_h0;
+                    const uint32_t l_h1 = (q == 0) ? ql0_h1 : ql1_h1;
+
+                    const frag_t a0 = row_ok ? frag_t{hip_q6_unpack4(l_s0, ns, qh_s0, hs), hip_q6_unpack4(l_s1, ns, qh_s1, hs)}
+                                             : frag_t{0, 0};
+                    const frag_t a1 = row_ok ? frag_t{hip_q6_unpack4(l_h0, ns, qh_h0, hs), hip_q6_unpack4(l_h1, ns, qh_h1, hs)}
+                                             : frag_t{0, 0};
+
+                    const int blk8 = n * 4 + qd;
+                    frag_t b0 = {0, 0}, b1 = {0, 0};
+                    float xd = 0.0f;
+                    if (l16 < ncols) {
+                        const int* px = &s_x[buf][l16][blk8 * 8];
+                        b0 = {px[x_base0], px[x_base0 + 1]};
+                        b1 = {px[x_base1], px[x_base1 + 1]};
+                        xd = s_xd[buf][l16][blk8];
+                    }
+                    const i32x8_t ci0 = Traits::mma(a0, b0, zero8);
+                    const i32x8_t ci1 = Traits::mma(a1, b1, zero8);
+
+                    const int b_idx0 = q * 2 + 0;
+                    const int b_idx1 = q * 2 + 1;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int sc0 = hip_extract_s8(sp_row[i], b_idx0);
+                        const int sc1 = hip_extract_s8(sp_row[i], b_idx1);
+                        const int dot = sc0 * ci0[i] + sc1 * ci1[i];
+                        sb_acc[i] = fmaf(xd, static_cast<float>(dot), sb_acc[i]);
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float d_row = __shfl(wd, rbase + i, 32);
+            acc[i] = fmaf(d_row, sb_acc[i], acc[i]);
+        }
+    }
+
+    if (l16 < ncols) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int out_row = row0 + rbase + i;
+            if (out_row < n_out) {
+                Y[static_cast<std::size_t>(l16) * n_out + out_row] = acc[i];
+            }
+        }
+    }
+#else
+    (void) W; (void) X; (void) Y; (void) n_in; (void) n_out; (void) ncols;
+    (void) W2; (void) Y2; (void) n_out2;
 #endif
 }
 
@@ -870,6 +1131,28 @@ bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,
         static_cast<const block_q8_0*>(W_q8_0), static_cast<const block_q8_1*>(X_q8_1),
         Y, n_in, n_out, ncols);
     return hipGetLastError() == hipSuccess;
+}
+
+bool hip_unsloth_wmma_q6k_mmvq2(const void* W_q6_k, const void* X_q8_1, float* Y,
+                                int n_in, int n_out, int ncols, void* stream,
+                                const void* W2_q6_k, float* Y2, int n_out2) {
+    if (!W_q6_k || !X_q8_1 || !Y || n_in <= 0 || n_out <= 0) return false;
+    if ((n_in % 256) != 0 || ncols < 1 || ncols > 16) return false;
+    if (W2_q6_k != nullptr && (!Y2 || n_out2 <= 0 || (n_out % 64) != 0)) return false;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || !hip_device_is_gfx12(dev)) return false;
+
+    const unsigned blocks = static_cast<unsigned>((n_out + 63) / 64 + (W2_q6_k ? (n_out2 + 63) / 64 : 0));
+    hip_wmma_q6k_mmvq_kernel<<<blocks, 128, 0, static_cast<hipStream_t>(stream)>>>(
+        static_cast<const block_q6_K*>(W_q6_k), static_cast<const block_q8_1*>(X_q8_1),
+        Y, n_in, n_out, ncols,
+        static_cast<const block_q6_K*>(W2_q6_k), Y2, n_out2);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool hip_unsloth_wmma_q6k_mmvq(const void* W_q6_k, const void* X_q8_1, float* Y,
+                               int n_in, int n_out, int ncols, void* stream) {
+    return hip_unsloth_wmma_q6k_mmvq2(W_q6_k, X_q8_1, Y, n_in, n_out, ncols, stream, nullptr, nullptr, 0);
 }
 
 bool hip_unsloth_wmma_dequant_prefill(int ggml_type, const void* W_quant, const uint16_t* X_f16,
