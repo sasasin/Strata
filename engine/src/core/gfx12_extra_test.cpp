@@ -48,6 +48,8 @@ int main() {
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_PF_SKIPQ", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_PF_ROCR_COPY", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_SASASIN_FASTLOAD", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_SELECT_TERMS", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_SELECT_QT", "2"));
     CHECK(has(gfx12_exact_extra_env("gfx1200:xnack-"), "STRATA_HEAD_MIX_MULTI", "1"));
     for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "gfx1010", "", "gfx12010"}) CHECK(gfx12_exact_extra_env(other).empty());
     CHECK(gfx12_exact_extra_env(nullptr).empty());
@@ -75,7 +77,11 @@ int main() {
     CHECK(gfx12_sasasin_optin_env("gfx1201").empty());
     put("STRATA_SASASIN_OPTIN", "1");
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_F16", "2"));
-    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_SELECT_QT", "2"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_I8_GFX12", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_GFX12_CHUNK_20K", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_HC_UPMIX", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PA_FAST", "2"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_SELECT_ALT_MIN_TOKENS", "8192"));
     CHECK(gfx12_sasasin_optin_env("gfx1100").empty());
     put("STRATA_PA_FAST", "0");
     apply_arch_defaults("gfx1201", false);

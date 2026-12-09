@@ -12498,9 +12498,9 @@ int main(int argc, char** argv) {
         const uint64_t ram_reserve_mib = strata::core::prefill_ram_reserve_mib(
             std::getenv("STRATA_PREFILL_RAM_RESERVE_MIB"), o.resident_cpu_experts);
         if (avail_mib > 0 && avail_mib < pin_mib + extra_mib + ram_reserve_mib && !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
-            // sasasin (STRATA_GFX12_CHUNK_20K, default ON on gfx12; 0 disables): a step at 20480 between 32768 and 16384.
+            // sasasin (STRATA_GFX12_CHUNK_20K; enabled by STRATA_SASASIN_OPTIN=1, 0 disables): a step at 20480 between 32768 and 16384.
             // An 18K prompt is then one chunk instead of 16384 + a short one that streams every expert again.
-            static const bool step20k = [] { const char* e = std::getenv("STRATA_GFX12_CHUNK_20K"); return e == nullptr || e[0] != '0'; }();
+            static const bool step20k = [] { const char* e = std::getenv("STRATA_GFX12_CHUNK_20K"); return e != nullptr && e[0] != '0'; }();
             const int64_t next = step20k && cand > 20480 && std::strcmp(o.prefill_raise_who, "gfx12") == 0 ? (int64_t) 20480
                                                                                                           : strata::core::gfx12_chunk_step_down(cand);
             auto_ceiling = std::min<int64_t>(auto_ceiling, next);
