@@ -105,6 +105,12 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     // saving ~330 ms on 128K+18K prefill.
     t.push_back({"STRATA_SELECT_TERMS", "1"});
     t.push_back({"STRATA_SELECT_QT", "2"});
+    // sasasin-rdna4 (2026-12-09, Priority S): bit-exact PLE compact/dedup/stream + long-ctx decode QSA_ROWS + ADAPT_LAG=2.
+    t.push_back({"STRATA_PLE_DEDUP", "1"});
+    t.push_back({"STRATA_PLE_COMPACT", "1"});
+    t.push_back({"STRATA_PLE_COPY_STREAM", "1"});
+    t.push_back({"STRATA_QSA_ROWS", "1"});
+    t.push_back({"STRATA_ADAPT_LAG", "2"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {
