@@ -6137,6 +6137,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                        strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
                                                                           m.attn, tp_bytes, m.cs);
 #endif
+                    static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+#if !defined(STRATA_GPU_METAL)
+                    const int64_t pf16_blocks = std::min<int64_t>(tp_nbid + 1, m.max_blocks);
+                    const bool has_pf16 = !tp_ok && !old_sel && pf16_blocks > 0 &&
+                                          strata::kernels::qsa_pooled_to_f16(st.idx_pooled, pf16_blocks, m.attn, tp_bytes, m.cs);
+#else
+                    const bool has_pf16 = false;
+#endif
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
@@ -6145,7 +6153,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                                 strata::kernels::kStepNBid)] + 1;
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                         // STRATA_SELECT_OLD=1: the warp kernel
-                        static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                         bool tp_call = false;
 #if !defined(STRATA_GPU_METAL)
                         tp_call = tp_ok && !old_sel && active >= tp_min &&
@@ -6155,7 +6162,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                         if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                             m.cs, active)))
+                                                                             m.cs, active, has_pf16 ? (const void*) m.attn : nullptr)))
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,

@@ -115,6 +115,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     // STRATA_QFUSE=1 (GDN norm + QSA gate fused Q8_1) and STRATA_FUSE_CONVAB=1 (1D 4-row-per-block conv+ab fusion).
     t.push_back({"STRATA_QFUSE", "1"});
     t.push_back({"STRATA_FUSE_CONVAB", "1"});
+    // sasasin-rdna4 (2026-12-09, Priority B2): bit-exact async KV prefix staging on dedicated copy stream
+    // (overlaps 65-82 ms at 163K-199K / ~200 ms at 512K with 3 GDN layers -> 0 ms kv stage wait).
+    t.push_back({"STRATA_KV_PREFETCH", "1"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {
