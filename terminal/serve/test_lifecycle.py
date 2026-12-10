@@ -3,6 +3,7 @@ import json
 import io
 import os
 import subprocess
+import threading
 import time
 import unittest
 import urllib.error
@@ -200,6 +201,155 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.request("/v1/unload", {})[0], 409)
         self.assertEqual(self.engine.closes, 0)
         self.assertEqual(self.request("/v1/load", {}, {"Content-Type": "text/plain"})[0], 415)
+
+
+class ParallelEnsureLoaded(unittest.TestCase):
+    def _make_pair(self, base_env=None):
+        tok = ByteTokenizer()
+        engine = ResidentEngine(tok)
+        engine.spawn = ("strata", ["--serve"], None, None, base_env, False, None)
+
+        class FakeVision:
+            def __init__(self):
+                self.elastic = False
+                self._alive = False
+                self.restarts = 0
+                self.unloads = 0
+
+            def alive(self):
+                return self._alive
+
+            def restart(self):
+                self.restarts += 1
+                self._alive = True
+
+            def unload(self):
+                self.unloads += 1
+                self._alive = False
+
+        vision = FakeVision()
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"), vision=vision)
+        return svc, engine, vision
+
+    def test_parallel_restart_sets_gate_overlaps_and_cleans_up(self):
+        base_env = {"KEEP": "1"}
+        svc, engine, vision = self._make_pair(base_env=base_env)
+        vision_entered = threading.Event()
+        engine_entered = threading.Event()
+        seen_gate: list[str | None] = []
+
+        def v_restart():
+            vision_entered.set()
+            self.assertTrue(engine_entered.wait(timeout=3), "vision and engine did not overlap")
+            vision.restarts += 1
+            vision._alive = True
+
+        def e_restart():
+            gate = (engine.spawn[4] or {}).get("STRATA_START_GATE")
+            seen_gate.append(gate)
+            engine_entered.set()
+            self.assertTrue(vision_entered.wait(timeout=3), "engine and vision did not overlap")
+            # Wait for the gate file created when vision.restart() finishes
+            deadline = time.time() + 3.0
+            while gate and not os.path.exists(gate) and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(gate and os.path.exists(gate), "STRATA_START_GATE was not created")
+            engine.loaded = True
+            engine.starts += 1
+            engine.unloaded = False
+
+        vision.restart = v_restart
+        engine.restart = e_restart
+
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PARALLEL": "1"}):
+            with svc.fifo:
+                svc.ensure_loaded()
+
+        self.assertTrue(engine.loaded)
+        self.assertTrue(vision.alive())
+        self.assertEqual(len(seen_gate), 1)
+        self.assertIsNotNone(seen_gate[0])
+        self.assertFalse(os.path.exists(seen_gate[0]))
+        self.assertFalse(os.path.exists(os.path.dirname(seen_gate[0])))
+        self.assertIs(engine.spawn[4], base_env)
+        self.assertNotIn("STRATA_START_GATE", base_env)
+
+    def test_engine_failure_unloads_started_vision_and_cleans_gate(self):
+        base_env = {"KEEP": "1"}
+        svc, engine, vision = self._make_pair(base_env=base_env)
+        seen_gate: list[str | None] = []
+
+        def e_fail():
+            seen_gate.append((engine.spawn[4] or {}).get("STRATA_START_GATE"))
+            raise OSError("missing binary")
+
+        engine.restart = e_fail
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PARALLEL": "1"}):
+            with svc.fifo, self.assertRaisesRegex(EngineDied, "could not be started"):
+                svc.ensure_loaded()
+
+        self.assertEqual(vision.restarts, 1)
+        self.assertEqual(vision.unloads, 1)
+        self.assertFalse(vision.alive())
+        self.assertIs(engine.spawn[4], base_env)
+        self.assertFalse(os.path.exists(seen_gate[0]))
+
+    def test_vision_failure_unloads_started_engine_and_raises_engine_died(self):
+        svc, engine, vision = self._make_pair(base_env={"KEEP": "1"})
+        seen_gate: list[str | None] = []
+
+        def v_fail():
+            raise RuntimeError("mmproj corrupt")
+
+        def e_ok():
+            gate = (engine.spawn[4] or {}).get("STRATA_START_GATE")
+            seen_gate.append(gate)
+            deadline = time.time() + 3.0
+            while gate and not os.path.exists(gate) and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(gate and os.path.exists(gate), "gate must still be touched when vision fails")
+            engine.loaded = True
+            engine.starts += 1
+            engine.unloaded = False
+
+        vision.restart = v_fail
+        engine.restart = e_ok
+
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PARALLEL": "1"}):
+            with svc.fifo, self.assertRaisesRegex(EngineDied, "vision encoder failed to start: mmproj corrupt"):
+                svc.ensure_loaded()
+
+        self.assertFalse(engine.loaded)
+        self.assertTrue(engine.unloaded)
+        self.assertEqual(engine.closes, 1)
+        self.assertFalse(os.path.exists(seen_gate[0]))
+
+    def test_disable_switches_fall_back_to_serial(self):
+        for env_val, attr_val in (("0", True), ("1", False)):
+            with self.subTest(env=env_val, vision_parallel=attr_val):
+                svc, engine, vision = self._make_pair(base_env={"KEEP": "1"})
+                svc.vision_parallel = attr_val
+                order: list[str] = []
+
+                def v_restart():
+                    order.append("vision_start")
+                    vision._alive = True
+                    order.append("vision_done")
+
+                def e_restart():
+                    order.append("engine_start")
+                    self.assertNotIn("STRATA_START_GATE", engine.spawn[4] or {})
+                    engine.loaded = True
+                    engine.unloaded = False
+
+                vision.restart = v_restart
+                engine.restart = e_restart
+
+                with mock.patch.dict(os.environ, {"STRATA_VISION_PARALLEL": env_val}):
+                    with svc.fifo:
+                        svc.ensure_loaded()
+
+                self.assertEqual(order, ["vision_start", "vision_done", "engine_start"])
 
 
 if __name__ == "__main__":

@@ -4721,6 +4721,7 @@ class Service:
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
         self.vision_no_shrink = False                    # the engine said its cache never shrinks (no --vram-elastic)
         self.vision_no_shrink_said = False
+        self.vision_parallel = True                      # sasasin FASTLOAD: start the picture reader beside the engine in ensure_loaded() too
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
@@ -5374,6 +5375,15 @@ class Service:
                   f"not starting it again for now. The last thing it said: {why or 'nothing'}", flush=True)
             raise EngineDied(self._crash_loop_text(len(times), why))
 
+    def _can_parallel_vision(self) -> bool:
+        """Start the picture reader beside the engine during ensure_loaded() using STRATA_START_GATE, matching the
+        initial start path (STRATA_VISION_PARALLEL=0 restores the serial path)."""
+        return (self.vision_parallel
+                and os.environ.get("STRATA_VISION_PARALLEL", "1") != "0"
+                and isinstance(self.engine, StrataEngine)
+                and isinstance(getattr(self.engine, "spawn", None), tuple)
+                and len(self.engine.spawn) >= 5)
+
     def ensure_loaded(self):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
         the free-VRAM check.  The caller holds self.fifo."""
@@ -5439,34 +5449,104 @@ class Service:
             if hook_failed and not self.before_load_ignore_failure:
                 print(f"[strata] the before_load command failed ({hook_failed}), but {free} MiB of VRAM is free: "
                       "loading", flush=True)
-        vision_started = False
-        if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
-            print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
+        need_vision = self._vision_down()
+        need_engine = not self.loaded()
+        if need_vision and need_engine and self._can_parallel_vision():
+            if getattr(self.engine, "unloaded", False):
+                print("[strata] loading the model again (it was unloaded) ...", flush=True)
+            else:
+                code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
+                self._note_fatal_gpu_exit(code)
+                self._note_crash_loop(code)
+                print(f"[strata] the engine had stopped (exit code {code}); starting it again "
+                      "(a minute or two) ...", flush=True)
+            print("[strata] starting the vision encoder beside the engine ...", flush=True)
+            vision_gate = Path(tempfile.mkdtemp(prefix="strata-gate-")) / "vision-up"
+            vision_box: dict = {}
+
+            def _vision_restart(v=self.vision, gate=vision_gate, box=vision_box):
+                try:
+                    v.restart()
+                except BaseException as e:               # noqa: BLE001
+                    box["e"] = e
+                finally:
+                    try:
+                        gate.touch()
+                    except OSError:
+                        pass
+
+            prev_spawn = self.engine.spawn
+            base_env = prev_spawn[4]
+            gate_env = dict(os.environ if base_env is None else base_env)
+            gate_env["STRATA_START_GATE"] = str(vision_gate)
+            self.engine.spawn = (*prev_spawn[:4], gate_env, *prev_spawn[5:])
+            vision_thread = threading.Thread(target=_vision_restart, name="vision-restart", daemon=True)
+            vision_thread.start()
+            engine_err: BaseException | None = None
             try:
-                self.vision.restart()
-            except Exception as e:
-                raise EngineDied(f"the vision encoder failed to start: {e}") from e
-            vision_started = True
-        if self.loaded():
-            return
-        if getattr(self.engine, "unloaded", False):
-            print("[strata] loading the model again (it was unloaded) ...", flush=True)
+                self.engine.restart()
+            except BaseException as e:
+                engine_err = e
+            finally:
+                cur_spawn = self.engine.spawn
+                if isinstance(cur_spawn, tuple) and len(cur_spawn) >= 5:
+                    self.engine.spawn = (*cur_spawn[:4], base_env, *cur_spawn[5:])
+                vision_thread.join()
+                try:
+                    vision_gate.unlink()
+                except OSError:
+                    pass
+                try:
+                    vision_gate.parent.rmdir()
+                except OSError:
+                    pass
+            if engine_err is not None:
+                if "e" not in vision_box:
+                    self.vision.unload()
+                if isinstance(engine_err, OSError):
+                    raise EngineDied(f"the engine could not be started: {engine_err}") from engine_err
+                raise engine_err
+            if "e" in vision_box:
+                try:
+                    if hasattr(self.engine, "unload"):
+                        self.engine.unload()
+                    else:
+                        self.engine.close()
+                except Exception:                        # noqa: BLE001
+                    pass
+                ve = vision_box["e"]
+                if isinstance(ve, Exception):
+                    raise EngineDied(f"the vision encoder failed to start: {ve}") from ve
+                raise ve
         else:
-            code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
-            self._note_fatal_gpu_exit(code)
-            self._note_crash_loop(code)
-            print(f"[strata] the engine had stopped (exit code {code}); starting it again "
-                  "(a minute or two) ...", flush=True)
-        try:
-            self.engine.restart()
-        except Exception as e:
-            if vision_started:
-                self.vision.unload()
-            # the program could not be started at all (missing, not executable, or blocked by Windows - #735): the
-            # request path answers EngineDied with a 503, but takes a bare OSError for a client that went away (#2496)
-            if isinstance(e, OSError):
-                raise EngineDied(f"the engine could not be started: {e}") from e
-            raise
+            vision_started = False
+            if need_vision:                             # first, as at a start: a GPU encoder takes its VRAM before
+                print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
+                try:
+                    self.vision.restart()
+                except Exception as e:
+                    raise EngineDied(f"the vision encoder failed to start: {e}") from e
+                vision_started = True
+            if not need_engine:
+                return
+            if getattr(self.engine, "unloaded", False):
+                print("[strata] loading the model again (it was unloaded) ...", flush=True)
+            else:
+                code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
+                self._note_fatal_gpu_exit(code)
+                self._note_crash_loop(code)
+                print(f"[strata] the engine had stopped (exit code {code}); starting it again "
+                      "(a minute or two) ...", flush=True)
+            try:
+                self.engine.restart()
+            except Exception as e:
+                if vision_started:
+                    self.vision.unload()
+                # the program could not be started at all (missing, not executable, or blocked by Windows - #735): the
+                # request path answers EngineDied with a 503, but takes a bare OSError for a client that went away (#2496)
+                if isinstance(e, OSError):
+                    raise EngineDied(f"the engine could not be started: {e}") from e
+                raise
         print("[strata] the engine is running again", flush=True)
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
             images_api.restore_session(self)
@@ -10348,6 +10428,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
+        svc.vision_parallel = not layer_split_of(cfg) and len(gpu_list(cfg)) <= 1 and not groups and not split
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
                        else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
