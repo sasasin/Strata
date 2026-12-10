@@ -1065,6 +1065,13 @@ inline bool hc_injfuse() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_INJFUSE"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
+// sasasin-rdna4 (opt-in STRATA_HC_DOWN_I8=1): previous half's HC write emits per-256-col INT8 activations into m.xn16
+// (half bandwidth) + direct next-half inject, and next half's HC down runs INT8 WMMA directly from Q8_0 T32 weights
+// with fused lo/HC + SiLU -> lo16 output (eliminates hipBLASLt HC down, gr_dequant_q8_t32 for wd, gr_silu4, and inj_part).
+inline bool hc_down_i8() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_HC_DOWN_I8"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
 // sasasin (opt-in STRATA_HC_COMBFUSE=1): the FFN half's MoE combine (FP16 expert rows) inside its hc write + next norm
 // (gr_combine_write_norm_rs): bo is not written; the same bits.
 inline bool hc_combfuse() {
@@ -5536,6 +5543,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         host_setup_ms += ms_since(tsetup);
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
+        bool xn_is_i8 = false; // STRATA_HC_DOWN_I8: m.xn16 holds per-256 INT8 (xn_i8 + xn_sc) instead of BF16
         bool inj_ready = false;   // K9-C2: the previous half's write already computed this half's inj into inj_cur
         float* inj_cur = m.inj;
         float* inj_alt = m.inj_next;
@@ -5690,6 +5698,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (kva_subst) {
                 if (!kva_oracle.read(l, m.R, T, p0, D, cs)) { err = kva_oracle.err; return false; }
                 normed = false;   // the previous half's norm of R is stale once the input is replaced
+                xn_is_i8 = false;
                 inj_ready = false;
                 inj_part_ready = false;
             }
@@ -5700,12 +5709,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (stp.run_workspace_entry) {
                 strata::kernels::loop_workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
                 normed = false;
+                xn_is_i8 = false;
                 inj_ready = false;
                 inj_part_ready = false;
             }
             if (stp.run_cross_pass_mixer) {
                 strata::kernels::loop_cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
                 normed = false;
+                xn_is_i8 = false;
                 inj_ready = false;
                 inj_part_ready = false;
             }
@@ -5719,6 +5730,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // left for an approximated chunk, so it (and its expert transfers) is skipped.  R is not normed for
                     // it (the write after the attention half normed it with this layer's FFN weights).
                     normed = false;
+                    xn_is_i8 = false;
                     inj_ready = false;
                     inj_part_ready = false;
 #ifdef STRATA_WITH_LOOP
@@ -5736,20 +5748,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
-                // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
-                core::WeightRef wd_q8, wu_q8;
-                if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
-                    wd_q8 = *wd; wu_q8 = *wu;
-                    wd_q8.data = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
-                    wu_q8.data = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);
-                    if (!wd_q8.data || !wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
-                    wd = &wd_q8; wu = &wu_q8;
-                }
-                pt.mark(kPfHc, cs);
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
+                const bool use_hcd_i8 = normed && xn_is_i8 && !gr_unfused() && !m.xn16_lo && ldx == D && !xf16 &&
+                                        wd->q8_scale == nullptr &&
+                                        (wd->hc_q8 != nullptr || (wd->kind == core::WeightKind::Bf16InF32 && wd->data != nullptr));
+                // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
+                core::WeightRef wd_q8, wu_q8;
+                if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
+                    if (!use_hcd_i8) {
+                        wd_q8 = *wd;
+                        wd_q8.data = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
+                        if (!wd_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
+                        wd = &wd_q8;
+                    }
+                    wu_q8 = *wu;
+                    wu_q8.data = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);
+                    if (!wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
+                    wu = &wu_q8;
+                }
+                pt.mark(kPfHc, cs);
                 if (gr_unfused()) {
                     gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
                     inj_ready = false;
@@ -5760,10 +5780,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     inj_part_ready = false;
                 }
                 normed = false;
+                xn_is_i8 = false;
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
                 bool hdown = false;
-                if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
+                if (use_hcd_i8) {
+                    const int8_t* xn_i8 = reinterpret_cast<const int8_t*>(m.xn16);
+                    const float* xn_sc = reinterpret_cast<const float*>(
+                        reinterpret_cast<const uint8_t*>(m.xn16) + (((size_t) T * D + 255u) & ~(size_t) 255u));
+                    const uint8_t* wd_q8_ptr = reinterpret_cast<const uint8_t*>(wd->hc_q8);
+                    const uint16_t* wd_bf16_ptr = wd_q8_ptr ? nullptr : reinterpret_cast<const uint16_t*>(wd->data);
+                    if (!m.gemm.try_hc_down_i8_silu(xn_i8, xn_sc, wd_q8_ptr, wd_bf16_ptr, m.lo16, T, LR, D, m.f16_io, m.cs)) {
+                        err = "prefill: STRATA_HC_DOWN_I8 could not run the hyper-connection down projection";
+                        return false;
+                    }
+                    hdown = true;
+                } else if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
                     hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                             m.gemm.bf16_hcd_exact(m.xn16, ldx, (const uint16_t*) wd->data, m.lo, T, LR, D);
                 } else if (wd->q8_scale == nullptr && ldx != D) {
@@ -5777,7 +5809,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     hcd = true;
                 }
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
-                gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
+                if (!use_hcd_i8) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
                 // On half == 0 (GDN / QSA) without a looped adapter or DFlash2 hidden-state tap on this layer, every
                 // consumer reads m.mixed_h or m.mixed_bf; skipping the dead FP32 m.mixed write is 100% bit-exact.
@@ -5883,10 +5915,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              m.mixed_bf_lo);
                 }
 
-                if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
-                    core::NativeDense::hc_bf16_release(m.cs, 0, 0);
-                    core::NativeDense::hc_bf16_release(m.cs, 1, 0);
-                }
+                if (wd_q8.data) core::NativeDense::hc_bf16_release(m.cs, 0, 0);
+                if (wu_q8.data) core::NativeDense::hc_bf16_release(m.cs, 1, 0);
 #if defined(STRATA_HAVE_DFLASH2)
 #ifdef STRATA_WITH_LOOP
                 if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0 &&
@@ -6440,7 +6470,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wsd = need(v, "ffn_down_shexp.weight", err);
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                     pt.mark(kPfRouter, cs);
-                    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    {
+                        static const bool i8_router = [] { const char* e = std::getenv("STRATA_PF_I8_ROUTER"); return e != nullptr && e[0] == '1'; }();
+                        if (!i8_router) m.gemm.set_i8_skip(true);
+                        const bool ok_r = bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo);
+                        if (!i8_router) m.gemm.set_i8_skip(false);
+                        if (!ok_r) return false;
+                    }
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
 #endif
@@ -8838,13 +8874,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 } else if (wnn) {
                     // STRATA_HC_INJFUSE: the next half's inject weights (BF16, HC rows of D) for the partial sums
                     const core::WeightRef* wni = nullptr;
+                    const core::WeightRef* wdn = nullptr;
                     if (hc_injfuse()) {
                         const core::LayerView vn(*m.wt, nl);
                         wni = vn.get(half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight");
                         if (wni && !(wni->kind == core::WeightKind::Bf16InF32 && wni->data && wni->ne0 == D && wni->ne1 == HC)) wni = nullptr;
+                        if (hc_down_i8()) {
+                            wdn = vn.get(half == 0 ? "hc_ffn_down.weight" : "hc_attn_down.weight");
+                        }
                     }
                     const uint16_t* wiv = wni ? (const uint16_t*) wni->data : nullptr;
                     bool wrote = false;
+                    bool wrote_i8 = false;
+                    const bool want_xn_i8 = hc_down_i8() && T >= 512 && ldx == D && !m.xn16_lo && !xf16 &&
+                                            (D & 255) == 0 && (LR & 7) == 0 && m.gemm.has_gfx12_i8() &&
+                                            wni != nullptr && inj_alt != nullptr && wdn != nullptr &&
+                                            wdn->q8_scale == nullptr &&
+                                            (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr));
+                    int8_t* xn_i8_ptr = want_xn_i8 ? reinterpret_cast<int8_t*>(m.xn16) : nullptr;
+                    float* xn_sc_ptr = want_xn_i8 ? reinterpret_cast<float*>(
+                        reinterpret_cast<uint8_t*>(m.xn16) + (((size_t) T * D + 255u) & ~(size_t) 255u)) : nullptr;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     if (half == 1 && moe_combine_deferred) {
                         if (win) {
@@ -8870,6 +8919,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (wrote) { std::swap(inj_cur, inj_alt); inj_ready = true; }
                     }
 #endif
+                    if (!wrote && want_xn_i8) {
+                        if (comb_deferred) {
+                            if (gr_combine_write_norm_rs_i8(m.R, reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w,
+                                                            m.shared, m.sg, inj_cur, HC, (const float*) wnn->data, EPS,
+                                                            m.grs, xn_i8_ptr, xn_sc_ptr, T, m.cs, wiv, inj_alt)) {
+                                comb_deferred = false;
+                                std::swap(inj_cur, inj_alt);
+                                inj_ready = true;
+                                wrote = true;
+                                wrote_i8 = true;
+                            }
+                        } else if (!comb_deferred_f32) {
+                            if (gr_write_norm_rs_i8(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS,
+                                                    m.grs, xn_i8_ptr, xn_sc_ptr, T, m.cs, wiv, inj_alt)) {
+                                std::swap(inj_cur, inj_alt);
+                                inj_ready = true;
+                                wrote = true;
+                                wrote_i8 = true;
+                            }
+                        }
+                    }
                     if (!wrote) {
                         if (comb_deferred) {
                             comb_deferred = false;
@@ -8929,9 +8999,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         wni = nullptr;
                     }
                     normed = true;
+                    xn_is_i8 = wrote_i8;
                     inj_part_ready = wni != nullptr;
                 } else {
                     gr_write(m.R, m.bo, inj_cur, HC, T, m.cs);
+                    xn_is_i8 = false;
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);

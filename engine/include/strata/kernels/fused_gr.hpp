@@ -65,6 +65,7 @@ void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks
 /// RDNA4 (gfx12) in-place T32-SoA Q8_0 repack for hyper-connection down/up projections (STRATA_HC_Q8_SOA, default ON on gfx12;
 /// 0 disables). Same byte count as GGUF Q8_0 (0 extra VRAM); coalesced 512 B dwordx4 loads + sdot4 in decode, transparent dequant in prefill.
 bool fused_gr_hc_soa_enabled();
+bool fused_gr_hc_soa_has(const void* q8_dev);
 bool fused_gr_hc_soa_repack_inplace(void* q8_dev, int64_t K, int64_t M, void* stream);
 void fused_gr_hc_soa_unregister(const void* q8_dev);
 

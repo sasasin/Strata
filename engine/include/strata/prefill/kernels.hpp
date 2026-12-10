@@ -43,6 +43,17 @@ bool gr_combine_write_norm_rs_f32(float* R, const float* Dm, const int32_t* slot
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                                   float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx,
                                   bool f16img, const uint16_t* w_inj, float* inj_part);
+/// sasasin-rdna4 (STRATA_HC_DOWN_I8=1): 1-block-per-token fused HC write + register RMSNorm + direct per-256-col INT8
+/// output (half bandwidth vs xn16) + direct next-half inject dot product (no inj_part / gr_inj_reduce).
+bool gr_write_norm_rs_i8(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
+                         float* rs, int8_t* xn_i8, float* xn_sc, int64_t T, void* stream, const uint16_t* w_inj,
+                         float* inj_next_out);
+/// sasasin-rdna4 (STRATA_HC_DOWN_I8=1): fused MoE combine (Q16/FP16) + HC write + register RMSNorm (drops 40 KB xs LDS)
+/// + direct per-256-col INT8 output + direct next-half inject dot product into inj_next_out.
+bool gr_combine_write_norm_rs_i8(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                                 const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
+                                 float* rs, int8_t* xn_i8, float* xn_sc, int64_t T, void* stream, const uint16_t* w_inj,
+                                 float* inj_next_out);
 void gr_inj_reduce(const float* part, float* inj, int64_t T, void* stream);
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE, desktop sm_120 default on / =0 opt-out): returns whether the 1-block-per-token
 /// fused write / MoE-combine+write path is enabled on the current CUDA device.

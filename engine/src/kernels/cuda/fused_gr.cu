@@ -7423,6 +7423,16 @@ bool fused_gr_hc_soa_enabled() {
 #endif
 }
 
+bool fused_gr_hc_soa_has(const void* q8_dev) {
+#if defined(__HIPCC__)
+    HcSoaShape sh{};
+    return hc_soa_lookup(q8_dev, &sh);
+#else
+    (void) q8_dev;
+    return false;
+#endif
+}
+
 bool fused_gr_hc_soa_repack_inplace(void* q8_dev, int64_t K, int64_t M, void* stream) {
 #if defined(__HIPCC__)
     if (!q8_dev || K <= 0 || M <= 0 || (K % 64) != 0 || (M % 32) != 0) return false;
