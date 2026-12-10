@@ -748,7 +748,7 @@ __global__ void __launch_bounds__(256, 2) gemm_i8_blk128_wmma_g12_db(
 
 // sasasin-rdna4: double-buffered 128x128x64 gfx12 INT8 WMMA GEMM (up to 293 TOPS on R9700).
 // Fuses per-row W scale x per-token X scale directly into FP32 output Y (zero extra pass, zero autotune).
-template <bool HAS_BETA>
+template <bool HAS_BETA, bool OUT_F16 = false>
 __global__ void __launch_bounds__(256, 3) gemm_i8_wmma_g12_db(
     const int8_t* __restrict__ A, const int8_t* __restrict__ B,
     const float* __restrict__ sA, const float* __restrict__ sB,
@@ -857,24 +857,41 @@ __global__ void __launch_bounds__(256, 3) gemm_i8_wmma_g12_db(
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
                 const int rbase = m0 + 32 * wm + 16 * mt + 8 * hi;
-                float* yp = Y + (size_t) t_idx * ldy + rbase;
-                if (rbase + 8 <= N && ((reinterpret_cast<uintptr_t>(yp) & 15u) == 0)) {
-                    float v[8];
+                if constexpr (OUT_F16) {
+                    _Float16* yh = reinterpret_cast<_Float16*>(Y) + (size_t) t_idx * ldy + rbase;
+                    if (rbase + 8 <= N && ((reinterpret_cast<uintptr_t>(yh) & 15u) == 0)) {
+                        typedef _Float16 h8_t __attribute__((ext_vector_type(8)));
+                        h8_t hv;
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) v[i] = (float) acc[mt][nt][i] * (sa_v[mt][i] * sb_t);
-                    float4* y4 = reinterpret_cast<float4*>(yp);
-                    if constexpr (HAS_BETA) {
-                        const float4 c0 = y4[0], c1 = y4[1];
-                        y4[0] = make_float4(fmaf(beta, c0.x, v[0]), fmaf(beta, c0.y, v[1]), fmaf(beta, c0.z, v[2]), fmaf(beta, c0.w, v[3]));
-                        y4[1] = make_float4(fmaf(beta, c1.x, v[4]), fmaf(beta, c1.y, v[5]), fmaf(beta, c1.z, v[6]), fmaf(beta, c1.w, v[7]));
+                        for (int i = 0; i < 8; ++i)
+                            hv[i] = (_Float16) fminf(fmaxf((float) acc[mt][nt][i] * (sa_v[mt][i] * sb_t), -65504.0f), 65504.0f);
+                        *reinterpret_cast<uint4*>(yh) = __builtin_bit_cast(uint4, hv);
                     } else {
-                        y4[0] = make_float4(v[0], v[1], v[2], v[3]);
-                        y4[1] = make_float4(v[4], v[5], v[6], v[7]);
+                        for (int i = 0; i < 8 && rbase + i < N; ++i) {
+                            const float val = (float) acc[mt][nt][i] * (sa_v[mt][i] * sb_t);
+                            yh[i] = (_Float16) fminf(fmaxf(val, -65504.0f), 65504.0f);
+                        }
                     }
                 } else {
-                    for (int i = 0; i < 8 && rbase + i < N; ++i) {
-                        const float val = (float) acc[mt][nt][i] * (sa_v[mt][i] * sb_t);
-                        yp[i] = HAS_BETA ? fmaf(beta, yp[i], val) : val;
+                    float* yp = Y + (size_t) t_idx * ldy + rbase;
+                    if (rbase + 8 <= N && ((reinterpret_cast<uintptr_t>(yp) & 15u) == 0)) {
+                        float v[8];
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) v[i] = (float) acc[mt][nt][i] * (sa_v[mt][i] * sb_t);
+                        float4* y4 = reinterpret_cast<float4*>(yp);
+                        if constexpr (HAS_BETA) {
+                            const float4 c0 = y4[0], c1 = y4[1];
+                            y4[0] = make_float4(fmaf(beta, c0.x, v[0]), fmaf(beta, c0.y, v[1]), fmaf(beta, c0.z, v[2]), fmaf(beta, c0.w, v[3]));
+                            y4[1] = make_float4(fmaf(beta, c1.x, v[4]), fmaf(beta, c1.y, v[5]), fmaf(beta, c1.z, v[6]), fmaf(beta, c1.w, v[7]));
+                        } else {
+                            y4[0] = make_float4(v[0], v[1], v[2], v[3]);
+                            y4[1] = make_float4(v[4], v[5], v[6], v[7]);
+                        }
+                    } else {
+                        for (int i = 0; i < 8 && rbase + i < N; ++i) {
+                            const float val = (float) acc[mt][nt][i] * (sa_v[mt][i] * sb_t);
+                            yp[i] = HAS_BETA ? fmaf(beta, yp[i], val) : val;
+                        }
                     }
                 }
             }
@@ -933,8 +950,9 @@ static bool pf_i8_xcache_on() {
 
 static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x, const uint16_t* w, float* y,
                               int64_t t, int64_t n, int64_t k, int64_t ldy, float beta, void* stream, int64_t ldx,
-                              const I8XCacheRef* xcache = nullptr) {
+                              const I8XCacheRef* xcache = nullptr, bool out_f16 = false) {
     if (!state || !state->is_gfx12 || !pf_i8_gfx12_on()) return false;
+    if (out_f16 && (beta != 0.0f || k > 2560)) return false;
     static const int64_t min_t = [] { const char* v = std::getenv("STRATA_PF_I8_MIN_T"); return v ? std::atoll(v) : 512ll; }();
     static const int64_t min_n = [] { const char* v = std::getenv("STRATA_PF_I8_MIN_N"); return v ? std::atoll(v) : 640ll; }();
     static const int64_t max_n = [] { const char* v = std::getenv("STRATA_PF_I8_MAX_N"); return v ? std::atoll(v) : 0ll; }();
@@ -1015,10 +1033,12 @@ static bool try_gfx12_i8_wmma(HipLtState* state, bool is_bf16, const uint16_t* x
         };
         launch_q(w, n, k, sA, dA);
         if (!x_hit) launch_q(x, t, ldx_eff, sB, dB);
-        if (beta == 0.0f) {
-            gemm_i8_wmma_g12_db<false><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, 0.0f);
+        if (out_f16) {
+            gemm_i8_wmma_g12_db<false, true><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, 0.0f);
+        } else if (beta == 0.0f) {
+            gemm_i8_wmma_g12_db<false, false><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, 0.0f);
         } else {
-            gemm_i8_wmma_g12_db<true><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, beta);
+            gemm_i8_wmma_g12_db<true, false><<<grid, 256, 0, hs>>>(dA, dB, sA, sB, y, (int) n, (int) t, (int) k, (int) ldy, beta);
         }
     }
     if (hipGetLastError() != hipSuccess) return false;
@@ -1462,11 +1482,11 @@ int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::Input
 
 bool try_gfx12_i8(void* opaque_state, bool is_bf16, const uint16_t* x, const uint16_t* w, float* y,
                   int64_t t, int64_t n, int64_t k, int64_t ldy, float beta, void* stream, int64_t ldx = 0,
-                  const I8XCacheRef* xcache = nullptr) {
+                  const I8XCacheRef* xcache = nullptr, bool out_f16 = false) {
     auto* state = static_cast<HipLtState*>(opaque_state);
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX || ldy < n)
         return false;
-    return try_gfx12_i8_wmma(state, is_bf16, x, w, y, t, n, k, ldy, beta, stream, ldx, xcache);
+    return try_gfx12_i8_wmma(state, is_bf16, x, w, y, t, n, k, ldy, beta, stream, ldx, xcache, out_f16);
 }
 
 bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType type, const uint16_t* x,
@@ -2700,6 +2720,24 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+}
+
+bool Gemm::try_native_f16out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y_f16, int64_t T,
+                             int64_t N, int64_t K, int64_t ldy, int64_t ldx) {
+#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+    if (hipblaslt_state_ == nullptr || !pf_i8_gfx12_on() || f16_io_ || side_scratch_ != nullptr) return false;
+    if (T < 512 || N < 640 || K < 1024 || K > 2560 || (K & 63) != 0 || N * K > scratch_elems_) return false;
+    if (ldx > 0 && ldx != K) return false;
+    const int64_t ldy_eff = ldy > 0 ? ldy : N;
+    if (ldy_eff < N || (reinterpret_cast<uintptr_t>(Y_f16) & 15u) != 0) return false;
+    strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+    const I8XCacheRef xc{reuse_x_ptr_, &reuse_x_valid_, &reuse_x_bf16_, &reuse_x_t_, &reuse_x_k_, &reuse_x_ldx_, &reuse_x_blk_};
+    return try_gfx12_i8(hipblaslt_state_, false, X, scratch_, reinterpret_cast<float*>(Y_f16), T, N, K, ldy_eff, 0.0f,
+                        stream_, 0, &xc, /*out_f16=*/true);
+#else
+    (void) X; (void) ggml_type; (void) W_blocks; (void) Y_f16; (void) T; (void) N; (void) K; (void) ldy; (void) ldx;
+    return false;
+#endif
 }
 
 }  // namespace strata::prefill

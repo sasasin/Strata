@@ -70,6 +70,10 @@ public:
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+    /// sasasin-rdna4 (STRATA_PF_GDN_F16=1): try gfx12 INT8 WMMA GEMM writing FP16 directly to Y_f16 (half output
+    /// bandwidth). Returns false (no launch) if ineligible; caller falls back to native() with FP32 output.
+    bool try_native_f16out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y_f16, int64_t T,
+                           int64_t N, int64_t K, int64_t ldy = 0, int64_t ldx = 0);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in

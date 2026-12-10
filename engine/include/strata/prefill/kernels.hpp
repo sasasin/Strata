@@ -113,7 +113,10 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 /// it does not apply (not gfx12, short prompt, unaligned stride, off): the caller then calls the two.
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
-                               uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0);
+                               uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, bool qkv_f16 = false,
+                               bool z_f16 = false);
+/// True when gdn_conv_recurrence_fused() will take the gfx12 fused path for `(T, ld16)`.
+bool gdn_conv_recurrence_fused_available(int64_t T, int64_t ld16 = 0);
 /// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit, without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  The output projection and the gated residual
 /// write have no consumer when only the state advances, and their input (z, the gate projection) is not needed
