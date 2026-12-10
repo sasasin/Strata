@@ -105,6 +105,7 @@ int main() {
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_GFX12_RING_BIG", "256"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_SOLO_MERGE_FIRST", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_CKPT_GATHER", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_ASYNC_REFILL", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_HC_REGION", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_EMB_REUSE_ACCOUNT", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_OWN_REGION", "1"));
