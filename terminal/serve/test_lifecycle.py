@@ -358,11 +358,13 @@ class ElasticStatusTests(unittest.TestCase):
         engine = ResidentEngine(tok)
         engine.loaded = False
         svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
-        self.assertEqual(svc.elastic_status(), {"status": "not loaded", "loaded": False})
+        self.assertEqual(svc.elastic_status()["status"], "not loaded")
+        self.assertFalse(svc.elastic_status()["loaded"])
 
         engine.loaded = True
         engine.info = {"vram_elastic": 1}
-        self.assertEqual(svc.elastic_status(), {"status": "unsupported", "loaded": True})
+        self.assertEqual(svc.elastic_status()["status"], "unsupported")
+        self.assertTrue(svc.elastic_status()["loaded"])
 
         engine.info = {"vram_elastic": 1, "elastic_vram_keep_mib": 4096, "elastic_sysram_keep_mib": 8192}
         engine.elastic_status = lambda timeout=5.0: {
@@ -370,12 +372,45 @@ class ElasticStatusTests(unittest.TestCase):
             "sysram_keep_mib": 8192, "ram_avail_mib": 9000, "at_ram_floor": 0,
         }
         with svc.fifo:
-            self.assertEqual(svc.elastic_status(), {"status": "busy", "loaded": True})
+            self.assertEqual(svc.elastic_status()["status"], "busy")
         res = svc.elastic_status()
         self.assertEqual(res["status"], "ok")
         self.assertTrue(res["loaded"])
         self.assertEqual(res["vram_keep_mib"], 4096)
         self.assertEqual(res["sysram_keep_mib"], 8192)
+
+    def test_extreme_pressure_early_unload_triggers_and_resets(self):
+        tok = ByteTokenizer()
+        engine = ResidentEngine(tok)
+        engine.loaded = True
+        engine.info = {"vram_elastic": 1, "elastic_vram_keep_mib": 4096, "elastic_sysram_keep_mib": 8192}
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        svc.elastic_pressure_unload_s = 10.0
+        svc.last_request_at = time.time() - 60.0
+
+        state = {"vram_keep_mib": 4096, "vram_free_mib": 1500, "at_vram_floor": 1,
+                 "sysram_keep_mib": 8192, "ram_avail_mib": 12000, "at_ram_floor": 0}
+        engine.elastic_status = lambda timeout=5.0: dict(state)
+
+        # Starts counting at t=100, does not unload yet at t=105
+        self.assertEqual(svc.check_extreme_pressure_once(now=100.0), "pressure")
+        self.assertTrue(engine.loaded)
+        self.assertEqual(svc.check_extreme_pressure_once(now=105.0), "pressure")
+        self.assertTrue(engine.loaded)
+
+        # Pressure clears at t=108 -> timer resets
+        state["vram_free_mib"] = 4100
+        self.assertEqual(svc.check_extreme_pressure_once(now=108.0), "ok")
+        self.assertIsNone(svc._extreme_pressure_since)
+
+        # Sustained SysRAM floor pressure from t=200 to t=211 -> triggers early unload
+        state["at_vram_floor"] = 0
+        state["at_ram_floor"] = 1
+        state["ram_avail_mib"] = 3000
+        self.assertEqual(svc.check_extreme_pressure_once(now=200.0), "pressure")
+        self.assertEqual(svc.check_extreme_pressure_once(now=211.0), "unloaded")
+        self.assertFalse(engine.loaded)
+        self.assertEqual(svc._extreme_pressure_unloads, 1)
 
 
 if __name__ == "__main__":

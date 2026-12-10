@@ -175,6 +175,9 @@ class Http(unittest.TestCase):
         self.assertEqual(changed2, ["vram_reserve_mib"])
         self.assertIn("--vram-reserve-mib", reverted["args"])
         self.assertNotIn("--elastic-vram-keep-mib", reverted["args"])
+        p_cfg, p_ch = runconfig.apply(CFG, {"elastic_pressure_unload_s": 15})
+        self.assertEqual(p_ch, ["elastic_pressure_unload_s"])
+        self.assertEqual(p_cfg["elastic_pressure_unload_s"], 15)
 
 
 if __name__ == "__main__":

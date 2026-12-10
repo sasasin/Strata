@@ -48,6 +48,8 @@ EDITABLE = [
      "Automatic elastic VRAM headroom in MiB to keep free (0 or empty: off; exclusive with vram_reserve_mib)"),
     ("elastic_sysram_keep_mib", ("arg", "--elastic-sysram-keep-mib"),
      "Automatic elastic SysRAM MemAvailable headroom in MiB to keep free (0 or empty: off; exclusive with fixed RAM budget flags)"),
+    ("elastic_pressure_unload_s", "num>=0",
+     "Early-unload the model after this many seconds of sustained extreme pressure at elastic floor (default 30 when elastic is on; 0: off)"),
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 
