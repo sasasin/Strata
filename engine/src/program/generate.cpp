@@ -10607,8 +10607,11 @@ int main(int argc, char** argv) {
                         : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                       [](int n) { return n > 0; }) ? "the helper caches on other GPUs"
                         : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
-#if defined(STRATA_USE_HIP)
-        if (why == nullptr) why = "it is NVIDIA-only for now";
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+        if (why == nullptr) why = "this backend does not support virtual memory segments";
+#elif defined(STRATA_USE_HIP)
+        if (why == nullptr && !strata::core::vmm_available())
+            why = "HIP virtual memory management (ROCm 6+) is not available on this GPU/driver";
 #endif
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: --vram-elastic is off: %s\n", why);
@@ -18215,6 +18218,7 @@ int main(int argc, char** argv) {
                 p.first_now = -1;   // laid out again at the next loan
             }
         };
+        const uint64_t init_own_region_cap = strata::prefill::Prefill::own_region_cap();
         auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
             // Grammar (back-compat kept): `VRAM` = every card to start reserve; `VRAM <reserve_mib>` = every card;
             // `VRAM <reserve_mib> <dev>` = ONE card only (CUDA device id).
@@ -18236,11 +18240,7 @@ int main(int argc, char** argv) {
                 dev_sel = (int) std::strtoll(tk[1].c_str(), nullptr, 10);
             } else { e = "expected: VRAM [reserve_mib] [dev]"; return false; }
             if (!xcache.segmented()) {
-                e = "VRAM needs an engine started with --vram-elastic (NVIDIA GPU, --serve)";
-                return false;
-            }
-            if (src.complement_ready()) {
-                e = "VRAM: not with the resident low-RAM mode (the cache holds experts RAM does not)";
+                e = "VRAM needs an engine started with --vram-elastic (CUDA or ROCm 6+ HIP GPU, --serve)";
                 return false;
             }
             if (peer.valid()) { e = "VRAM: not with --peer-device"; return false; }
@@ -18279,52 +18279,102 @@ int main(int argc, char** argv) {
                 cudaMemGetInfo(&fb, &tb);
                 const int64_t mapped = cd.c->mapped_bytes();
                 if ((int64_t) fb < want_free) {
-                    const int64_t floor_slots = std::min<int64_t>(cd.c->full_slots(),
-                        g_lend_keep + (cd.part != nullptr && cd.part->first >= 0 ? part_slots(*cd.part, 256) : 0));
+                    // Compute floor slots conservatively without own_region if own_region may be released as stage 2,
+                    // so releasing own_region never leaves the expert cache too small for a minimum 256-token loan.
+                    int64_t min_loan_slots = 0;
+                    if (cd.part != nullptr && cd.part->first >= 0) {
+                        const uint64_t saved_cap = strata::prefill::Prefill::own_region_cap();
+                        if (saved_cap > 0 && cd.part->sp != nullptr && cd.part->sp->own_region_bytes() > 0)
+                            strata::prefill::Prefill::set_own_region_cap(0);
+                        min_loan_slots = part_slots(*cd.part, 256);
+                        if (saved_cap > 0) strata::prefill::Prefill::set_own_region_cap(saved_cap);
+                    }
+                    const int64_t floor_slots = std::min<int64_t>(cd.c->full_slots(), g_lend_keep + min_loan_slots);
                     const int64_t floor_b = cd.c->bytes_of(floor_slots);
                     int64_t keep = mapped - (want_free - (int64_t) fb);
-                    if (keep < floor_b) {
+                    // Round down to a segment boundary when above floor so ExpertCache alone reaches want_free
+                    // instead of leaving 1 segment short and triggering stage-2 own_region shed prematurely.
+                    const int64_t seg_b = cd.c->segment_bytes();
+                    if (seg_b > 0 && keep > floor_b) {
+                        const int64_t floored = (keep / seg_b) * seg_b;
+                        keep = std::max<int64_t>(floor_b, floored);
+                    }
+                    bool at_floor = false;
+                    if (keep <= floor_b) {
                         keep = floor_b;
+                        at_floor = true;
                         note = " (a cache keeps its smallest size: the prompt path's buffers)";
                     }
                     const bool shrunk = cd.c->shrink(keep, e);
                     strata::core::evict_slots_past(host_res, cd.c->slots(), cd.lo, cd.hi, g.n_expert, vram_evicted);
                     if (!shrunk) { relend(); res_upload(); return false; }
-                } else if (mapped < cd.c->full_bytes()) {
-                    std::string gerr;
-                    if (!cd.c->grow(mapped + ((int64_t) fb - want_free), gerr)) note = " (" + gerr + ")";
-                    const int64_t live = cd.c->slots();
-                    std::vector<std::pair<int32_t, int32_t>> keep_out;
-                    for (const auto& [i, slot] : vram_evicted) {
-                        const int64_t layer = i / g.n_expert;
-                        if (layer < cd.lo || layer >= cd.hi) { keep_out.emplace_back(i, slot); continue; }
-                        if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
-                        int64_t pick = i;
-                        if (host_res[(size_t) i] >= 0) {
-                            pick = -1;
-                            float best = -1.0f;
-                            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                                const size_t j = (size_t) (layer * g.n_expert + ex);
-                                if (host_res[j] >= 0) continue;
-                                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
-                                if (u > best) { best = u; pick = (int64_t) j; }
-                            }
+                    // Stage 2 VRAM shed: only when the expert cache has already hit its floor and free VRAM is
+                    // still below want_free, release Prefill's dedicated own_region (falls back to tail borrowing).
+                    size_t fb_after = 0, tb_after = 0;
+                    if (at_floor && cudaMemGetInfo(&fb_after, &tb_after) == cudaSuccess && (int64_t) fb_after < want_free &&
+                        cd.part != nullptr && cd.part->sp != nullptr && cd.part->sp->own_region_bytes() > 0) {
+                        const uint64_t freed_own = cd.part->sp->release_own_region();
+                        if (freed_own > 0) {
+                            std::fprintf(stderr, "strata serve: VRAM stage-2 shed: released %.2f GiB prefill own_region "
+                                                 "(falls back to tail borrowing)\n",
+                                         (double) freed_own / 1073741824.0);
                         }
-                        if (pick < 0) continue;
-                        const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
-                        if (b == nullptr || !cd.c->fill_slot_queued(slot, b, e,
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
-                            e = "VRAM: refilling a cache failed: " + e;
-                            vram_evicted.swap(keep_out);
-                            relend();
-                            res_upload();
-                            return false;
-                        }
-                        srcp->note_async_read(b, nullptr);
-                        host_res[(size_t) pick] = slot;
                     }
-                    vram_evicted.swap(keep_out);
-                    if (!cd.c->sync_queued(e)) { e = "VRAM: " + e; relend(); res_upload(); return false; }
+                } else if (mapped < cd.c->full_bytes() ||
+                           (init_own_region_cap > 0 && strata::prefill::Prefill::own_region_cap() == 0 &&
+                            cd.part != nullptr && cd.part->sp != nullptr && cd.part->sp->own_region_bytes() == 0)) {
+                    if (mapped < cd.c->full_bytes()) {
+                        std::string gerr;
+                        if (!cd.c->grow(mapped + ((int64_t) fb - want_free), gerr)) note = " (" + gerr + ")";
+                        const int64_t live = cd.c->slots();
+                        std::vector<std::pair<int32_t, int32_t>> keep_out;
+                        for (const auto& [i, slot] : vram_evicted) {
+                            const int64_t layer = i / g.n_expert;
+                            if (layer < cd.lo || layer >= cd.hi) { keep_out.emplace_back(i, slot); continue; }
+                            if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
+                            int64_t pick = i;
+                            if (host_res[(size_t) i] >= 0) {
+                                pick = -1;
+                                float best = -1.0f;
+                                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                    const size_t j = (size_t) (layer * g.n_expert + ex);
+                                    if (host_res[j] >= 0) continue;
+                                    const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
+                                    if (u > best) { best = u; pick = (int64_t) j; }
+                                }
+                            }
+                            if (pick < 0) continue;
+                            const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
+                            if (b == nullptr || !cd.c->fill_slot_queued(slot, b, e,
+                                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                                e = "VRAM: refilling a cache failed: " + e;
+                                vram_evicted.swap(keep_out);
+                                relend();
+                                res_upload();
+                                return false;
+                            }
+                            srcp->note_async_read(b, nullptr);
+                            host_res[(size_t) pick] = slot;
+                        }
+                        vram_evicted.swap(keep_out);
+                        if (!cd.c->sync_queued(e)) { e = "VRAM: " + e; relend(); res_upload(); return false; }
+                    }
+                    // Stage 2 VRAM restore: once the expert cache is back to full size and spare VRAM remains,
+                    // re-arm Prefill own_region cap so the next prompt reclaims dedicated scratch.
+                    size_t fb_after = 0, tb_after = 0;
+                    if (cd.c->mapped_bytes() >= cd.c->full_bytes() && init_own_region_cap > 0 &&
+                        strata::prefill::Prefill::own_region_cap() == 0 &&
+                        cd.part != nullptr && cd.part->sp != nullptr && cd.part->sp->own_region_bytes() == 0 &&
+                        cudaMemGetInfo(&fb_after, &tb_after) == cudaSuccess &&
+                        (int64_t) fb_after > want_free + (512ll << 20)) {
+                        const uint64_t spare = ((uint64_t) ((int64_t) fb_after - want_free)) & ~((2ull << 20) - 1);
+                        const uint64_t cap = std::min<uint64_t>(init_own_region_cap, spare);
+                        if (cap >= (512ull << 20)) {
+                            strata::prefill::Prefill::set_own_region_cap(cap);
+                            std::fprintf(stderr, "strata serve: VRAM stage-2 restore: re-armed prefill own_region cap "
+                                                 "%.2f GiB\n", (double) cap / 1073741824.0);
+                        }
+                    }
                 }
             }
             relend();

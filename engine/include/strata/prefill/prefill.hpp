@@ -155,6 +155,12 @@ public:
     /// already-free VRAM (up to `bytes`), shrinking the borrowed expert-cache loan and post-prefill PCIe refill.
     static bool own_region_enabled();
     static void set_own_region_cap(uint64_t bytes);
+    static uint64_t own_region_cap();
+    /// Current bytes held by the dedicated `region_own` allocation (0 when not allocated or released).
+    uint64_t own_region_bytes() const;
+    /// Between requests: release `region_own` back to the GPU driver and clear the global cap so the next
+    /// `relayout` falls back to borrowing from the expert cache tail. Returns bytes freed (0 if none).
+    uint64_t release_own_region();
 
     /// THE PROMPT ROOM (STRATA_MTP_ROOM_MIN): `slots` ring slots ON TOP of the rule above, POINTED AT another device
     /// user's bytes - the MTP drafter's 512 routed experts, which only the decode reads (MtpDrafter::experts_lend).

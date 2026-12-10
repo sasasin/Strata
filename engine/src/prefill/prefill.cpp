@@ -4126,6 +4126,22 @@ int64_t Prefill::chain_experts_streamed() const {
 
 bool Prefill::own_region_enabled() { return pf_own_region_on(); }
 void Prefill::set_own_region_cap(uint64_t bytes) { g_own_region_cap.store(bytes, std::memory_order_release); }
+uint64_t Prefill::own_region_cap() { return g_own_region_cap.load(std::memory_order_acquire); }
+uint64_t Prefill::own_region_bytes() const { return impl_ ? impl_->region_own_bytes : 0; }
+uint64_t Prefill::release_own_region() {
+    if (!impl_ || impl_->region_own == nullptr) return 0;
+    const uint64_t freed = impl_->region_own_bytes;
+    (void) cudaDeviceSynchronize();
+    (void) cudaFree(impl_->region_own);
+    impl_->region_own = nullptr;
+    impl_->region_own_bytes = 0;
+    if (impl_->region != nullptr) {
+        impl_->region = nullptr;
+        impl_->region_bytes = 0;
+    }
+    g_own_region_cap.store(0, std::memory_order_release);
+    return freed;
+}
 
 uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t tail) {
     return bytes_needed_impl(g, ss, chunk, false, src, tail);
