@@ -28,7 +28,7 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
 /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r_q16 = false);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false, const uint16_t* w_inj = nullptr, float* inj_part = nullptr);
@@ -47,13 +47,19 @@ bool gr_combine_write_norm_rs_f32(float* R, const float* Dm, const int32_t* slot
 /// output (half bandwidth vs xn16) + direct next-half inject dot product (no inj_part / gr_inj_reduce).
 bool gr_write_norm_rs_i8(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                          float* rs, int8_t* xn_i8, float* xn_sc, int64_t T, void* stream, const uint16_t* w_inj,
-                         float* inj_next_out);
+                         float* inj_next_out, bool r_q16 = false);
 /// sasasin-rdna4 (STRATA_HC_DOWN_I8=1): fused MoE combine (Q16/FP16) + HC write + register RMSNorm (drops 40 KB xs LDS)
 /// + direct per-256-col INT8 output + direct next-half inject dot product into inj_next_out.
 bool gr_combine_write_norm_rs_i8(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
                                  const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                                  float* rs, int8_t* xn_i8, float* xn_sc, int64_t T, void* stream, const uint16_t* w_inj,
-                                 float* inj_next_out);
+                                 float* inj_next_out, bool r_q16 = false);
+/// sasasin-rdna4 (STRATA_PF_R_Q16=1): per-32-col 15-bit Q16 + FP32 scale residual stream R helpers.
+size_t gr_r_q16_bytes(int64_t T);
+void gr_r_f32_to_q16(const float* R_f32, void* R_q16, int64_t T, void* stream);
+void gr_r_q16_to_f32(const void* R_q16, float* R_f32, int64_t T, void* stream);
+void gr_write_q16_to_f32(const void* R_q16, const float* bo, const float* inj, int64_t inj_ld, float* R_f32, int64_t T,
+                         void* stream);
 void gr_inj_reduce(const float* part, float* inj, int64_t T, void* stream);
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE, desktop sm_120 default on / =0 opt-out): returns whether the 1-block-per-token
 /// fused write / MoE-combine+write path is enabled on the current CUDA device.
