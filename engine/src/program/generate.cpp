@@ -17419,10 +17419,70 @@ int main(int argc, char** argv) {
                 }
             }
         };
+        // sasasin-rdna4 (STRATA_ASYNC_REFILL=1, single-GPU opt-in): refill lent expert-cache slots on a dedicated
+        // non-blocking copy stream in chunks, overlapping the ~220 ms PCIe refill with the first few decode windows.
+        // Unfinished slots stay kNotResident in host_res (falling back safely to RAM/CPU) and are promoted back into
+        // host_res only after their chunk's completion event fires.
+        struct AsyncRefillState {
+            struct Chunk {
+                std::vector<std::pair<int32_t, int32_t>> items;
+                cudaEvent_t ev = nullptr;
+            };
+            cudaStream_t stream = nullptr;
+            int dev = -1;
+            int64_t total = 0;
+            Clock::time_point t0{};
+            std::vector<Chunk> chunks;
+            bool active() const { return !chunks.empty(); }
+            ~AsyncRefillState() {
+                if (stream != nullptr) {
+                    const strata::core::OnDevice on(dev);
+                    (void) cudaStreamSynchronize(stream);
+                    for (Chunk& ch : chunks)
+                        if (ch.ev != nullptr) (void) cudaEventDestroy(ch.ev);
+                    (void) cudaStreamDestroy(stream);
+                }
+            }
+        } async_refill;
+        static const bool async_refill_env = [] {
+            const char* v = std::getenv("STRATA_ASYNC_REFILL");
+            return v != nullptr && v[0] == '1';
+        }();
+        auto async_refill_poll = [&](bool drain, std::string& e) -> bool {
+            if (async_refill.chunks.empty()) return true;
+            const strata::core::OnDevice on(async_refill.dev);
+            size_t done_n = 0;
+            while (done_n < async_refill.chunks.size()) {
+                AsyncRefillState::Chunk& ch = async_refill.chunks[done_n];
+                const cudaError_t st = drain ? cudaEventSynchronize(ch.ev) : cudaEventQuery(ch.ev);
+                if (st == cudaErrorNotReady && !drain) break;
+                if (st != cudaSuccess) {
+                    e = std::string("async refill: ") + cudaGetErrorString(st);
+                    return false;
+                }
+                for (const auto& [i, slot] : ch.items) host_res[(size_t) i] = slot;
+                (void) cudaEventDestroy(ch.ev);
+                ch.ev = nullptr;
+                ++done_n;
+            }
+            if (done_n > 0) {
+                async_refill.chunks.erase(async_refill.chunks.begin(), async_refill.chunks.begin() + (ptrdiff_t) done_n);
+                res_upload();
+                if (async_refill.chunks.empty() && std::getenv("STRATA_TRACE") != nullptr) {
+                    std::fprintf(stderr, "strata trace: async refill completed %lld slots in %.1f ms (overlapped)\n",
+                                 (long long) async_refill.total,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - async_refill.t0).count());
+                    std::fflush(stderr);
+                }
+            }
+            return true;
+        };
         // kvg_ensure's `quiesce` (and any caller about to give cache slots away): nothing runs on the device, the blocking
         // tier's swaps have landed AND the asynchronous round in flight is finished - a swap still copying could write a
         // slot the K/V is lent.  A failed refill is surfaced as ERR at the next tick (a_err).
         auto adapt_quiesce = [&] {
+            std::string are;
+            if (!async_refill_poll(true, are)) a_err = true;
             cudaDeviceSynchronize();
             apply_pending(true);
             if (!adapt_tick(true)) {   // a failed round still has copies in flight: they land before any slot moves
@@ -17457,6 +17517,8 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
+            for (const auto& ch : async_refill.chunks)
+                for (const auto& it : ch.items) resident[(size_t) it.first] = 1;
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
             std::string e;
@@ -22645,6 +22707,76 @@ int main(int argc, char** argv) {
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+                const bool can_async = async_refill_env && n_parts == 1 && pf_parts.size() == 1 && stages.empty() &&
+                                       !multi_gpu && !peer.valid() && !remote_caches && !remote_opt && o.batch <= 1 &&
+                                       !kvg.on && !refill_blocking() && srcp != nullptr && !pf_parts[0].lent.empty();
+                if (can_async) {
+                    PfPart& p = pf_parts[0];
+                    bool all_pinned = true;
+                    for (const auto& [i, slot] : p.lent) {
+                        if (!srcp->pinned(i / g.n_expert, i % g.n_expert)) { all_pinned = false; break; }
+                    }
+                    if (all_pinned) {
+                        if (!async_refill_poll(true, e)) return false;
+                        const strata::core::OnDevice on(p.dev);
+                        if (async_refill.stream == nullptr) {
+                            const cudaError_t se = cudaStreamCreateWithFlags(&async_refill.stream, cudaStreamNonBlocking);
+                            if (se != cudaSuccess) {
+                                e = std::string("async refill stream: ") + cudaGetErrorString(se);
+                                return false;
+                            }
+                            async_refill.dev = p.dev;
+                        }
+                        tr("refill start", (long long) p.lent.size());
+                        if (p.cache != nullptr && p.first_now >= 0 &&
+                            !p.cache->scrub_loan_boundary(p.first_now, e, async_refill.stream))
+                            return false;
+                        async_refill.total = (int64_t) p.lent.size();
+                        async_refill.t0 = t_rf;
+                        // Refill hottest slots first (lower slot index = higher profile rank) in finer 128-slot chunks
+                        // so early decode windows recover cache hit rate as fast as possible.
+                        std::sort(p.lent.begin(), p.lent.end(),
+                                  [](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) {
+                                      return a.second < b.second;
+                                  });
+                        constexpr size_t kChunkSlots = 128;
+                        for (size_t off = 0; off < p.lent.size(); off += kChunkSlots) {
+                            const size_t end = std::min(off + kChunkSlots, p.lent.size());
+                            AsyncRefillState::Chunk ch;
+                            ch.items.assign(p.lent.begin() + (ptrdiff_t) off, p.lent.begin() + (ptrdiff_t) end);
+                            const cudaError_t ee = cudaEventCreateWithFlags(&ch.ev, cudaEventDisableTiming);
+                            if (ee != cudaSuccess) {
+                                e = std::string("async refill event: ") + cudaGetErrorString(ee);
+                                return false;
+                            }
+                            for (const auto& [i, slot] : ch.items) {
+                                const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                                if (b == nullptr || !p.cache->fill_slot(slot, b, async_refill.stream, e, nb)) {
+                                    (void) cudaEventDestroy(ch.ev);
+                                    return false;
+                                }
+                                srcp->note_async_read(b, async_refill.stream);
+                            }
+                            const cudaError_t re = cudaEventRecord(ch.ev, async_refill.stream);
+                            if (re != cudaSuccess) {
+                                (void) cudaEventDestroy(ch.ev);
+                                e = std::string("async refill record: ") + cudaGetErrorString(re);
+                                return false;
+                            }
+                            async_refill.chunks.push_back(std::move(ch));
+                        }
+                        p.lent.clear();
+                        p.lent_chunk = 0;
+                        if (trace) {
+                            std::fprintf(stderr, "strata trace: async refill queued %lld slots in %.1f ms\n",
+                                         (long long) async_refill.total,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
+                            std::fflush(stderr);
+                        }
+                        return true;
+                    }
+                }
                 if (n_parts > 1 && !refill_serial) {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -22669,6 +22801,7 @@ int main(int argc, char** argv) {
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
+                if (!async_refill_poll(true, e)) return false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -25083,6 +25216,10 @@ int main(int argc, char** argv) {
                 const Clock::time_point taw0 = Clock::now();
                 const bool asw_skip = first_window || merged;   // the session's tier choice counts steady decode windows only
                 double asw_wait_ms = 0;
+                if (async_refill.active() && !async_refill_poll(false, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
                 if (adapt_nowait()) apply_pending(false);
                 else if (aov && (!pending.empty() || (peer.valid() && peer.has_pending())) && !aflipped) {
                     // 0.1.43 STRATA_ADAPT_OVERLAP: the tables take the swaps now, exactly where the wait would have ended;
@@ -25233,7 +25370,7 @@ int main(int argc, char** argv) {
                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
                     }
                 }
-                if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
+                if (!async_refill.active() && !adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
@@ -25403,7 +25540,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                if (!async_refill.active() && !drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
