@@ -7,16 +7,49 @@
 #     STAGE_DIR  a folder build_engine.sh staged (build-rdna4/stage/<ver>)
 #     VERSION    the folder's version, e.g. 0.1.74.91 (folder <VERSION>-linux-x86_64-hip-local)
 #     --use      `strata components use VERSION` afterwards (nothing must be serving)
-# The picture readers are copied from the daily engine's folder when the stage has none.
+# The picture readers are copied from STAGE, DAILY, or the newest installed engine folder that carries them.
 set -eu -o pipefail
 STAGE=$(cd "$1" && pwd); VER=$2; USE=${3:-}
 ROOT=${STRATA_COMPONENTS_DIR:-$HOME/.local/share/strata/components}/engine
-DAILY=${DAILY:-$ROOT/0.1.77.20261208201814-linux-x86_64-hip-local}   # where the picture readers come from when the stage has none
+DAILY=${DAILY:-}                                             # optional override folder for picture readers
 DST=$ROOT/$VER-linux-x86_64-hip-local
+
+find_reader() {
+  local name="$1"
+  if [ -f "$STAGE/$name" ]; then
+    printf '%s\n' "$STAGE/$name"
+    return 0
+  fi
+  if [ -n "$DAILY" ] && [ -f "$DAILY/$name" ]; then
+    printf '%s\n' "$DAILY/$name"
+    return 0
+  fi
+  if [ -d "$ROOT" ]; then
+    local cand
+    while IFS= read -r cand; do
+      [ -n "$cand" ] && [ -f "$cand/$name" ] && { printf '%s\n' "$cand/$name"; return 0; }
+    done < <(find "$ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -Vr)
+  fi
+  return 1
+}
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/dev-engine-readers.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+for f in strata-vision strata-vision-hip; do
+  if src=$(find_reader "$f"); then
+    cp -p "$src" "$TMP/$f"
+    if [ "$(dirname "$src")" != "$STAGE" ]; then
+      echo "dev_engine.sh: copied $f from $(dirname "$src")"
+    fi
+  else
+    echo "WARNING: $f not found in $STAGE or $ROOT; pictures will be unavailable" >&2
+  fi
+done
+
 rm -rf "$DST"; mkdir -p "$DST"
 cp "$STAGE/strata" "$STAGE/BUILD.json" "$DST/"
 for f in strata-vision strata-vision-hip; do
-  if [ -f "$STAGE/$f" ]; then cp "$STAGE/$f" "$DST/"; elif [ -f "$DAILY/$f" ]; then cp "$DAILY/$f" "$DST/"; fi
+  [ -f "$TMP/$f" ] && cp -p "$TMP/$f" "$DST/$f"
 done
 for f in "$STAGE"/*.txt; do [ -f "$f" ] && cp "$f" "$DST/"; done
 python3 - "$DST" "$VER" <<'EOF'
