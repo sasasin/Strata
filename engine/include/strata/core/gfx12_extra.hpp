@@ -162,7 +162,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(
                           "STRATA_GFX12_CHUNK_20K", "STRATA_VERIFY_DEVICE_HITS",
                           "STRATA_PF_HC_REGION", "STRATA_EMB_REUSE_ACCOUNT", "STRATA_PF_OWN_REGION",
                           "STRATA_HC_Q8_SOA_V2", "STRATA_PF_I8_XCACHE",
-                          "STRATA_GFX12_WMMA_Q6K", "STRATA_GFX12_WMMA_Q80"})
+                          "STRATA_GFX12_WMMA_Q6K", "STRATA_GFX12_WMMA_Q80",
+                          "STRATA_SOLO_MERGE_FIRST", "STRATA_CKPT_GATHER"})
         t.push_back({k, "1"});
     t.push_back({"STRATA_PF_F16", "2"});
     t.push_back({"STRATA_PF_DM16", "2"});
@@ -170,7 +171,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(
     t.push_back({"STRATA_PF_I8_MAX_K", "6144"});
     t.push_back({"STRATA_PF_I8_BLK", "4"});
     t.push_back({"STRATA_SELECT_EXACT_BOUNDARY", "2"});
-    t.push_back({"STRATA_SELECT_ALT_MIN_TOKENS", "8192"});
+    t.push_back({"STRATA_SELECT_ALT_MIN_TOKENS", "2048"});
+    t.push_back({"STRATA_GFX12_RING_BIG", "256"});
     t.push_back({"STRATA_GFX12_CHUNK", "20"});
     return t;
 }
