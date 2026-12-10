@@ -653,25 +653,60 @@ EFFORT_KEYS = ("effort", "thinking", "ui_thinking_written", "reasoning_effort")
 
 #: Advanced-table options (--set, a preset's extra table) that the server reads from the run config, not from the
 #: engine's command line (serve/server.py). Written into the engine args they stop the engine: it knows no
-#: "--idle-unload" and exits with "unknown argument: --idle-unload", restart and exit again.
-SERVER_CONFIG_OPTIONS = {"--idle-unload": "idle_unload_s"}
+#: "--idle-unload" or "--lazy-load" and exits with "unknown argument: ...", restart and exit again.
+SERVER_CONFIG_OPTIONS = {
+    "--idle-unload": "idle_unload_s",
+    "--lazy-load": "lazy_load",
+}
+_SERVER_BOOL_OPTIONS = frozenset({"--lazy-load"})
+_SERVER_BOOL_TRUE = frozenset({"", "on", "true", "yes", "1"})
+_SERVER_BOOL_FALSE = frozenset({"off", "false", "no", "none", "0"})
 
 
 def take_server_options(a_changes: dict) -> dict:
     """The command-line choices that are server behavior, not engine options: taken out of the engine changes here,
     written as config keys after the carried values (what this command line says beats what an earlier start saved).
-    Values arrive as words; they become numbers, and one that cannot be is refused in plain words."""
-    out: dict[str, float | None] = {}
+    Values arrive as words (from extra) or parsed values (from as_argv_changes); invalid ones are refused in plain words."""
+    out: dict[str, Any] = {}
     for flag, key in SERVER_CONFIG_OPTIONS.items():
         if flag not in a_changes:
             continue
         value = a_changes.pop(flag)
+        if flag in _SERVER_BOOL_OPTIONS:
+            if value is None or value is False:
+                out[key] = None                               # "--lazy-load off": remove the key (load at start)
+                continue
+            if value is True:
+                out[key] = True
+                continue
+            low = str(value).strip().lower()
+            if low in _SERVER_BOOL_TRUE:
+                out[key] = True
+            elif low in _SERVER_BOOL_FALSE:
+                out[key] = None
+            else:
+                raise LaunchError(f"lazy-load={value} is not on or off.",
+                                  "Use 'on' (or true) to load on the first request, or 'off' (or false) to load at start.")
+            continue
         if value is None:
             out[key] = None                                   # "--idle-unload off": remove the key (the server never unloads)
             continue
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low == "":
+                continue
+            if low in ("off", "false", "no", "none"):
+                out[key] = None
+                continue
+        if isinstance(value, bool):
+            raise LaunchError(f"idle-unload={value} is not a number of seconds.",
+                              "Use 0 or 'off' to never unload, or a number of seconds such as 300.")
         try:
             number = float(str(value))
         except ValueError:
+            raise LaunchError(f"idle-unload={value} is not a number of seconds.",
+                              "Use 0 or 'off' to never unload, or a number of seconds such as 300.")
+        if not (number >= 0.0 and number != float("inf")):
             raise LaunchError(f"idle-unload={value} is not a number of seconds.",
                               "Use 0 or 'off' to never unload, or a number of seconds such as 300.")
         out[key] = int(number) if number.is_integer() else number
@@ -751,8 +786,6 @@ def apply_user_defaults(cfg: dict, base: dict, defaults: dict) -> dict:
             merged = dict(cfg["sampling"]) if isinstance(cfg.get("sampling"), dict) else {}
             merged[key.split(".", 1)[1]] = value
             cfg["sampling"] = merged
-        elif key == "lazy_load" and value and cfg.get("vision"):
-            continue                                         # lazy loading is text-only
         else:
             cfg[key] = value
         applied[key] = value
@@ -792,8 +825,6 @@ def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False, bas
     for key in WEB_SETTINGS_KEYS:
         if key not in prev or untouched_default(key):
             continue
-        if key == "lazy_load" and prev[key] and cfg.get("vision"):
-            continue                                         # lazy loading is text-only; the page itself refuses it for a picture model
         cfg[key] = prev[key]
     if not effort_asked and not effort_moved(prev, base):    # this launch says nothing about the thinking level: the one the last start ran with stays (unless the installed config's level was changed since, #8146)
         for key in EFFORT_KEYS:
@@ -998,8 +1029,10 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg["args"] = cargs
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
-    a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
-    server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
+    server_extra = {k: v for k, v in extra.items() if k in SERVER_CONFIG_OPTIONS}
+    engine_extra = {k: v for k, v in extra.items() if k not in SERVER_CONFIG_OPTIONS} if server_extra else extra
+    a_changes, e_changes = S.as_argv_changes(engine_extra, bool_flags, word_flags) if engine_extra else ({}, {})
+    server_set = take_server_options(server_extra)           # a server setting (--set idle-unload=..., --set lazy-load=...) never rides to the engine
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has
     if is_qwen4 and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):      # Loop is OFF (--loop off, or no Loop key): none of its flags stays, in either spelling, in "args" or in the person's copy in "user_args" (the layers above put them back from the installed config and the earlier launch)
         from strata_control import user_args as _ua_off

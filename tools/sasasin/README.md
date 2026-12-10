@@ -37,7 +37,7 @@
 日用ブランチは、エンジンのほかにコントロール（`strata` コマンドとサーバーの Python）も変えています。2026-12-08 の時点で、変えたのは `terminal/` の次の 7 つのファイルです（テストのファイルは除く）。
 
 - `serve/server.py`（画像エンコーダとエンジンの並行起動、`thinking_temperature`）
-- `serve/runconfig.py`、`serve/server_parts/base.py`、`serve/server_parts/http_api.py`、`strata_cli/launch/runner.py`（`thinking_temperature`）
+- `serve/runconfig.py`、`serve/server_parts/base.py`、`serve/server_parts/http_api.py`、`strata_cli/launch/runner.py`（`thinking_temperature`、`vision` ありでの `lazy_load` 許可、`--set lazy-load=on|off`）
 - `strata_control/engine_component.py`（GPU の調査結果と照合済み SHA-256 の使い回し）
 - `strata_control/split_engine.py`（GGUF のヘッダの解析結果の保存）
 
