@@ -30,6 +30,8 @@ bool rdna_q6k_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2, float* y2, int n_out2);
+bool rdna_q6k_mmvq2_direct(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
+                           const void* w2, float* y2, int n_out2);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2, float* y2, int n_out2);
@@ -487,9 +489,9 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
     return rdna_q6k_mmvq2(w, xq, y, n_in, n_out, ncols, stream, nullptr, nullptr, 0);
 }
 
-bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
-                    const void* w2v, float* y2, int n_out2) {
-    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+bool rdna_q6k_mmvq2_direct(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
+                           const void* w2v, float* y2, int n_out2) {
+    if (n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
@@ -514,6 +516,12 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
         }
     }
     return true;
+}
+
+bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
+                    const void* w2v, float* y2, int n_out2) {
+    if (!rdna_q6k_enabled()) return false;
+    return rdna_q6k_mmvq2_direct(w, xq, y, n_in, n_out, ncols, stream, w2v, y2, n_out2);
 }
 
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -556,6 +564,7 @@ bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_
 bool rdna_q6k_enabled() { return false; }
 bool rdna_q6k_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
+bool rdna_q6k_mmvq2_direct(const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }

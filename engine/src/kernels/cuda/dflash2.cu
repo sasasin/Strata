@@ -106,6 +106,12 @@ __device__ __forceinline__ void df2_reduce_store_cols(float (&acc)[R][8], int la
 #define STRATA_DF2_WMMA_GFX11 0
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_DF2_WMMA_GFX12 1
+#else
+#define STRATA_DF2_WMMA_GFX12 0
+#endif
+
 // ---- the grouped dynamic 2-tap convolution over the block's rows
 __global__ void conv_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
                             const float* __restrict__ resid, float* __restrict__ out, int rows, int H, int group) {
@@ -560,19 +566,240 @@ static bool df2_attn_wmma_enabled() {
         return v[0] != '0' ? 1 : 0;
     }();
     if (env == 0) return false;
-    static strata::core::PerDeviceFlag<> g11_dev;
+    static strata::core::PerDeviceFlag<> wmma_dev;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    const bool g11 = g11_dev.get(dev, [](int d) {
+    const int kind = wmma_dev.get(dev, [](int d) -> int {
         cudaDeviceProp p;
-        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+        if (cudaGetDeviceProperties(&p, d) != cudaSuccess) return 0;
+        if (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) return 2;
+        if (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) return 1;
+        return 0;
     });
-    if (!g11) return false;
+    if (kind == 0) return false;
     if (env > 0) return true;
+    if (kind == 2) {
+        // Measured on gfx1201 (R9700): FP32 attn_part_kernel beats BF16 WMMA attention on short/medium rings
+        // (86.1 vs 93.0 us; +5..10% end-to-end). Keep gfx12 WMMA attention opt-in via STRATA_DF2_ATTN_WMMA=1.
+        return false;
+    }
     const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
     const char* woff11 = std::getenv("STRATA_GFX11_WMMA_DEFAULTS");
     return !(off11 != nullptr && off11[0] == '0') && !(woff11 != nullptr && woff11[0] == '0');
 }
+
+static bool df2_dev_is_gfx12_hip() {
+    static strata::core::PerDeviceFlag<> g12_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return g12_dev.get(dev, [](int d) {
+        cudaDeviceProp p;
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+    });
+}
+
+// sasasin-rdna4: Wave32 BF16 WMMA DFlash2 attention + dynamic chunking + optional BF16 KV ring for gfx12 (RDNA4).
+typedef short df2_bf8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ uint16_t df2_f32_to_bf16_rn(float x) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x40u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+__device__ __forceinline__ df2_bf8 df2_ld_bf8(const uint16_t* p) {
+    const uint4 v = *reinterpret_cast<const uint4*>(p);
+    return __builtin_bit_cast(df2_bf8, v);
+}
+__device__ __forceinline__ df2_f8 df2_wmma_bf16_g12(df2_bf8 a, df2_bf8 b, df2_f8 c) {
+#if STRATA_DF2_WMMA_GFX12
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+
+template <bool RING_BF16>
+__global__ void __launch_bounds__(128) attn_part_wmma_gfx12_kernel(
+    const float* __restrict__ q, const void* __restrict__ kring_v, const void* __restrict__ vring_v,
+    const float* __restrict__ kblk, const float* __restrict__ vblk,
+    const int32_t* __restrict__ anchor_pos, int ring_slots, int window, int kv_heads, int groups_per_kv, float* __restrict__ part,
+    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, bool causal) {
+#if STRATA_DF2_WMMA_GFX12
+    __shared__ __align__(16) uint16_t Qs[32 * AS_H];
+    __shared__ __align__(16) union {
+        uint16_t Ks[32 * AS_H];
+        uint16_t Vt[HD * VS_H];
+    } KV;
+    __shared__ __align__(16) uint16_t Ps[32 * PS_H];
+    __shared__ float Sc[32 * 33];
+    __shared__ float m_s[32], l_s[32], corr_s[32];
+    __shared__ unsigned char kvalid[32];
+
+    const int qgroup = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
+    const int kvh = qgroup / groups_per_kv;
+    const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int s = *anchor_pos;
+    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int nctx = s - lo;
+    const int nkeys = nctx + kDf2Rows;
+    const int eff_chunk = (nkeys <= 512) ? 32 : (nkeys <= 1024) ? 64 : kDf2Chunk;
+    const int k_begin = chunk * eff_chunk;
+    const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
+    float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
+    if (k_begin >= nkeys) return;
+    const float scale = rsqrtf((float) HD);
+    for (int i = tid; i < 32 * HD / 4; i += 128) {
+        const int a = i / (HD / 4), d4 = i % (HD / 4);
+        const int row = a >> 2, g = a & 3;
+        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * (gridDim.x * 4) + qgroup * 4 + g) * HD + d4 * 4);
+        uint16_t b4[4] = {df2_f32_to_bf16_rn(v.x * scale), df2_f32_to_bf16_rn(v.y * scale),
+                          df2_f32_to_bf16_rn(v.z * scale), df2_f32_to_bf16_rn(v.w * scale)};
+        *reinterpret_cast<uint2*>(&Qs[a * AS_H + d4 * 4]) = *reinterpret_cast<const uint2*>(b4);
+    }
+    if (tid < 32) { m_s[tid] = -INFINITY; l_s[tid] = 0.0f; }
+
+    const int q_tile = (wave >> 1) * 16;
+    const int k_tile = (wave & 1) * 16;
+    const int d_base = (wave & 1) * 64;
+    df2_f8 O[4];
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) O[dt] = df2_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int k_end = min(k_begin + eff_chunk, nkeys);
+    auto fetch_bf = [&](int k0, uint2 (&reg)[8], const void* ring_v, const float* blk) {
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
+            uint2 v = make_uint2(0u, 0u);
+            if (k < nctx) {
+                const size_t off = ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4;
+                if constexpr (RING_BF16) {
+                    v = *reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(ring_v) + off);
+                } else {
+                    const float4 f = *reinterpret_cast<const float4*>(static_cast<const float*>(ring_v) + off);
+                    uint16_t b4[4] = {df2_f32_to_bf16_rn(f.x), df2_f32_to_bf16_rn(f.y),
+                                      df2_f32_to_bf16_rn(f.z), df2_f32_to_bf16_rn(f.w)};
+                    v = *reinterpret_cast<const uint2*>(b4);
+                }
+            } else if (k < nkeys) {
+                const float4 f = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kv_heads + kvh) * HD + d4 * 4);
+                uint16_t b4[4] = {df2_f32_to_bf16_rn(f.x), df2_f32_to_bf16_rn(f.y),
+                                  df2_f32_to_bf16_rn(f.z), df2_f32_to_bf16_rn(f.w)};
+                v = *reinterpret_cast<const uint2*>(b4);
+            }
+            reg[u] = v;
+        }
+    };
+    uint2 kreg[8], vreg[8];
+    fetch_bf(k_begin, kreg, kring_v, kblk);
+    for (int k0 = k_begin; k0 < k_end; k0 += 32) {
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
+            *reinterpret_cast<uint2*>(&KV.Ks[t * AS_H + d4 * 4]) = kreg[u];
+        }
+        if (tid < 32) {
+            const int k = k0 + tid;
+            kvalid[tid] = (tag == nullptr || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
+        }
+        fetch_bf(k0, vreg, vring_v, vblk);
+        __syncthreads();
+
+        df2_f8 sc_acc = df2_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int d = 0; d < HD; d += 16) {
+            const df2_bf8 qa = df2_ld_bf8(&Qs[(q_tile + l16) * AS_H + d + hi * 8]);
+            const df2_bf8 kb = df2_ld_bf8(&KV.Ks[(k_tile + l16) * AS_H + d + hi * 8]);
+            sc_acc = df2_wmma_bf16_g12(qa, kb, sc_acc);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qi = q_tile + 8 * hi + i;
+            const int t = k_tile + l16;
+            const int k = k0 + t;
+            const int row = qi >> 2;
+            bool ok = k < nkeys;
+            if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];
+            else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
+            Sc[qi * 33 + t] = ok ? sc_acc[i] : -INFINITY;
+        }
+        __syncthreads();
+
+        {
+            const int qi = tid >> 2, sub = tid & 3;
+            float v[8], tmax = -INFINITY;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) { v[u] = Sc[qi * 33 + sub * 8 + u]; tmax = fmaxf(tmax, v[u]); }
+            tmax = fmaxf(tmax, s26ts::xmov<1>(tmax));
+            tmax = fmaxf(tmax, s26ts::xmov<2>(tmax));
+            const float m_old = m_s[qi];
+            const float mn = fmaxf(m_old, tmax);
+            const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
+            float psum = 0.0f;
+            uint16_t pb[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const float p = v[u] == -INFINITY ? 0.0f : __expf(v[u] - mn);
+                pb[u] = df2_f32_to_bf16_rn(p);
+                psum += p;
+            }
+            *reinterpret_cast<uint4*>(&Ps[qi * PS_H + sub * 8]) = *reinterpret_cast<const uint4*>(pb);
+            psum += s26ts::xmov<1>(psum);
+            psum += s26ts::xmov<2>(psum);
+            if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
+            const uint2 v = vreg[u];
+            KV.Vt[(d4 * 4 + 0) * VS_H + t] = (uint16_t) (v.x & 0xFFFFu);
+            KV.Vt[(d4 * 4 + 1) * VS_H + t] = (uint16_t) (v.x >> 16);
+            KV.Vt[(d4 * 4 + 2) * VS_H + t] = (uint16_t) (v.y & 0xFFFFu);
+            KV.Vt[(d4 * 4 + 3) * VS_H + t] = (uint16_t) (v.y >> 16);
+        }
+        if (k0 + 32 < k_end) fetch_bf(k0 + 32, kreg, kring_v, kblk);
+        __syncthreads();
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float cr = corr_s[q_tile + 8 * hi + i];
+#pragma unroll
+            for (int dt = 0; dt < 4; ++dt) O[dt][i] *= cr;
+        }
+        const df2_bf8 pa0 = df2_ld_bf8(&Ps[(q_tile + l16) * PS_H + 0 + hi * 8]);
+        const df2_bf8 pa1 = df2_ld_bf8(&Ps[(q_tile + l16) * PS_H + 16 + hi * 8]);
+#pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            const df2_bf8 vb0 = df2_ld_bf8(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 0 + hi * 8]);
+            const df2_bf8 vb1 = df2_ld_bf8(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 16 + hi * 8]);
+            O[dt] = df2_wmma_bf16_g12(pa0, vb0, O[dt]);
+            O[dt] = df2_wmma_bf16_g12(pa1, vb1, O[dt]);
+        }
+    }
+    __syncthreads();
+    if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) {
+        const int col = d_base + dt * 16 + l16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qi = q_tile + 8 * hi + i;
+            pbase[(size_t) qi * 130 + 2 + col] = O[dt][i];
+        }
+    }
+#else
+    (void) q; (void) kring_v; (void) vring_v; (void) kblk; (void) vblk; (void) anchor_pos;
+    (void) kv_heads; (void) groups_per_kv; (void) ring_slots; (void) window; (void) part; (void) tag; (void) epoch_ptr;
+    (void) causal;
+    __builtin_trap();
+#endif
+}
+
 #endif  // __HIP_PLATFORM_AMD__
 
 // Clean-room MIT sm_80+ BF16 Tensor Core DFlash2 attention (Ampere RTX 3090 + Blackwell RTX 5090).
@@ -1252,6 +1479,133 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
 }
 
 // Clean-room MIT sm_80+ batched INT8 Tensor Core DFlash2 GEMM for arbitrary ncols (prefill context updates):
+#if defined(__HIP_PLATFORM_AMD__)
+// sasasin-rdna4: Wave32 INT8 WMMA (16x16x32 iu8) DFlash2 Q4_0 / Q8_0 GEMM for gfx12 (RDNA4, 383 TOPS).
+// Exact signed (q - 8) * xq integer dot product; 16 output rows x ncols (<= 8) per 128-thread CTA, 4-warp K-split.
+typedef int df2_i4 __attribute__((ext_vector_type(4)));
+typedef int df2_i8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ uint32_t df2_u4x4_to_s8x4_g12(uint32_t q) {
+    return (q & 0x07070707u) | ((~q & 0x08080808u) * 0x1Fu);
+}
+__device__ __forceinline__ df2_i8 df2_wmma_i8_k32_g12(df2_i4 a, df2_i4 b, df2_i8 c) {
+#if STRATA_DF2_WMMA_GFX12
+#if __has_builtin(__builtin_amdgcn_wmma_i32_16x16x32_iu8_w32_gfx12)
+    return __builtin_amdgcn_wmma_i32_16x16x32_iu8_w32_gfx12(true, a, true, b, c, false);
+#else
+    typedef int df2_i2 __attribute__((ext_vector_type(2)));
+    df2_i2 a0 = {a[0], a[1]}, a1 = {a[2], a[3]};
+    df2_i2 b0 = {b[0], b[1]}, b1 = {b[2], b[3]};
+    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, c, false);
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, c, false);
+#endif
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+
+template <bool Q4>
+__global__ void __launch_bounds__(128) gemm_wmma_gfx12_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
+                                                              const float* __restrict__ xd, int n_in, int ncols) {
+#if STRATA_DF2_WMMA_GFX12
+    __shared__ alignas(16) int8_t s_xq[8][512];   // 4,096 B
+    __shared__ float s_xd[8][16];                 //   512 B
+    __shared__ float s_out[4][16][8];             // 2,048 B
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+
+    const int row_g = blockIdx.x * 16;
+    const Df2Seg sg = df2_pick(segs, row_g);
+    const int row0 = row_g - sg.row0;
+    const int nb = n_in >> 5;
+    const int steps = nb >> 4;
+
+    const uint8_t* base_q0 = reinterpret_cast<const uint8_t*>(sg.q) + (size_t) row0 * (Q4 ? (n_in >> 1) : n_in);
+    const uint8_t* base_q1 = base_q0 + (size_t) 8 * (Q4 ? (n_in >> 1) : n_in);
+    const __half* base_d0 = sg.d + (size_t) row0 * nb;
+    const __half* base_d1 = base_d0 + (size_t) 8 * nb;
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int n_in_i4 = n_in >> 4;
+    const int4* xq4 = reinterpret_cast<const int4*>(xq);
+    const df2_i8 zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int st = 0; st < steps; ++st) {
+        const int tot_i4 = ncols * 32;
+        for (int i = tid; i < tot_i4; i += 128) {
+            const int c = i >> 5;
+            const int k4 = i & 31;
+            *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) = xq4[(size_t) c * n_in_i4 + st * 32 + k4];
+        }
+        if (tid < ncols * 16) {
+            const int c = tid >> 4;
+            const int bi = tid & 15;
+            s_xd[c][bi] = xd[(size_t) c * nb + st * 16 + bi];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int bi = warp + s * 4;
+            df2_i4 a;
+            if constexpr (Q4) {
+                const uint8_t* pq = (l16 < 8)
+                    ? (base_q0 + (size_t) st * 2048 + l16 * 256 + bi * 16 + hi * 8)
+                    : (base_q1 + (size_t) st * 2048 + (l16 - 8) * 256 + bi * 16 + hi * 8);
+                const uint2 r = *reinterpret_cast<const uint2*>(pq);
+                a[0] = (int) df2_u4x4_to_s8x4_g12(r.x & 0x0F0F0F0Fu);
+                a[1] = (int) df2_u4x4_to_s8x4_g12((r.x >> 4) & 0x0F0F0F0Fu);
+                a[2] = (int) df2_u4x4_to_s8x4_g12(r.y & 0x0F0F0F0Fu);
+                a[3] = (int) df2_u4x4_to_s8x4_g12((r.y >> 4) & 0x0F0F0F0Fu);
+            } else {
+                const uint8_t* pq = (l16 < 8)
+                    ? (base_q0 + (size_t) st * 4096 + l16 * 512 + bi * 32 + hi * 16)
+                    : (base_q1 + (size_t) st * 4096 + (l16 - 8) * 512 + bi * 32 + hi * 16);
+                const uint4 v = *reinterpret_cast<const uint4*>(pq);
+                a = __builtin_bit_cast(df2_i4, v);
+            }
+            const float my_dw = __half2float((l16 < 8) ? base_d0[(size_t) st * 128 + l16 * 16 + bi]
+                                                       : base_d1[(size_t) st * 128 + (l16 - 8) * 16 + bi]);
+            df2_i4 b = {0, 0, 0, 0};
+            if (l16 < ncols) {
+                const uint4 bv = *reinterpret_cast<const uint4*>(&s_xq[l16][bi * 32 + hi * 16]);
+                b = __builtin_bit_cast(df2_i4, bv);
+            }
+            const df2_i8 d = df2_wmma_i8_k32_g12(a, b, zero8);
+            const float dx = (l16 < ncols) ? s_xd[l16][bi] : 0.0f;
+            const int rbase = hi * 8;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float dw = __shfl(my_dw, rbase + i);
+                if (l16 < ncols) acc[i] = fmaf(dw * dx, (float) d[i], acc[i]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (l16 < ncols) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s_out[warp][hi * 8 + i][l16] = acc[i];
+    }
+    __syncthreads();
+
+    const int r = tid >> 3;
+    const int c = tid & 7;
+    if (c < ncols) {
+        const float sum = (s_out[0][r][c] + s_out[1][r][c]) + (s_out[2][r][c] + s_out[3][r][c]);
+        sg.y[(size_t) c * sg.n_out + row0 + r] = sum;
+    }
+#else
+    (void) segs; (void) xq; (void) xd; (void) n_in; (void) ncols;
+    __builtin_trap();
+#endif
+}
+#endif  // __HIP_PLATFORM_AMD__
 // each 128-thread CTA owns 16 output rows x up to 64 columns, reading weights ONCE per 64 tokens (8x fewer weight loads!).
 template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
@@ -1563,7 +1917,7 @@ __global__ void kv_ring_kernel(const float* kin_, const float* vin_, const float
 __global__ void kv_ring_bf16_kernel(const float* kin_, const float* vin_, const float* gk, const int32_t* pos_,
                                     const float* table_, uint16_t* kring_, uint16_t* vring_, int slots, int heads, float eps,
                                     int64_t* tag_, const int32_t* epoch_ptr_) {
-#if STRATA_DF2_TC_SM80
+#if STRATA_DF2_TC_SM80 || defined(__HIP_PLATFORM_AMD__)
     const float* DF2_PDL_RESTRICT kin = kin_;
     const float* DF2_PDL_RESTRICT vin = vin_;
     const int32_t* DF2_PDL_RESTRICT pos = pos_;
@@ -1591,11 +1945,16 @@ __global__ void kv_ring_bf16_kernel(const float* kin_, const float* vin_, const 
     const size_t at = ((size_t) h * slots + slot) * HD + d;
     const float kval = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
     const float vval = vin[((size_t) r * heads + h) * HD + d];
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint16_t ku = df2_f32_to_bf16_rn(kval);
+    const uint16_t vu = df2_f32_to_bf16_rn(vval);
+#else
     const __nv_bfloat16 kb = __float2bfloat16_rn(kval);
     const __nv_bfloat16 vb = __float2bfloat16_rn(vval);
     uint16_t ku, vu;
     memcpy(&ku, &kb, 2);
     memcpy(&vu, &vb, 2);
+#endif
     pdl_trigger();
     kring[at] = ku;
     vring[at] = vu;
@@ -1915,6 +2274,11 @@ __global__ void select_walk_kernel(const float* pair_sc_, const int32_t* tok_, i
     pdl_trigger();
 }
 
+__global__ void add_row_kernel(float* __restrict__ dst, const float* __restrict__ src, int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) dst[i] += src[i];
+}
+
 __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
@@ -2028,7 +2392,11 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 }
 
 bool df2_bf16_ring_supported() {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__)
+    const char* e = std::getenv("STRATA_DF2_BF16_RING");
+    if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
+    return df2_attn_wmma_enabled() && df2_dev_is_gfx12_hip();
+#elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     if (const char* e = std::getenv("STRATA_DF2_BF16_RING"); e && e[0] == '0') return false;
     int dev = 0;
     return df2_attn_tc_env_ok() && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev);
@@ -2047,6 +2415,13 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(__HIP_PLATFORM_AMD__)
     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
+        if (df2_dev_is_gfx12_hip()) {
+            attn_part_wmma_gfx12_kernel<false><<<grid, 128, 0, st>>>(q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
+            check("attn_part_wmma_gfx12");
+            launch_pdl(attn_merge_kernel<true>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
+            check("attn_merge");
+            return;
+        }
         attn_part_wmma_gfx11_kernel<<<grid, 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
         check("attn_part_wmma_gfx11");
     } else
@@ -2071,7 +2446,18 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                         int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
                         const int64_t* tag, const int32_t* epoch, bool causal) {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__)
+    const int groups = q_heads / 4;
+    if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads)
+        throw std::invalid_argument("df2_attention_bf16: each KV head must serve whole groups of four query heads");
+    const int groups_per_kv = groups / kv_heads;
+    const dim3 grid(groups, kDf2MaxChunks);
+    cudaStream_t st = (cudaStream_t) stream;
+    attn_part_wmma_gfx12_kernel<true><<<grid, 128, 0, st>>>(q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
+    check("attn_part_wmma_gfx12_bf16");
+    launch_pdl(attn_merge_kernel<true>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
+    check("attn_merge_bf16");
+#elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     const int groups = q_heads / 4;
     if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads)
         throw std::invalid_argument("df2_attention_bf16: each KV head must serve whole groups of four query heads");
@@ -2111,7 +2497,7 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 
 void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
                       int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__) || (!defined(STRATA_USE_HIP) && !defined(__HIPCC__))
     launch_pdl(kv_ring_bf16_kernel, dim3(rows, heads), dim3(HD), 0, (cudaStream_t) stream, kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
     check("kv_ring_bf16");
 #else
@@ -2230,7 +2616,25 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         }
         return;
     }
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool g12_wmma_gemm_on = [] {
+        const char* e = std::getenv("STRATA_DF2_WMMA_GEMM");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS");
+        return !(off12 != nullptr && off12[0] == '0');
+    }();
+    if (g_gemm_variant == 0 && (rows & 15) == 0 && g12_wmma_gemm_on && (prefer_tc || (ncols >= 2 && rows >= 1024)) && df2_dev_is_gfx12_hip()) {
+        if (mats[0].q4) {
+            gemm_wmma_gfx12_kernel<true><<<dim3(rows / 16), dim3(128), 0, st>>>(segs, xqp, xd, n_in, ncols);
+            check("gemm4_wmma_gfx12");
+        } else {
+            gemm_wmma_gfx12_kernel<false><<<dim3(rows / 16), dim3(128), 0, st>>>(segs, xqp, xd, n_in, ncols);
+            check("gemm8_wmma_gfx12");
+        }
+        return;
+    }
+    (void) prefer_tc;
+#elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     static const bool tc_gemm_env = [] {
         const char* e = std::getenv("STRATA_DF2_GEMM_TC");
         return e != nullptr && e[0] != '\0' && e[0] != '0';
@@ -2351,6 +2755,11 @@ void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void*
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
     launch_pdl(rms_quant_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd);
     check("rms_quant");
+}
+
+void df2_add_row(float* dst, const float* src, int N, void* stream) {
+    add_row_kernel<<<(N + 255) / 256, 256, 0, (cudaStream_t) stream>>>(dst, src, N);
+    check("add_row");
 }
 
 void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream) {

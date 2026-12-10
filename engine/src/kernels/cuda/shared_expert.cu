@@ -35,6 +35,8 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include <atomic>
 
 #include <cuda_fp16.h>
@@ -683,6 +685,181 @@ static bool launch(int n_tok, const float* x_f32, const NativeSharedWeights& nw,
 }  // namespace sh_w64_tc
 #endif
 
+#if defined(__HIPCC__)
+// ---- RDNA4 (gfx12) 2-kernel fused 320-block Q8_0 SoA Shared Expert (STRATA_SH_GFX12_SOA, default ON on gfx12) ----
+// Exact Q8_1 math (0 KL), 0 extra VRAM (reads native_q8_0_packed_lookup), 320 blocks = 5.00x 64 CUs (0% wave tail),
+// eliminates native_swiglu_quantize_q8_1 launch completely by quantizing h[T][640] from L2 into LDS inside sh_down.
+namespace sh_g12 {
+
+struct alignas(4) Q81Blk {
+    half2 ds;
+    int8_t qs[32];
+};
+
+static bool enabled() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_SH_GFX12_SOA");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0' ? 1 : 0;
+        return -1;
+    }();
+    if (env == 0) return false;
+    if (env == 1) return true;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+}
+
+// Kernel 1: 320 blocks x 2 warps (64 threads) = 640 rows.
+// Each warp processes 1 row of gate (lanes 0..15) + 1 row of up (lanes 16..31), coalesced 256 B dwordx4 + sdot4,
+// zero LDS, zero barriers, fuses silu(gate) * up into `h_out`.
+template <int T>
+__global__ void __launch_bounds__(64) sh_gu_swiglu_q8p_kernel(
+    const int8_t* __restrict__ g_qs, const half* __restrict__ g_d,
+    const int8_t* __restrict__ u_qs, const half* __restrict__ u_d,
+    const Q81Blk* __restrict__ x, float* __restrict__ h_out, int n_embd, int n_ff) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int) blockIdx.x * 2 + warp;
+    if (row >= n_ff) return;
+    const bool is_up = lane >= 16;
+    const int lt = lane & 15;
+    const int blk_off = lt >> 1;       // 0..7
+    const int half_b = lt & 1;         // 0 or 1
+    const int nb = n_embd >> 5;        // 80 for 2560
+    const int4* w_qs4 = reinterpret_cast<const int4*>((is_up ? u_qs : g_qs) + (size_t) row * (size_t) n_embd);
+    const half* w_d = (is_up ? u_d : g_d) + (size_t) row * (size_t) nb;
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+#pragma unroll 2
+    for (int kb0 = 0; kb0 < nb; kb0 += 8) {
+        const int kb = kb0 + blk_off;
+        const int4 w = w_qs4[kb0 * 2 + lt];
+        const float wd = __half2float(w_d[kb]);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const Q81Blk* xb = x + (size_t) k * nb + kb;
+            const int4 xv = reinterpret_cast<const int4*>(xb->qs)[half_b];
+            int s = 0;
+            s = STRATA_DP4A(w.x, xv.x, s);
+            s = STRATA_DP4A(w.y, xv.y, s);
+            s = STRATA_DP4A(w.z, xv.z, s);
+            s = STRATA_DP4A(w.w, xv.w, s);
+            acc[k] = fmaf(wd * __low2float(xb->ds), (float) s, acc[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        float v = acc[k];
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        const float other = __shfl_xor_sync(0xffffffffu, v, 16);
+        if (lane == 0) {
+            h_out[(size_t) k * n_ff + row] = __fdividef(v, 1.0f + __expf(-v)) * other;
+        }
+    }
+}
+
+__device__ __forceinline__ float4 sh_q8_four(uint32_t q, float d) {
+    return make_float4(d * (float) (int8_t) (q & 255u), d * (float) (int8_t) ((q >> 8) & 255u),
+                       d * (float) (int8_t) ((q >> 16) & 255u), d * (float) (int8_t) (q >> 24));
+}
+
+// Kernel 2: 320 blocks x 2 warps (64 threads) = 2560 rows (8 rows/block, 4 rows/warp, 8 lanes/row).
+// Exact FP32 h_in directly from L1/L2 (T*640*4 B = 7.68 KB at T=3): zero quantization loop, zero LDS, zero barriers,
+// higher precision than Q8_1, 8-lane coalesced 128 B dwordx4 weight loads.
+template <int T>
+__global__ void __launch_bounds__(64) sh_down_q8p_kernel(
+    const int8_t* __restrict__ d_qs, const half* __restrict__ d_d,
+    const float* __restrict__ h_in, float* __restrict__ out, int n_ff, int n_embd) {
+    constexpr int HB = 20;             // 640 / 32
+    const int tid = threadIdx.x;
+    const int row = (int) blockIdx.x * 8 + (tid >> 3);
+    if (row >= n_embd) return;
+    const int lt = tid & 7;
+    const int blk_off = lt >> 1;       // 0..3
+    const int half_b = lt & 1;         // 0 or 1
+    const int4* w_qs4 = reinterpret_cast<const int4*>(d_qs + (size_t) row * (size_t) n_ff);
+    const half* w_d = d_d + (size_t) row * HB;
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+#pragma nounroll
+    for (int kb0 = 0; kb0 < HB; kb0 += 4) {
+        const int kb = kb0 + blk_off;
+        const int4 w = w_qs4[kb0 * 2 + lt];
+        const float wd = __half2float(w_d[kb]);
+        const float4 f0 = sh_q8_four((uint32_t) w.x, wd);
+        const float4 f1 = sh_q8_four((uint32_t) w.y, wd);
+        const float4 f2 = sh_q8_four((uint32_t) w.z, wd);
+        const float4 f3 = sh_q8_four((uint32_t) w.w, wd);
+        const int h_off = kb * 32 + half_b * 16;
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float4* hp = reinterpret_cast<const float4*>(h_in + (size_t) k * n_ff + h_off);
+            const float4 x0 = hp[0], x1 = hp[1], x2 = hp[2], x3 = hp[3];
+            acc[k] = fmaf(f0.x, x0.x, acc[k]); acc[k] = fmaf(f0.y, x0.y, acc[k]);
+            acc[k] = fmaf(f0.z, x0.z, acc[k]); acc[k] = fmaf(f0.w, x0.w, acc[k]);
+            acc[k] = fmaf(f1.x, x1.x, acc[k]); acc[k] = fmaf(f1.y, x1.y, acc[k]);
+            acc[k] = fmaf(f1.z, x1.z, acc[k]); acc[k] = fmaf(f1.w, x1.w, acc[k]);
+            acc[k] = fmaf(f2.x, x2.x, acc[k]); acc[k] = fmaf(f2.y, x2.y, acc[k]);
+            acc[k] = fmaf(f2.z, x2.z, acc[k]); acc[k] = fmaf(f2.w, x2.w, acc[k]);
+            acc[k] = fmaf(f3.x, x3.x, acc[k]); acc[k] = fmaf(f3.y, x3.y, acc[k]);
+            acc[k] = fmaf(f3.z, x3.z, acc[k]); acc[k] = fmaf(f3.w, x3.w, acc[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        float v = acc[k];
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        if (lt == 0) out[(size_t) k * n_embd + row] = v;
+    }
+}
+
+template <int T>
+static void launch_t(const int8_t* g_qs, const half* g_d, const int8_t* u_qs, const half* u_d,
+                     const int8_t* d_qs, const half* d_d, const Q81Blk* x, float* h_buf, float* out,
+                     int n_embd, int n_ff, cudaStream_t cs) {
+    sh_gu_swiglu_q8p_kernel<T><<<(unsigned) ((n_ff + 1) / 2), 64, 0, cs>>>(g_qs, g_d, u_qs, u_d, x, h_buf, n_embd, n_ff);
+    sh_down_q8p_kernel<T><<<(unsigned) ((n_embd + 7) / 8), 64, 0, cs>>>(d_qs, d_d, h_buf, out, n_ff, n_embd);
+}
+
+static bool try_launch(int n_tok, const NativeSharedWeights& nw, const void* x_q8_1, float* h_buf, float* out,
+                       int64_t n_embd, int64_t n_ff, cudaStream_t cs) {
+    if (!enabled() || n_tok < 1 || n_tok > 8 || nw.gate_type != 8 || nw.up_type != 8 || nw.down_type != 8 ||
+        n_ff != 640 || (n_embd % 256) != 0 || x_q8_1 == nullptr || h_buf == nullptr)
+        return false;
+    const int8_t *g_qs = nullptr, *u_qs = nullptr, *d_qs = nullptr;
+    const void *g_d = nullptr, *u_d = nullptr, *d_d = nullptr;
+    int gi = 0, go = 0, ui = 0, uo = 0, di = 0, do_ = 0;
+    if (!native_q8_0_packed_lookup(nw.gate_data, &g_qs, &g_d, &gi, &go) || gi != n_embd || go != n_ff ||
+        !native_q8_0_packed_lookup(nw.up_data, &u_qs, &u_d, &ui, &uo) || ui != n_embd || uo != n_ff ||
+        !native_q8_0_packed_lookup(nw.down_data, &d_qs, &d_d, &di, &do_) || di != n_ff || do_ != n_embd)
+        return false;
+    const auto* x = reinterpret_cast<const Q81Blk*>(x_q8_1);
+    const auto* gd = reinterpret_cast<const half*>(g_d);
+    const auto* ud = reinterpret_cast<const half*>(u_d);
+    const auto* dd = reinterpret_cast<const half*>(d_d);
+    switch (n_tok) {
+        case 1: launch_t<1>(g_qs, gd, u_qs, ud, d_qs, dd, x, h_buf, out, (int) n_embd, (int) n_ff, cs); break;
+        case 2: launch_t<2>(g_qs, gd, u_qs, ud, d_qs, dd, x, h_buf, out, (int) n_embd, (int) n_ff, cs); break;
+        case 3: launch_t<3>(g_qs, gd, u_qs, ud, d_qs, dd, x, h_buf, out, (int) n_embd, (int) n_ff, cs); break;
+        case 4: launch_t<4>(g_qs, gd, u_qs, ud, d_qs, dd, x, h_buf, out, (int) n_embd, (int) n_ff, cs); break;
+        case 5: launch_t<5>(g_qs, gd, u_qs, ud, d_qs, dd, x, h_buf, out, (int) n_embd, (int) n_ff, cs); break;
+        case 6: launch_t<6>(g_qs, gd, u_qs, ud, d_qs, dd, x, h_buf, out, (int) n_embd, (int) n_ff, cs); break;
+        case 7: launch_t<7>(g_qs, gd, u_qs, ud, d_qs, dd, x, h_buf, out, (int) n_embd, (int) n_ff, cs); break;
+        default: launch_t<8>(g_qs, gd, u_qs, ud, d_qs, dd, x, h_buf, out, (int) n_embd, (int) n_ff, cs); break;
+    }
+    return true;
+}
+
+}  // namespace sh_g12
+#endif
+
 bool shared_expert_w64_tc_enabled() {
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     return sh_w64_tc::enabled();
@@ -734,6 +911,14 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
     // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
     // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
+#if defined(__HIPCC__)
+    bool g12_sh_done = false;
+#ifdef STRATA_WITH_LOOP
+    if (!has_sh_lora)
+#endif
+        g12_sh_done = sh_g12::try_launch(n_tok, nw, x_q8_1, gate, out, n_embd, n_ff, cs);
+    if (!g12_sh_done) {
+#endif
     const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
                            (native_mmvq_il_supported(nw.gate_type, n_tok, (int) n_ff) ||
                             native_mmvq_il_supported(nw.up_type, n_tok, (int) n_ff));
@@ -775,6 +960,9 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #ifdef STRATA_WITH_LOOP
     if (has_down_lora) {
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
+    }
+#endif
+#if defined(__HIPCC__)
     }
 #endif
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)

@@ -29,6 +29,16 @@ int64_t serve_hold_remaining(int accepted, int64_t produced, int64_t max_new, in
     return cap;
 }
 
+// sasasin: GEN think_temperature=F think_end=ID (phase-aware sampling): the window that emits ID ends with it, so the rows after
+// it - sampled with the thinking block's temperature - go like rejected drafts and the next window samples with the answer's.
+// The rows a window keeps of `accepted`: up to and including the first ID, else all of them.
+template<class Token>
+int serve_phase_bound(int accepted, int64_t id, const Token* outputs) {
+    for (int i = 0; i < accepted; ++i)
+        if (static_cast<int64_t>(outputs[i]) == id) return i + 1;
+    return accepted;
+}
+
 // --batch slot (P2b): the same hold for one slot of the batch windows.  A slot emits through windows of its own (one row, or one
 // row plus its accepted proposals), so the hold is a per-slot state: on until ID is emitted, n = the emitted tokens (counted from
 // the request's start, the admission's first token included) after which the slot ends with finish "hold" and its sessions at exactly

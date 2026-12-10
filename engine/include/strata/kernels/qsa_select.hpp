@@ -69,12 +69,18 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
 bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 
+/// Pre-convert pooled indexer keys [n_blocks, idx_dim] from FP32 to FP16 into caller-provided scratch
+/// (e.g. m.attn before attention runs) so qsa_block_scores_tc reads 2x less key bandwidth with zero extra VRAM.
+/// Returns true if dst_f16 was populated on gfx12; false elsewhere (caller passes nullptr to qsa_block_scores_tc).
+bool qsa_pooled_to_f16(const float* pooled, int64_t n_blocks, void* dst_f16, uint64_t dst_bytes, void* stream);
+
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
 /// On AMD it is the gfx12 (RDNA4) WMMA kernel (a three-way bf16 split, six products); false on any other AMD target.
 /// On CUDA below sm_80 (no TF32 tensor cores) it is an FP32 tiled kernel, also not bitwise, and only with STRATA_SELECT_SIMT=1 (otherwise false).
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                         const void* pooled_f16 = nullptr);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -94,6 +100,13 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 /// STRATA_TOPK_OLD=1: the same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
+/// sasasin (tests): qsa_block_topk's ids from the scores and given group maxima (gk[query * gstride + g]: the largest
+/// order key of blocks 8 g .. 8 g + 7 below the query's n_bid), as STRATA_TOPK_GMAX=1 takes them from the WMMA scorer.
+void qsa_block_topk_gmax_test(const float* scores, const uint32_t* gk, int64_t gstride, const int32_t* steps, int64_t nq,
+                              int64_t max_blocks, int64_t cap, int32_t* ids, void* stream);
+/// sasasin (tests): STRATA_TOPK_BATCH=4's paths so far: queries, from the group maxima, gathered on the second read, and
+/// counted and emitted from memory.
+void qsa_topk_two_stats(unsigned long long out[4]);
 
 /// The long-context decode select (the verifier's STRATA_SELECT_LONG=1 windows; CUDA builds with
 /// STRATA_EXPERIMENTAL_SM60, elsewhere the plain calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with

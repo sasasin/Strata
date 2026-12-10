@@ -724,7 +724,11 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             }
         }
         wait_prefetches();
-        if (strata::core::rdna23_cpu_active() && n >= 512) {   // (false on a refused card and in a CUDA build: generate.cpp clears the gate)
+        static const bool ple_dedup_env = [] {
+            const char* v = std::getenv("STRATA_PLE_DEDUP");
+            return v != nullptr && v[0] == '1';
+        }();
+        if ((strata::core::rdna23_cpu_active() || ple_dedup_env) && n >= 512) {   // (false on a refused card and in a CUDA build unless STRATA_PLE_DEDUP=1)
             std::vector<uint32_t> unique_rows;
             unique_rows.reserve(n);
             std::vector<uint32_t> row_map(n);
@@ -935,19 +939,71 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 
 bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
+    if (impl_->fmt == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    auto write_pos_zero = [](uint8_t* o) {
+        // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to +0.0f
+        // on the device, where all-zero bytes would decode to -0.0f (scale 0 times code 0's value -127)
+        for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+            uint8_t* blk = o + (size_t) b * 18;
+            std::memset(blk, 0, 2);
+            std::memset(blk + 2, 0x88, 16);
+        }
+    };
+    if (impl_->mode == PleIo::Direct) {
+        if (impl_->pending || !impl_->reader.is_open() || n == 0) return false;
+        const_cast<PleTable*>(this)->wait_prefetches();
+        constexpr uint32_t kOob = 0xFFFFFFFFu;
+        std::vector<uint32_t> unique_rows;
+        unique_rows.reserve(n);
+        std::vector<uint32_t> row_map(n);
+        size_t cap = 1024;
+        while (cap < n * 2) cap <<= 1;
+        const uint32_t mask = (uint32_t) (cap - 1);
+        std::vector<uint32_t> ht_key(cap, 0xFFFFFFFFu), ht_val(cap, 0u);
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t r = rows[i];
+            if (r >= impl_->n_rows) {
+                row_map[i] = kOob;
+                continue;
+            }
+            uint32_t h = (r * 0x9e3779b1u) & mask;
+            for (;;) {
+                const uint32_t k = ht_key[h];
+                if (k == 0xFFFFFFFFu) {
+                    const uint32_t idx = (uint32_t) unique_rows.size();
+                    ht_key[h] = r;
+                    ht_val[h] = idx;
+                    unique_rows.push_back(r);
+                    row_map[i] = idx;
+                    break;
+                }
+                if (k == r) {
+                    row_map[i] = ht_val[h];
+                    break;
+                }
+                h = (h + 1u) & mask;
+            }
+        }
+        std::vector<uint8_t> raw(unique_rows.size() * PLE_ROW_BYTES);
+        if (!unique_rows.empty()) {
+            std::string err;
+            const auto ticket = impl_->reader.issue(unique_rows.data(), unique_rows.size(), raw.data());
+            if (!impl_->reader.collect(ticket, err)) return false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t* o = out + i * PLE_ROW_BYTES;
+            if (row_map[i] == kOob) write_pos_zero(o);
+            else std::memcpy(o, raw.data() + (size_t) row_map[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        }
+        impl_->bytes_read += (uint64_t) unique_rows.size() * PLE_ROW_BYTES;
+        return true;
+    }
+    if (impl_->data == nullptr) return false;
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
-        if (rows[i] >= impl_->n_rows) {
-            // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to +0.0f
-            // on the device, where all-zero bytes would decode to -0.0f (scale 0 times code 0's value -127)
-            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
-                uint8_t* blk = o + (size_t) b * 18;
-                std::memset(blk, 0, 2);
-                std::memset(blk + 2, 0x88, 16);
-            }
-        } else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        if (rows[i] >= impl_->n_rows) write_pos_zero(o);
+        else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
     }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
     return true;

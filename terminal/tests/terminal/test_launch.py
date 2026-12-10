@@ -338,7 +338,7 @@ class RunConfig(unittest.TestCase):
         self.assertNotIn("idle_unload_s", plain)
         lazy = derive_config({**self.BASE, "vision": True}, S.LaunchSettings(), bool_flags=frozenset(),
                              prev={**self.BASE, "lazy_load": True})
-        self.assertNotIn("lazy_load", lazy)                                       # lazy loading is text-only; the page itself refuses it for a picture model
+        self.assertIs(lazy["lazy_load"], True)                                    # server.py supports lazy loading with vision (#673)
 
     Q4_BASE = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "port": 8095, "env": {}, "drafting": "off",
                "args": ["--model", "Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768", "--kv", "int8"], "effort": "high", "thinking": "on"}
@@ -398,6 +398,21 @@ class RunConfig(unittest.TestCase):
         self.assertNotIn("idle_unload_s", cfg)                                    # "off": never unload
         with self.assertRaises(LaunchError):
             derive_config(self.BASE, S.LaunchSettings(extra={"--idle-unload": "soon"}), bool_flags=frozenset())
+
+    def test_lazy_load_from_a_flag_is_a_server_setting_not_an_engine_option(self):
+        # The engine knows no --lazy-load; serve/server.py reads "lazy_load" from the run config (including with vision).
+        base_vision = {**self.BASE, "vision": {"gpu": True}}
+        for pair in ("lazy-load=on", "lazy_load=on", "lazy-load=true", "lazy-load=1", "lazy-load"):
+            cfg = derive_config(base_vision, S.LaunchSettings(extra=S.settings_from_pairs([pair])), bool_flags=frozenset())
+            self.assertIs(cfg["lazy_load"], True, pair)
+            self.assertNotIn("--lazy-load", cfg["args"], pair)
+        prev = {**base_vision, "lazy_load": True}
+        for pair in ("lazy-load=off", "lazy-load=false", "lazy-load=0", "lazy-load=none"):
+            cfg = derive_config(base_vision, S.LaunchSettings(extra=S.settings_from_pairs([pair])), bool_flags=frozenset(), prev=prev)
+            self.assertNotIn("lazy_load", cfg, pair)
+            self.assertNotIn("--lazy-load", cfg["args"], pair)
+        with self.assertRaises(LaunchError):
+            derive_config(base_vision, S.LaunchSettings(extra={"--lazy-load": "soon"}), bool_flags=frozenset())
 
     def test_settings_view_keys_are_all_carried_or_the_launchers_own(self):
         # serve/runconfig.py lists what the Settings view can write; the carry list must agree with it, key for key.

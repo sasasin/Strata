@@ -126,6 +126,7 @@ bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const
 /// allocation (the same byte count, staged through the host: no second copy); otherwise a packed copy as
 /// native_q8_0_sm60_pack makes. Either way native_q8_0_sm60_release must run before the caller frees the matrix.
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what);
+bool native_q8_0_gfx12_pack_in_place(void* weights, int n_in, int n_out);
 void native_q8_0_sm60_release(const void* weights);
 
 /// STRATA_Q6_PACKED=1 (opt-in): a packed copy of a Q6_K matrix (the output heads) - the same bytes as ql / qh /

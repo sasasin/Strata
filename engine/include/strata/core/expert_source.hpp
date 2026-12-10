@@ -818,14 +818,61 @@ public:
     /// The budget passed to `pin_cache_complement` is the automatic RAM copy's (the engine chose it because the expert
     /// arena did not fit), not --resident-budget-gib: the line printed when it is cut names no flag.  Set BEFORE it.
     void budget_is_automatic(bool automatic) { budget_automatic_ = automatic; }
+    /// Elastic segmented SysRAM complement (Linux, opt-in): back the RAM complement with independent `seg_bytes`
+    /// (e.g. 512 MiB) anonymous mmap + pinned segments so cold segments can be unregistered and unmapped on demand
+    /// (falling back to SSD file reads) and reloaded later via parallel O_DIRECT, and VRAM evictions can D2H-spill
+    /// into pinned RAM segments. 0 (default): existing single-arena complement, unchanged.
+    void set_ram_elastic(uint64_t seg_bytes) { ram_seg_req_ = seg_bytes; }
+    bool ram_elastic() const { return ram_elastic_active_; }
+    uint64_t ram_segment_bytes() const { return ram_seg_req_; }
+    uint64_t ram_mapped_bytes() const { return ram_mapped_bytes_; }
+    uint64_t ram_base_total_bytes() const { return ram_base_total_bytes_; }
+    uint64_t ram_spill_bytes() const { return ram_spill_bytes_; }
+    int64_t ram_mapped_base_segments() const;
+    int64_t ram_total_base_segments() const { return (int64_t) ram_base_count_; }
+    int64_t ram_spill_segments() const;
+    /// Between requests: release coldest mapped RAM segments (unpin + munmap, falling back to SSD) until at least
+    /// `release_target_bytes` have been returned to the OS or no segments remain. Returns bytes freed.
+    uint64_t shrink_ram_bytes(uint64_t release_target_bytes);
+    /// Between requests: reload up to `max_segs` unmapped base segments (hottest first) from the model files via
+    /// parallel O_DIRECT and pin them. Experts currently VRAM-resident (`host_res[idx] >= 0`) or already in a spill
+    /// segment are not overwritten. Returns bytes loaded (0 if none or error).
+    uint64_t grow_ram_segments(int max_segs, const int32_t* host_res, int64_t n_expert, std::string& err);
+    struct VramSpillItem {
+        int32_t layer = 0;
+        int32_t expert = 0;
+        const uint8_t* dev_ptr = nullptr;
+        uint64_t bytes = 0;
+    };
+    struct VramSpillStats {
+        int64_t spilled = 0;
+        int64_t already_ram = 0;
+        int64_t dropped_ssd = 0;
+        int64_t cold_demoted_segs = 0;
+        uint64_t spilled_bytes = 0;
+    };
+    /// Called immediately BEFORE ExpertCache::shrink unmaps VRAM segments: D2H-copy evicted GPU experts into pinned
+    /// 512 MiB RAM spill segments while honoring `sysram_keep_bytes` (demoting coldest base RAM segments to SSD first
+    /// to preserve hotness order; falling back to SSD if RAM cannot hold them).
+    bool spill_from_vram(const std::vector<VramSpillItem>& items, uint64_t sysram_keep_bytes,
+                         VramSpillStats& stats, std::string& err);
+    /// Called after ExpertCache::grow refills VRAM slots: drop those experts from any spill segments and immediately
+    /// unpin + munmap spill segments whose live count reaches zero. Returns RAM bytes freed.
+    uint64_t reclaim_spilled_experts(const std::vector<std::pair<int32_t, int32_t>>& returned_to_vram);
     void close();
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
-    uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
-    uint64_t resident_bytes() const { return complement_bytes_; }
+    uint64_t pinned_bytes() const { return ram_elastic_active_ ? ram_pinned_bytes_ : (complement_pinned_ ? complement_pin_limit_ : 0); }
+    uint64_t resident_bytes() const { return ram_elastic_active_ ? ram_mapped_bytes_ : complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
-    bool complement_ready() const { return complement_ready_; }
+    bool complement_ready() const { return complement_ready_.load(std::memory_order_acquire); }
+    bool complement_bg_active() const { return complement_bg_active_.load(std::memory_order_acquire); }
+    bool complement_planned() const { return complement_ready() || complement_bg_active(); }
+    void set_bg_paused(bool paused);
+    void set_bg_in_request(bool in_req);
+    void release_bg_after_ready();
+    void wait_complement_ready();
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
@@ -934,6 +981,27 @@ public:
     /// decode's choice: re-routed experts come back from it), the prompt path's batched stager reads (copy_blobs) go
     /// unbuffered instead - the same bytes, read in merged O_DIRECT requests.  False when not opened (and why).
     bool open_prompt_direct(std::string& why);
+    /// sasasin FASTLOAD (Linux, gfx12 default; STRATA_SASASIN_FASTLOAD=0 turns it off): the startup's reads - the GPU
+    /// cache's fill from the profile and the RAM copy - go through O_DIRECT fds of their own (merged AIO batches on
+    /// several threads), not through the mapping's page faults.  Nothing else reads through these fds, so the file
+    /// tier and the prompt path keep their mode.  The same bytes land in the same places.  False (and why) when the
+    /// files cannot be opened so; close_startup_direct when the startup's reads are done.
+    bool open_startup_direct(std::string& why);
+    void close_startup_direct();
+    bool startup_direct() const { return !sdirect_.empty(); }
+    /// FASTLOAD: the GPU cache's slots hold the plain blobs (the fast fill wrote them): pin_cache_complement may copy the
+    /// lend region's experts back from VRAM instead of reading them from the drive again.
+    void set_slot_copy_ok(bool ok) { slot_copy_ok_ = ok; }
+    /// FASTLOAD one pass (STRATA_SASASIN_ONEPASS): the GPU cache's slots were admitted but not written; pin_cache_complement
+    /// reads their blobs in the same pass as the RAM copy's (one sequential read of each layer instead of two passes over
+    /// it) and writes them into their slots.  `layers/experts/slots` are the admitted pairs.  cache_fill_deferred: still
+    /// pending (the copy did not run or failed): fill_deferred_now writes them the plain way.
+    void defer_cache_fill(ExpertCache* cache, const std::vector<int32_t>& layers, const std::vector<int32_t>& experts,
+                          const std::vector<int32_t>& slots);
+    bool cache_fill_deferred() const { return deferred_cache_ != nullptr; }
+    bool fill_deferred_now(std::string& err);
+    /// The blobs of these pairs into dst[i] through the startup fds (read_direct, one batch); false on a failed read.
+    bool read_startup_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) const;
     /// pp-opt (Windows, experts.bin, unbuffered): close the mapped view once startup no longer needs it.  NTFS runs
     /// the unbuffered reads of a mapped file one at a time - on a PCIe 4 NVMe (WD SN580) 2 MiB reads at queue depth
     /// 32 measured 2.35 GB/s with experts.bin mapped and 3.57 GB/s without.  After this every file read goes through
@@ -1136,7 +1204,7 @@ private:
     double async_fill_us_ = 0;
     /// #286: the blobs from the drive, unbuffered: every role's 4 KiB-aligned window is read at once (overlapped on
     /// Windows, io_submit on Linux) into this thread's aligned buffer, then copied into place.  False when a read fails.
-    bool read_direct(const Fill* fills, size_t n) const;
+    bool read_direct(const Fill* fills, size_t n, const std::vector<void*>* fds = nullptr) const;
     bool open_direct(std::string& why);
     /// Windows: experts.bin mapped again as `open` maps it (begin/end_startup_unbuffered).
     bool map_view(std::string& why);
@@ -1156,6 +1224,10 @@ private:
     int64_t verify_delay_ms_ = 0;                         ///< STRATA_BLOB_VERIFY_DELAY_SEC: hold verification off for the startup fill
     std::vector<std::string> paths_;          ///< the mapped files, as maps_
     std::vector<void*> pdirect_;              ///< open_prompt_direct: O_DIRECT fds for copy_blobs only
+    std::vector<void*> sdirect_;              ///< open_startup_direct: O_DIRECT fds for the startup's reads only
+    bool slot_copy_ok_ = false;               ///< set_slot_copy_ok
+    ExpertCache* deferred_cache_ = nullptr;   ///< defer_cache_fill
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> deferred_;   ///< per layer: (expert, slot) still to write
     std::vector<void*> direct_;               ///< #286: per file, an unbuffered handle (Windows) or O_DIRECT fd (Linux)
     uint64_t direct_sector_ = 4096;           ///< Windows FileStorageInfo hardware sector alignment (>= 4096)
     std::vector<int> role_file_;              ///< 3 x n_layers: index into maps_ / direct_
@@ -1292,12 +1364,64 @@ private:
     uint64_t complement_bytes_ = 0;
     std::vector<uint64_t> complement_offsets_;
     detail::ExchangeStorage exchange_storage_; // authoritative when active; original arenas still own memory
+    // Elastic segmented SysRAM complement (set_ram_elastic)
+    struct RamSegment {
+        uint8_t* host = nullptr;
+        const uint8_t* device = nullptr;
+        uint64_t bytes = 0;         ///< mmap'd size (page/2MiB aligned)
+        uint64_t used = 0;          ///< payload bytes packed inside
+        bool mapped = false;
+        bool pinned = false;
+        bool spill = false;         ///< true: dynamically allocated for VRAM eviction spill
+        int64_t live_entries = 0;   ///< active entries pointing into this segment (for spill reclaim)
+        std::vector<std::pair<uint32_t, uint32_t>> entries;   ///< (expert_index, offset_in_seg)
+    };
+    struct RamLoc {
+        int32_t seg = -1;
+        uint32_t off = 0;
+        uint32_t entry_idx = 0;
+    };
+    uint64_t ram_seg_req_ = 0;
+    bool ram_elastic_active_ = false;
+    bool ram_pin_req_ = true;
+    size_t ram_base_count_ = 0;
+    std::vector<RamSegment> ram_segs_;
+    std::vector<RamLoc> ram_loc_;
+    uint64_t ram_mapped_bytes_ = 0;
+    uint64_t ram_pinned_bytes_ = 0;
+    uint64_t ram_base_total_bytes_ = 0;
+    uint64_t ram_spill_bytes_ = 0;
+    uint8_t* spill_bounce_ = nullptr;
+    uint64_t spill_bounce_bytes_ = 0;
+    bool pin_cache_complement_segmented(
+        const ExpertCache& cache, std::string& err, bool pin,
+        const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+        uint64_t headroom_bytes, uint64_t budget_bytes,
+        const std::vector<std::pair<int32_t, int32_t>>* rank);
+    bool alloc_ram_segment(RamSegment& seg, bool pin_now, std::string& err, bool use_thp = true);
+    void unmap_ram_segment(size_t seg_idx);
+    uint8_t* ram_loc_mut_ptr(size_t index, uint64_t need_bytes) const;
+    bool ram_loc_exchange(size_t in, size_t out);
     bool complement_pinned_ = false;
     bool complement_partial_ = false;         ///< CS-T: only the first complement_pin_limit_ bytes are registered
     bool complement_registered_ = false;      ///< the arena is ordinary memory registered with cudaHostRegister (not cudaHostAlloc)
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
-    bool complement_ready_ = false;
+    std::atomic<bool> complement_ready_{false};
+    static constexpr size_t kMaxBgLayers = 256;
+    std::atomic<bool> complement_bg_active_{false};
+    std::atomic<bool> complement_bg_stop_{false};
+    std::atomic<bool> complement_bg_pause_{false};
+    std::atomic<bool> complement_bg_in_req_{false};
+    std::atomic<bool> complement_bg_urgent_{false};
+    std::array<std::atomic<bool>, kMaxBgLayers> complement_layer_ready_{};
+    std::thread complement_bg_thread_;
+    mutable std::mutex complement_bg_mu_;
+    std::condition_variable complement_bg_cv_;
+    bool complement_avail_() const {
+        return complement_ready_.load(std::memory_order_acquire) || complement_bg_active_.load(std::memory_order_acquire);
+    }
+    void bg_stop_join();
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region

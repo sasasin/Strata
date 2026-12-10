@@ -644,8 +644,9 @@ def own_log_path(base: dict) -> str | None:
 #: launcher decides those with --mtp and --drafting), "open_browser" (strata launch sets it itself), and
 #: "vram_reserve_mib" (an engine option that already survives as a flag in "args" with its "user_args" copy).
 WEB_SETTINGS_KEYS = ("reasoning_budget_tokens", "fit_max_tokens", "anthropic_thinking", "effort_position",
-                     "slot_cache_mib", "conversation_cache_gb", "aliases", "idle_unload_s", "lazy_load", "engine_silence_s", "api_monitor")
-WEB_SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p")     # the editable keys of the "sampling" block
+                     "slot_cache_mib", "conversation_cache_gb", "aliases", "idle_unload_s", "lazy_load",
+                     "elastic_pressure_unload_s", "engine_silence_s", "api_monitor")
+WEB_SAMPLING_KEYS = ("temperature", "thinking_temperature", "top_p", "top_k", "min_p")     # the editable keys of the "sampling" block (sasasin: + thinking_temperature)
 #: The thinking level of requests that name none (Qwen4's `effort`, the plain `thinking` switch of Qwen4 and Ling, the generic `reasoning_effort`). Kept apart from WEB_SETTINGS_KEYS
 #: because the Settings view does not edit them; they are carried the same way, but only when this launch names no level of its own (--effort / --thinking win), so a bare
 #: `strata launch` or a preset restart keeps the Off an earlier start ran with instead of going back to the installed config's High.
@@ -653,25 +654,61 @@ EFFORT_KEYS = ("effort", "thinking", "ui_thinking_written", "reasoning_effort")
 
 #: Advanced-table options (--set, a preset's extra table) that the server reads from the run config, not from the
 #: engine's command line (serve/server.py). Written into the engine args they stop the engine: it knows no
-#: "--idle-unload" and exits with "unknown argument: --idle-unload", restart and exit again.
-SERVER_CONFIG_OPTIONS = {"--idle-unload": "idle_unload_s"}
+#: "--idle-unload" or "--lazy-load" and exits with "unknown argument: ...", restart and exit again.
+SERVER_CONFIG_OPTIONS = {
+    "--idle-unload": "idle_unload_s",
+    "--lazy-load": "lazy_load",
+    "--elastic-pressure-unload-s": "elastic_pressure_unload_s",
+}
+_SERVER_BOOL_OPTIONS = frozenset({"--lazy-load"})
+_SERVER_BOOL_TRUE = frozenset({"", "on", "true", "yes", "1"})
+_SERVER_BOOL_FALSE = frozenset({"off", "false", "no", "none", "0"})
 
 
 def take_server_options(a_changes: dict) -> dict:
     """The command-line choices that are server behavior, not engine options: taken out of the engine changes here,
     written as config keys after the carried values (what this command line says beats what an earlier start saved).
-    Values arrive as words; they become numbers, and one that cannot be is refused in plain words."""
-    out: dict[str, float | None] = {}
+    Values arrive as words (from extra) or parsed values (from as_argv_changes); invalid ones are refused in plain words."""
+    out: dict[str, Any] = {}
     for flag, key in SERVER_CONFIG_OPTIONS.items():
         if flag not in a_changes:
             continue
         value = a_changes.pop(flag)
+        if flag in _SERVER_BOOL_OPTIONS:
+            if value is None or value is False:
+                out[key] = None                               # "--lazy-load off": remove the key (load at start)
+                continue
+            if value is True:
+                out[key] = True
+                continue
+            low = str(value).strip().lower()
+            if low in _SERVER_BOOL_TRUE:
+                out[key] = True
+            elif low in _SERVER_BOOL_FALSE:
+                out[key] = None
+            else:
+                raise LaunchError(f"lazy-load={value} is not on or off.",
+                                  "Use 'on' (or true) to load on the first request, or 'off' (or false) to load at start.")
+            continue
         if value is None:
             out[key] = None                                   # "--idle-unload off": remove the key (the server never unloads)
             continue
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low == "":
+                continue
+            if low in ("off", "false", "no", "none"):
+                out[key] = None
+                continue
+        if isinstance(value, bool):
+            raise LaunchError(f"idle-unload={value} is not a number of seconds.",
+                              "Use 0 or 'off' to never unload, or a number of seconds such as 300.")
         try:
             number = float(str(value))
         except ValueError:
+            raise LaunchError(f"idle-unload={value} is not a number of seconds.",
+                              "Use 0 or 'off' to never unload, or a number of seconds such as 300.")
+        if not (number >= 0.0 and number != float("inf")):
             raise LaunchError(f"idle-unload={value} is not a number of seconds.",
                               "Use 0 or 'off' to never unload, or a number of seconds such as 300.")
         out[key] = int(number) if number.is_integer() else number
@@ -751,8 +788,6 @@ def apply_user_defaults(cfg: dict, base: dict, defaults: dict) -> dict:
             merged = dict(cfg["sampling"]) if isinstance(cfg.get("sampling"), dict) else {}
             merged[key.split(".", 1)[1]] = value
             cfg["sampling"] = merged
-        elif key == "lazy_load" and value and cfg.get("vision"):
-            continue                                         # lazy loading is text-only
         else:
             cfg[key] = value
         applied[key] = value
@@ -792,8 +827,6 @@ def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False, bas
     for key in WEB_SETTINGS_KEYS:
         if key not in prev or untouched_default(key):
             continue
-        if key == "lazy_load" and prev[key] and cfg.get("vision"):
-            continue                                         # lazy loading is text-only; the page itself refuses it for a picture model
         cfg[key] = prev[key]
     if not effort_asked and not effort_moved(prev, base):    # this launch says nothing about the thinking level: the one the last start ran with stays (unless the installed config's level was changed since, #8146)
         for key in EFFORT_KEYS:
@@ -998,9 +1031,41 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg["args"] = cargs
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
-    a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
-    server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
+    server_extra = {k: v for k, v in extra.items() if k in SERVER_CONFIG_OPTIONS}
+    engine_extra = {k: v for k, v in extra.items() if k not in SERVER_CONFIG_OPTIONS} if server_extra else extra
+    # Elastic headroom exclusivity: refuse conflicting pairs within the same launch extra, and strip inherited base/prev
+    # static reserve/budget flags so `--set elastic-vram-keep-mib=N` / `--set elastic-sysram-keep-mib=N` work cleanly.
+    def _positive_int(raw) -> bool:
+        if raw is None or isinstance(raw, bool):
+            return False
+        sval = str(raw).strip().lower()
+        return sval.isdigit() and int(sval) > 0
+    ev_on = _positive_int(engine_extra.get("--elastic-vram-keep-mib"))
+    er_on = _positive_int(engine_extra.get("--elastic-sysram-keep-mib"))
+    if ev_on and "--vram-reserve-mib" in engine_extra and str(engine_extra["--vram-reserve-mib"]).strip().lower() not in ("", "off", "none"):
+        raise LaunchError("--elastic-vram-keep-mib cannot be combined with --vram-reserve-mib.",
+                          "Remove --vram-reserve-mib when using --elastic-vram-keep-mib.")
+    _STATIC_RAM_FLAGS = ("--resident-budget-gib", "--ram-experts-gb", "--ssd-experts", "--resident-experts")
+    if er_on:
+        for rf in _STATIC_RAM_FLAGS:
+            if rf in engine_extra and str(engine_extra[rf]).strip().lower() not in ("", "off", "false", "no", "none", "0"):
+                raise LaunchError(f"--elastic-sysram-keep-mib cannot be combined with {rf}.",
+                                  f"Remove {rf} when using --elastic-sysram-keep-mib.")
+    a_changes, e_changes = S.as_argv_changes(engine_extra, bool_flags, word_flags) if engine_extra else ({}, {})
+    server_set = take_server_options(server_extra)           # a server setting (--set idle-unload=..., --set lazy-load=...) never rides to the engine
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has
+    if ev_on or er_on:
+        from strata_control import user_args as _ua_el
+        drop_flags = set()
+        if ev_on:
+            drop_flags.add("--vram-reserve-mib")
+        if er_on:
+            drop_flags.update(_STATIC_RAM_FLAGS)
+        for key in ("args", _ua_el.USER_KEY):
+            if isinstance(cfg.get(key), list):
+                cfg[key] = _ua_el.flat([g for g in _ua_el.groups(cfg[key]) if _ua_el.flag_of(g) not in drop_flags])
+        if not cfg.get(_ua_el.USER_KEY):
+            cfg.pop(_ua_el.USER_KEY, None)
     if is_qwen4 and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):      # Loop is OFF (--loop off, or no Loop key): none of its flags stays, in either spelling, in "args" or in the person's copy in "user_args" (the layers above put them back from the installed config and the earlier launch)
         from strata_control import user_args as _ua_off
         loop_flags = frozenset(qwen4_family.ALL_LOOP_FLAGS)

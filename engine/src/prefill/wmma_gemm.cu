@@ -740,7 +740,7 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
 bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                         float beta, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    return strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_f16(X, K, W, K, Y, T, N, K, ldy, beta, stream);
+    return strata_pf_gemm_f16_ld(X, K, W, K, Y, T, N, K, ldy, beta, stream);
 #else
     (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) stream;
     return false;
@@ -749,6 +749,10 @@ bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t 
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // sasasin, STRATA_PF_GEMM_WIDE=2 (gfx1201, Q38FN 18K kernel traces): only the shapes where these kernels beat
+    // hipBLASLt (N 12288 on the 128 x 256 kernel, N under 1024 on the 64 x 64 one); the others return false (hipBLASLt)
+    static const bool pick = [] { const char* v = std::getenv("STRATA_PF_GEMM_WIDE"); return v && v[0] == '2'; }();
+    if (pick && N >= 1024 && N < 12288) return false;
     return strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_f16(X, ldx, W, ldw, Y, T, N, K, ldy, beta, stream);
 #else
     (void) X; (void) ldx; (void) W; (void) ldw; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) stream;
@@ -790,5 +794,178 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
     (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) stream;
     return false;
 #endif
+}
+#endif
+
+// ===========================================================================
+// sasasin (opt-in STRATA_PF_GEMM_SMALL=1, gfx12): the prompt GEMMs of the shapes where hipBLASLt loses to a plain
+// WMMA kernel on the R9700 (tools/sasasin/bench/micro/gemmb.cu, T 8985, best of 3, then checked in engine kernel traces):
+// FP16 N 512 / 640 x K 2560 (1.24-1.29x), N 12288 x K 2560 (1.03x); BF16 N 512 x K 2560 (1.26x).
+//  Every other shape returns false (hipBLASLt).  Y = beta * Y + X . W^T, FP32 out.  One LDS stage, the next tile
+// in named registers, the next k16 step's fragments read before this step's WMMAs; grouped tile order.  Another k order
+// than hipBLASLt: rounding-level.
+// ===========================================================================
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+namespace g12s {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define G12S_ON 1
+#else
+#define G12S_ON 0
+#endif
+typedef _Float16 h8 __attribute__((ext_vector_type(8)));
+typedef short s8 __attribute__((ext_vector_type(8)));
+typedef float f8 __attribute__((ext_vector_type(8)));
+template <bool BF> struct Frag;
+template <> struct Frag<false> {
+    typedef h8 T;
+    static __device__ __forceinline__ f8 mma(T a, T b, f8 c) {
+#if G12S_ON
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+        (void) a; (void) b; __builtin_trap(); return c;
+#endif
+    }
+};
+template <> struct Frag<true> {
+    typedef s8 T;
+    static __device__ __forceinline__ f8 mma(T a, T b, f8 c) {
+#if G12S_ON
+        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#else
+        (void) a; (void) b; __builtin_trap(); return c;
+#endif
+    }
+};
+template <int BM, int BN, int BK, bool BF, int MINB>
+__global__ void __launch_bounds__(256, MINB) kern(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
+                                                  float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate) {
+#if G12S_ON
+    constexpr int GM = 8, LDK = BK + 8, WM = BM / 2, WN = BN / 4, TM = WM / 16, TN = WN / 16, CPR = BK / 8;
+    constexpr int A_V = BM * BK / 8 / 256, B_V = BN * BK / 8 / 256;
+    static_assert(A_V >= 1 && A_V <= 4 && B_V >= 1 && B_V <= 8, "named staging registers");
+    typedef typename Frag<BF>::T FT;
+    __shared__ __align__(16) uint16_t sA[BM][LDK];
+    __shared__ __align__(16) uint16_t sB[BN][LDK];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, g = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
+    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
+    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
+    uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6, rb7;   // (arrays of them went to scratch)
+#define G12S_LA(i, v) if constexpr (A_V > i) { const int c = tid + i * 256, r = c / CPR, q = c % CPR; v = *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * K + k0_ + 8 * q); }
+#define G12S_LB(i, v) if constexpr (B_V > i) { const int c = tid + i * 256, r = c / CPR, q = c % CPR; v = *reinterpret_cast<const uint4*>(W + (size_t) min(n0 + r, N - 1) * K + k0_ + 8 * q); }
+#define G12S_SA(i, v) if constexpr (A_V > i) { const int c = tid + i * 256; *reinterpret_cast<uint4*>(&sA[c / CPR][8 * (c % CPR)]) = v; }
+#define G12S_SB(i, v) if constexpr (B_V > i) { const int c = tid + i * 256; *reinterpret_cast<uint4*>(&sB[c / CPR][8 * (c % CPR)]) = v; }
+#define G12S_LOAD(k0) { const int k0_ = (k0); G12S_LA(0, ra0) G12S_LA(1, ra1) G12S_LA(2, ra2) G12S_LA(3, ra3) \
+    G12S_LB(0, rb0) G12S_LB(1, rb1) G12S_LB(2, rb2) G12S_LB(3, rb3) G12S_LB(4, rb4) G12S_LB(5, rb5) G12S_LB(6, rb6) G12S_LB(7, rb7) }
+#define G12S_STORE() { G12S_SA(0, ra0) G12S_SA(1, ra1) G12S_SA(2, ra2) G12S_SA(3, ra3) \
+    G12S_SB(0, rb0) G12S_SB(1, rb1) G12S_SB(2, rb2) G12S_SB(3, rb3) G12S_SB(4, rb4) G12S_SB(5, rb5) G12S_SB(6, rb6) G12S_SB(7, rb7) }
+    f8 acc[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    G12S_LOAD(0)
+    G12S_STORE()
+    __syncthreads();
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const bool more = k0 + BK < K;
+        if (more) G12S_LOAD(k0 + BK)
+        FT a[2][TM], bb[2][TN];
+#pragma unroll
+        for (int i = 0; i < TM; ++i) a[0][i] = *reinterpret_cast<const FT*>(&sA[WM * wm + 16 * i + l16][8 * g]);
+#pragma unroll
+        for (int j = 0; j < TN; ++j) bb[0][j] = *reinterpret_cast<const FT*>(&sB[WN * wn + 16 * j + l16][8 * g]);
+#pragma unroll
+        for (int st = 0; st < BK / 16; ++st) {
+            const int p = st & 1;
+            if (st + 1 < BK / 16) {
+#pragma unroll
+                for (int i = 0; i < TM; ++i) a[p ^ 1][i] = *reinterpret_cast<const FT*>(&sA[WM * wm + 16 * i + l16][16 * (st + 1) + 8 * g]);
+#pragma unroll
+                for (int j = 0; j < TN; ++j) bb[p ^ 1][j] = *reinterpret_cast<const FT*>(&sB[WN * wn + 16 * j + l16][16 * (st + 1) + 8 * g]);
+            }
+#pragma unroll
+            for (int i = 0; i < TM; ++i)
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] = Frag<BF>::mma(a[p][i], bb[p][j], acc[i][j]);
+        }
+        if (more) { __syncthreads(); G12S_STORE() __syncthreads(); }
+    }
+#undef G12S_LA
+#undef G12S_LB
+#undef G12S_SA
+#undef G12S_SB
+#undef G12S_LOAD
+#undef G12S_STORE
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int n = n0 + WN * wn + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + WM * wm + 16 * i + 8 * g + e;   // gfx12: D[8 g + e][l16]
+                if (m < M) {
+                    float* y = Y + (size_t) m * ldy + n;
+                    *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
+                }
+            }
+        }
+#else
+    (void) X; (void) W; (void) Y; (void) M; (void) N; (void) K; (void) ldy; (void) accumulate;
+#endif
+}
+bool gfx12_device() {
+    static std::atomic<int> cache[64];
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+    int c = cache[dev].load(std::memory_order_acquire);
+    if (c == 0) {
+        hipDeviceProp_t prop{};
+        c = hipGetDeviceProperties(&prop, dev) == hipSuccess && strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName) ? 1 : 2;
+        cache[dev].store(c, std::memory_order_release);
+    }
+    return c == 1;
+}
+}  // namespace g12s
+
+bool strata_pf_gemm_small(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                          float beta, bool bf16, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_GEMM_SMALL"); return v && v[0] == '1'; }();
+    if (!on || !X || !W || !Y || T < 128 || K % 32 != 0 || (beta != 0.0f && beta != 1.0f)) return false;
+    if (T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N || !g12s::gfx12_device()) return false;
+    // the table (gemmb.cu): 0 = hipBLASLt, 1 = 128 x 128 BK 32, 2 = 128 x 256 BK 64
+    int pick = 0;
+    // (engine kernel traces, 18K: N 2560 x K 640 is faster on hipBLASLt inside the engine than in the benchmark, 0.21 ms a call,
+    // and BF16 N 320 x K 10240 (the hyper-connection down) is hipBLASLt's: both stay there)
+    if (!bf16) {
+        if ((N == 512 || N == 640) && K >= 2560) pick = 1;
+        else if (N >= 12288 && K % 64 == 0) pick = 2;
+    } else {
+        // (BF16 N 10240 x K 320, the hyper-connection up: 1.12x in the benchmark, 135.6 against 132.7 ms in the engine: left)
+        if (N == 512 && K >= 2560) pick = 1;
+    }
+    if (pick == 0) return false;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const int acc = beta == 1.0f ? 1 : 0;
+    const int mt = (int) ((T + 127) / 128);
+    if (pick == 1) {
+        const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
+        if (bf16) g12s::kern<128, 128, 32, true, 2><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc);
+        else g12s::kern<128, 128, 32, false, 2><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc);
+    } else {
+        const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
+        if (bf16) g12s::kern<128, 256, 64, true, 1><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc);
+        else g12s::kern<128, 256, 64, false, 1><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, (int) ldy, acc);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+#else
+bool strata_pf_gemm_small(const uint16_t*, const uint16_t*, float*, int64_t, int64_t, int64_t, int64_t, float, bool, void*) {
+    return false;
 }
 #endif

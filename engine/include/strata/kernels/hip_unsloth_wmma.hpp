@@ -274,6 +274,14 @@ bool hip_unsloth_wmma_gemm_bf16(const uint16_t* X, int64_t ldx, const uint16_t* 
 bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,
                                int n_in, int n_out, int ncols, void* stream);
 
+/// Wave32 INT8 WMMA verify GEMM for raw GGUF Q6_K weights x Q8_1 activations (T = 1..16, gfx12*).
+/// Optional fused pair (W2_q6_k, Y2, n_out2) when n_out is a multiple of 64.
+bool hip_unsloth_wmma_q6k_mmvq(const void* W_q6_k, const void* X_q8_1, float* Y,
+                               int n_in, int n_out, int ncols, void* stream);
+bool hip_unsloth_wmma_q6k_mmvq2(const void* W_q6_k, const void* X_q8_1, float* Y,
+                                int n_in, int n_out, int ncols, void* stream,
+                                const void* W2_q6_k, float* Y2, int n_out2);
+
 /// Fused dequant-to-LDS FP16 + Wave32 WMMA prefill GEMM:
 ///   Y[t, n] = global_scale * sum_k X_f16[t, k] * dequant(W[n, k])
 /// Supports Q4_K (12), Q5_K (13), Q6_K (14), Q8_0 (8), IQ4_XS (23), IQ3_XXS (18), NVFP4 (40)

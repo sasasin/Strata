@@ -21,6 +21,8 @@ from strata_control import atomic as _atomic_mod
 EDITABLE = [
     ("sampling.temperature", ("sampling", "num>=0"),
      "Default temperature for requests that send none (0 = greedy; without it the model card's: 1.0 thinking, 0.7 not)"),
+    ("sampling.thinking_temperature", ("sampling", "num>=0"),
+     "sasasin: the thinking block's own temperature (phase-aware sampling; \"temperature\" is then the answer's). Absent = one temperature for both"),
     ("sampling.top_p", ("sampling", "0<x<=1"), "Default top_p for requests that send none"),
     ("sampling.top_k", ("sampling", "1..64"), "Default top_k for requests that send none (1-64)"),
     ("sampling.min_p", ("sampling", "0<=x<=1"), "Default min_p for requests that send none"),
@@ -36,12 +38,18 @@ EDITABLE = [
     ("idle_unload_s", "num>=0", "Unload the model after this many seconds without requests (0 or empty: never)"),
     ("mtp", "bool", "Draft layer (MTP): off starts the engine without it (about 1 GB less graphics memory, slower words per second); "
                     "empty or on: as installed"),
-    ("lazy_load", "bool", "Start without loading the model; the first request loads it (text only)"),
+    ("lazy_load", "bool", "Start without loading the model; the first request loads it"),
     ("engine_silence_s", "num>=0", "End a request when the engine says nothing for this long (default 300 s, 0 = wait)"),
     ("api_monitor", "bool", "Keep the last 100 requests' prompts and answers in memory for /api-monitor"),
     ("open_browser", "bool", "Open the chat page in the browser when the model is ready"),
     ("vram_reserve_mib", ("arg", "--vram-reserve-mib"),
      "VRAM in MiB the engine leaves free for other programs (engine default 700)"),
+    ("elastic_vram_keep_mib", ("arg", "--elastic-vram-keep-mib"),
+     "Automatic elastic VRAM headroom in MiB to keep free (0 or empty: off; exclusive with vram_reserve_mib)"),
+    ("elastic_sysram_keep_mib", ("arg", "--elastic-sysram-keep-mib"),
+     "Automatic elastic SysRAM MemAvailable headroom in MiB to keep free (0 or empty: off; exclusive with fixed RAM budget flags)"),
+    ("elastic_pressure_unload_s", "num>=0",
+     "Early-unload the model after this many seconds of sustained extreme pressure at elastic floor (default 30 when elastic is on; 0: off)"),
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 
@@ -95,8 +103,6 @@ def check(key: str, v, cfg: dict):
     if k == "bool":
         if not isinstance(v, bool):
             raise ValueError(f"{key}: expected true or false, not {v!r}")
-        if key == "lazy_load" and v and cfg.get("vision"):
-            raise ValueError("lazy_load: lazy loading is text-only, and this model reads images (\"vision\")")
         return v
     if k == "enum":
         if v not in kind[1]:
@@ -130,6 +136,8 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
     if not isinstance(changes, dict) or not changes:
         raise ValueError('send {"set": {"<key>": <value or null>, ...}}')
     checked = {k: check(k, v, cfg) for k, v in changes.items()}
+    if (checked.get("elastic_vram_keep_mib") or 0) > 0 and checked.get("vram_reserve_mib") is not None:
+        raise ValueError("elastic_vram_keep_mib cannot be set together with vram_reserve_mib")
     new = json.loads(json.dumps(cfg))                  # a deep copy: the caller's dict is left alone
     changed = []
     for key, v in checked.items():
@@ -158,6 +166,24 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
                     a[i + 1] = str(v)
             elif v is not None:
                 a += [flag, str(v)]
+            if flag == "--elastic-vram-keep-mib" and isinstance(v, int) and v > 0:
+                if "--vram-reserve-mib" in a[:-1]:
+                    ri = a.index("--vram-reserve-mib")
+                    del a[ri:ri + 2]
+                mine_drop = user_args.set_flag(user_args.capture(new), "--vram-reserve-mib", None)
+                if mine_drop:
+                    new[user_args.USER_KEY] = mine_drop
+                else:
+                    new.pop(user_args.USER_KEY, None)
+            elif flag == "--vram-reserve-mib" and v is not None:
+                if "--elastic-vram-keep-mib" in a[:-1]:
+                    ei = a.index("--elastic-vram-keep-mib")
+                    del a[ei:ei + 2]
+                mine_drop = user_args.set_flag(user_args.capture(new), "--elastic-vram-keep-mib", None)
+                if mine_drop:
+                    new[user_args.USER_KEY] = mine_drop
+                else:
+                    new.pop(user_args.USER_KEY, None)
             new["args"] = a
             mine = user_args.set_flag(user_args.capture(new), flag, v)   # a value set here is the person's: it survives setup and the app
             if mine:

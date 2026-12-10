@@ -144,6 +144,17 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
+    /// DMTP (t1_fusion): true if the loaded pack contains mtp_prefix_conditioner weights.
+    bool is_dmtp() const { return dmtp_t1_fusion_; }
+    /// Bind the fixed device buffer holding the native MTP layer's post-mixer hidden state (H floats) before prepare().
+    void bind_dmtp(const float* h_mtp_dev) { dmtp_h_mtp_ = h_mtp_dev; }
+    /// DMTP round: same as draft(), injecting MTP's 1st-token proposal `t1` (with probability `t1_prob`) and its
+    /// hidden state `dmtp_h_mtp_` into block slot 1, returning `[t1, T2..T7]` in `drafts[0..6]`.
+    bool draft_dmtp(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t t1, float t1_prob,
+                    int32_t* drafts, float* probs, std::string& err);
+    bool draft_dmtp_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t t1, float t1_prob,
+                           std::string& err);
+
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
@@ -253,6 +264,12 @@ private:
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
+    bool dmtp_t1_fusion_ = false;    ///< pack has mtp_prefix_conditioner.{norm1,norm2,linear_fc}
+    const float* dmtp_h_mtp_ = nullptr; ///< device ptr to MtpDrafter::sample_ (H floats), fixed before prepare()
+    int32_t dmtp_anchor_ = 0;
+    int32_t dmtp_t1_ = 0;
+    float dmtp_t1_prob_ = 1.0f;
+    bool dmtp_round_ = false;        ///< true when the in-flight launch was draft_dmtp_launch()
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use: a window logged near the end of a long prompt costs 8 chunks)

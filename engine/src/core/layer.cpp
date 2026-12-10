@@ -1,5 +1,6 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
+#include "strata/core/sasasin_fastload.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
@@ -627,6 +628,39 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         if (uint8_t* m = register_anon(bytes)) return m;
         return host_alloc(bytes);
     }
+    // sasasin FASTLOAD: huge pages taken on several threads, then registered (12.4 GiB: ~7 s -> ~1 s on the R9700 box);
+    // the same zeroed bytes, mapped for the device as cudaHostAlloc's are.  A refusal falls back to cudaHostAlloc.
+    // When `fastload_kv_prealloc_start` pre-faulted all QSA layers' host KV in one contiguous slab during dense loading,
+    // register that whole slab once here (~0.15 s) and slice out each layer's 2 MiB-aligned piece.
+    if (strata::core::sasasin_fastload_on()) {
+        auto& kv = strata::core::fastload_kv_prealloc();
+        std::lock_guard<std::mutex> lk(kv.mu);
+        if (kv.count > 0 && kv.layer_bytes == bytes && kv.next < kv.count) {
+            if (kv.thr.joinable()) kv.thr.join();
+            if (!kv.failed && kv.slab != nullptr && !kv.registered) {
+                if (cudaHostRegister(kv.slab, (size_t) kv.total_bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+                    kv.registered = true;
+                } else {
+                    (void) cudaGetLastError();
+                    munmap(kv.slab, (size_t) kv.total_bytes);
+                    kv.slab = nullptr;
+                    kv.failed = true;
+                }
+            }
+            if (kv.registered && kv.slab != nullptr) {
+                uint8_t* p = kv.slab + (uint64_t) kv.next * kv.stride;
+                ++kv.next;
+                return p;
+            }
+        }
+    }
+    if (strata::core::sasasin_fastload_on()) {
+        if (uint8_t* m = strata::core::fastload_anon(bytes)) {
+            if (cudaHostRegister(m, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) return m;
+            (void) cudaGetLastError();
+            munmap(m, (size_t) bytes);
+        }
+    }
     if (uint8_t* h = host_alloc(bytes)) return h;
     return register_anon(bytes);
 #endif
@@ -795,6 +829,23 @@ int64_t qsa_kv_resident_min() {
     return v;
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+
+void qsa_prealloc_kv_host(const ModelGeometry& g, int64_t max_cells) {
+#if defined(__linux__)
+    if (!strata::core::sasasin_fastload_on() || g.n_qsa_layers() <= 0) return;
+    const QsaShapes s = qsa_shapes(g);
+    const KvPlan p = kv_plan(s, max_cells, 0);
+    if (p.mode == 0 || p.pages <= 0) return;
+    const int fmt = g_kv_hybrid ? strata::kernels::kKvHybrid
+                  : g_kv_q4     ? strata::kernels::kKvQ4
+                  : g_kv_int8   ? strata::kernels::kKvInt8
+                                : strata::kernels::kKvF16;
+    const uint64_t bytes = (uint64_t) p.pages * strata::kernels::kv_block_bytes(s, fmt) + 4 * 256;
+    strata::core::fastload_kv_prealloc_start((int) g.n_qsa_layers(), bytes);
+#else
+    (void) g; (void) max_cells;
+#endif
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);

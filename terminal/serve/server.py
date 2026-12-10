@@ -91,6 +91,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     HIGH_EFFORT,
     HOLD_KEY,
     IMAGE_PAD,
+    THINK_KEY,
     IM_END,
     KEEPALIVE_S,
     KEEP_CKPT_KEY,
@@ -906,6 +907,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_think_temp = False      # sasasin: GEN think_temperature=F think_end=ID, phase-aware sampling (READY ... thinktemp)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -954,7 +956,22 @@ class StrataEngine:
             print(f"[strata] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
-        oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
+        # sasasin FASTLOAD: when plenty of RAM is available (>= 36 GiB), skip make_room's proactive page-cache drop
+        # (saves ~0.55 s and keeps dense/MTP warm across restarts; fastload_drop_dense_cache still drops under RAM pressure)
+        _skip_room = False
+        _env_check = env if env is not None else os.environ
+        if _env_check.get("STRATA_OOMD_ROOM") is None and _env_check.get("STRATA_SASASIN_FASTLOAD") != "0":
+            try:
+                with open("/proc/meminfo", encoding="utf-8") as _mf:
+                    for _ln in _mf:
+                        if _ln.startswith("MemAvailable:"):
+                            if int(_ln.split()[1]) >= 36 * 1024 * 1024:
+                                _skip_room = True
+                            break
+            except OSError:
+                pass
+        if not _skip_room:
+            oomd_pacer.make_room(args)                   # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
         try:
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
@@ -993,6 +1010,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_think_temp = "thinktemp" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1459,6 +1477,42 @@ class StrataEngine:
         with self._exclusive_control():
             return self._vram(reserve_mib, timeout, device)
 
+    def elastic_status(self, timeout: float = 10.0) -> dict:
+        """Query the engine's current automatic VRAM & SysRAM elastic state between requests (`ELASTIC`)."""
+        with self._exclusive_control():
+            return self._elastic_status(timeout)
+
+    def _elastic_status(self, timeout: float = 10.0) -> dict:
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        self.proc.stdin.write("ELASTIC\n")
+        self.proc.stdin.flush()
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                if not self.alive():
+                    raise EngineDied("the engine ended while reporting elastic status")
+                if time.time() >= deadline:
+                    raise TimeoutError("timed out waiting for ELASTIC status from engine")
+                continue
+            if line is None:
+                raise EngineDied("the engine ended while reporting elastic status")
+            if line.startswith("ERR "):
+                raise ValueError(line[4:])
+            if line.startswith("ELASTIC "):
+                out: dict[str, object] = {}
+                for part in line.split()[1:]:
+                    k, eq, v = part.partition("=")
+                    if not eq:
+                        continue
+                    try:
+                        out[k] = int(v)
+                    except ValueError:
+                        out[k] = v
+                return out
+
     def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
@@ -1650,6 +1704,11 @@ class StrataEngine:
         if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
                 and hold[0] > 0 and hold[1] >= 0):
             keys += f" hold={hold[0]}:{hold[1]}"
+        # sasasin: phase-aware sampling (THINK_KEY): set by the server for a pass that starts inside the thinking block, never by a client
+        think = sampling.get(THINK_KEY)
+        if (isinstance(think, tuple) and len(think) == 2 and isinstance(think[0], float) and math.isfinite(think[0]) and think[0] >= 0.0
+                and isinstance(think[1], int) and not isinstance(think[1], bool) and think[1] >= 0):
+            keys += f" think_temperature={think[0]!r} think_end={think[1]}"
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
@@ -4103,7 +4162,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
-        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
+        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args and "--elastic-vram-keep-mib" not in args:
             args += ["--vram-reserve-mib", "700"]
             note += " and --vram-reserve-mib 700"
         print(f'[strata] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
@@ -4687,6 +4746,10 @@ class Service:
         # only start it again when this much VRAM is free, and run this command first (e.g. to unload another
         # server's model); the next request after an unload starts the engine again
         self.idle_unload_s = 0
+        self.elastic_pressure_unload_s = 0.0
+        self._extreme_pressure_since: float | None = None
+        self._extreme_pressure_reason: str | None = None
+        self._extreme_pressure_unloads = 0
         self.min_free_vram_mib = 0
         self.before_load = None
         self.before_load_timeout_s = 120.0               # #1997: how long the before_load command may run
@@ -4698,6 +4761,7 @@ class Service:
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
         self.vision_no_shrink = False                    # the engine said its cache never shrinks (no --vram-elastic)
         self.vision_no_shrink_said = False
+        self.vision_parallel = True                      # sasasin FASTLOAD: start the picture reader beside the engine in ensure_loaded() too
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
@@ -5351,6 +5415,15 @@ class Service:
                   f"not starting it again for now. The last thing it said: {why or 'nothing'}", flush=True)
             raise EngineDied(self._crash_loop_text(len(times), why))
 
+    def _can_parallel_vision(self) -> bool:
+        """Start the picture reader beside the engine during ensure_loaded() using STRATA_START_GATE, matching the
+        initial start path (STRATA_VISION_PARALLEL=0 restores the serial path)."""
+        return (self.vision_parallel
+                and os.environ.get("STRATA_VISION_PARALLEL", "1") != "0"
+                and isinstance(self.engine, StrataEngine)
+                and isinstance(getattr(self.engine, "spawn", None), tuple)
+                and len(self.engine.spawn) >= 5)
+
     def ensure_loaded(self):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
         the free-VRAM check.  The caller holds self.fifo."""
@@ -5416,34 +5489,104 @@ class Service:
             if hook_failed and not self.before_load_ignore_failure:
                 print(f"[strata] the before_load command failed ({hook_failed}), but {free} MiB of VRAM is free: "
                       "loading", flush=True)
-        vision_started = False
-        if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
-            print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
+        need_vision = self._vision_down()
+        need_engine = not self.loaded()
+        if need_vision and need_engine and self._can_parallel_vision():
+            if getattr(self.engine, "unloaded", False):
+                print("[strata] loading the model again (it was unloaded) ...", flush=True)
+            else:
+                code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
+                self._note_fatal_gpu_exit(code)
+                self._note_crash_loop(code)
+                print(f"[strata] the engine had stopped (exit code {code}); starting it again "
+                      "(a minute or two) ...", flush=True)
+            print("[strata] starting the vision encoder beside the engine ...", flush=True)
+            vision_gate = Path(tempfile.mkdtemp(prefix="strata-gate-")) / "vision-up"
+            vision_box: dict = {}
+
+            def _vision_restart(v=self.vision, gate=vision_gate, box=vision_box):
+                try:
+                    v.restart()
+                except BaseException as e:               # noqa: BLE001
+                    box["e"] = e
+                finally:
+                    try:
+                        gate.touch()
+                    except OSError:
+                        pass
+
+            prev_spawn = self.engine.spawn
+            base_env = prev_spawn[4]
+            gate_env = dict(os.environ if base_env is None else base_env)
+            gate_env["STRATA_START_GATE"] = str(vision_gate)
+            self.engine.spawn = (*prev_spawn[:4], gate_env, *prev_spawn[5:])
+            vision_thread = threading.Thread(target=_vision_restart, name="vision-restart", daemon=True)
+            vision_thread.start()
+            engine_err: BaseException | None = None
             try:
-                self.vision.restart()
-            except Exception as e:
-                raise EngineDied(f"the vision encoder failed to start: {e}") from e
-            vision_started = True
-        if self.loaded():
-            return
-        if getattr(self.engine, "unloaded", False):
-            print("[strata] loading the model again (it was unloaded) ...", flush=True)
+                self.engine.restart()
+            except BaseException as e:
+                engine_err = e
+            finally:
+                cur_spawn = self.engine.spawn
+                if isinstance(cur_spawn, tuple) and len(cur_spawn) >= 5:
+                    self.engine.spawn = (*cur_spawn[:4], base_env, *cur_spawn[5:])
+                vision_thread.join()
+                try:
+                    vision_gate.unlink()
+                except OSError:
+                    pass
+                try:
+                    vision_gate.parent.rmdir()
+                except OSError:
+                    pass
+            if engine_err is not None:
+                if "e" not in vision_box:
+                    self.vision.unload()
+                if isinstance(engine_err, OSError):
+                    raise EngineDied(f"the engine could not be started: {engine_err}") from engine_err
+                raise engine_err
+            if "e" in vision_box:
+                try:
+                    if hasattr(self.engine, "unload"):
+                        self.engine.unload()
+                    else:
+                        self.engine.close()
+                except Exception:                        # noqa: BLE001
+                    pass
+                ve = vision_box["e"]
+                if isinstance(ve, Exception):
+                    raise EngineDied(f"the vision encoder failed to start: {ve}") from ve
+                raise ve
         else:
-            code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
-            self._note_fatal_gpu_exit(code)
-            self._note_crash_loop(code)
-            print(f"[strata] the engine had stopped (exit code {code}); starting it again "
-                  "(a minute or two) ...", flush=True)
-        try:
-            self.engine.restart()
-        except Exception as e:
-            if vision_started:
-                self.vision.unload()
-            # the program could not be started at all (missing, not executable, or blocked by Windows - #735): the
-            # request path answers EngineDied with a 503, but takes a bare OSError for a client that went away (#2496)
-            if isinstance(e, OSError):
-                raise EngineDied(f"the engine could not be started: {e}") from e
-            raise
+            vision_started = False
+            if need_vision:                             # first, as at a start: a GPU encoder takes its VRAM before
+                print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
+                try:
+                    self.vision.restart()
+                except Exception as e:
+                    raise EngineDied(f"the vision encoder failed to start: {e}") from e
+                vision_started = True
+            if not need_engine:
+                return
+            if getattr(self.engine, "unloaded", False):
+                print("[strata] loading the model again (it was unloaded) ...", flush=True)
+            else:
+                code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
+                self._note_fatal_gpu_exit(code)
+                self._note_crash_loop(code)
+                print(f"[strata] the engine had stopped (exit code {code}); starting it again "
+                      "(a minute or two) ...", flush=True)
+            try:
+                self.engine.restart()
+            except Exception as e:
+                if vision_started:
+                    self.vision.unload()
+                # the program could not be started at all (missing, not executable, or blocked by Windows - #735): the
+                # request path answers EngineDied with a 503, but takes a bare OSError for a client that went away (#2496)
+                if isinstance(e, OSError):
+                    raise EngineDied(f"the engine could not be started: {e}") from e
+                raise
         print("[strata] the engine is running again", flush=True)
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
             images_api.restore_session(self)
@@ -5454,6 +5597,36 @@ class Service:
                 print(f"[strata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
+
+    def _engine_has_elastic_command(self) -> bool:
+        info = getattr(self.engine, "info", None) or {}
+        return "elastic_vram_keep_mib" in info or "elastic_sysram_keep_mib" in info
+
+    def elastic_status(self, timeout: float = 10.0) -> dict:
+        """GET /v1/elastic: report current automatic VRAM/SysRAM elastic headroom state without disrupting requests."""
+        ps = float(getattr(self, "elastic_pressure_unload_s", 0.0) or 0.0)
+        since = getattr(self, "_extreme_pressure_since", None)
+        p_info = {
+            "pressure_unload_s": ps,
+            "extreme_pressure_s": round(max(0.0, time.monotonic() - since), 1) if since is not None else 0.0,
+            "extreme_pressure_reason": getattr(self, "_extreme_pressure_reason", None),
+            "extreme_pressure_unloads": int(getattr(self, "_extreme_pressure_unloads", 0) or 0),
+        }
+        if not self.loaded():
+            return {"status": "not loaded", "loaded": False, **p_info}
+        if not hasattr(self.engine, "elastic_status") or not self._engine_has_elastic_command():
+            return {"status": "unsupported", "loaded": True, **p_info}
+        if not self.fifo.acquire(blocking=False):
+            return {"status": "busy", "loaded": True, **p_info}
+        try:
+            if not self.loaded():
+                return {"status": "not loaded", "loaded": False, **p_info}
+            out = self.engine.elastic_status(timeout=timeout)
+            return {"status": "ok", "loaded": True, **out, **p_info}
+        except (ValueError, TimeoutError, EngineDied) as e:
+            return {"status": "error", "loaded": self.loaded(), "error": str(e), **p_info}
+        finally:
+            self.fifo.release()
 
     def vram(self, reserve_mib: int | None, device: int | None = None) -> dict:
         """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
@@ -5617,6 +5790,74 @@ class Service:
                 except EngineStuck as e:                # tried again at the next turn; the thread keeps running
                     print(f"[strata] idle unload: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
+
+    def check_extreme_pressure_once(self, now: float | None = None) -> str:
+        """Phase 4: inspect elastic floor state once; if extreme VRAM or SysRAM pressure persists for
+        `elastic_pressure_unload_s` seconds while idle, unload the model early (next request reloads it)."""
+        limit_s = float(getattr(self, "elastic_pressure_unload_s", 0.0) or 0.0)
+        if limit_s <= 0 or not hasattr(self.engine, "unload"):
+            self._extreme_pressure_since = None
+            self._extreme_pressure_reason = None
+            return "off"
+        if not self.loaded():
+            self._extreme_pressure_since = None
+            self._extreme_pressure_reason = None
+            return "not loaded"
+        st = self.elastic_status(timeout=5.0)
+        if st.get("status") != "ok":
+            # Busy inference or transient read error resets the sustained-pressure timer so we never unload mid-work.
+            self._extreme_pressure_since = None
+            self._extreme_pressure_reason = None
+            return str(st.get("status") or "skip")
+        t_now = time.monotonic() if now is None else float(now)
+        vram_keep = int(st.get("vram_keep_mib") or 0)
+        vram_free = int(st.get("vram_free_mib") or 0)
+        at_vram_floor = int(st.get("at_vram_floor") or 0) == 1
+        ram_keep = int(st.get("sysram_keep_mib") or 0)
+        ram_avail = int(st.get("ram_avail_mib") or 0)
+        at_ram_floor = int(st.get("at_ram_floor") or 0) == 1
+        reasons: list[str] = []
+        if vram_keep > 0 and at_vram_floor and vram_free < max(0, vram_keep - 512):
+            reasons.append(f"VRAM at floor ({vram_free} MiB free < keep {vram_keep} MiB)")
+        if ram_keep > 0 and at_ram_floor and ram_avail < max(0, ram_keep - 512):
+            reasons.append(f"SysRAM at floor ({ram_avail} MiB avail < keep {ram_keep} MiB)")
+        if not reasons:
+            self._extreme_pressure_since = None
+            self._extreme_pressure_reason = None
+            return "ok"
+        self._extreme_pressure_reason = "; ".join(reasons)
+        if self._extreme_pressure_since is None:
+            self._extreme_pressure_since = t_now
+            print(f"[strata] extreme memory pressure detected ({self._extreme_pressure_reason}); "
+                  f"early unload in {limit_s:.0f} s if sustained while idle", flush=True)
+            return "pressure"
+        if t_now - self._extreme_pressure_since < limit_s:
+            return "pressure"
+        min_idle = min(10.0, limit_s)
+        res = self.unload(idle_for=min_idle)
+        if res == "unloaded":
+            self._extreme_pressure_unloads += 1
+            print(f"[strata] early unload triggered after {limit_s:.0f} s of extreme pressure "
+                  f"({self._extreme_pressure_reason}); the next request loads the model again", flush=True)
+            self._extreme_pressure_since = None
+            self._extreme_pressure_reason = None
+        return res
+
+    def start_elastic_pressure_unload(self):
+        limit_s = float(getattr(self, "elastic_pressure_unload_s", 0.0) or 0.0)
+        if limit_s <= 0 or not hasattr(self.engine, "unload"):
+            return
+        print(f"[strata] early unload on sustained extreme elastic pressure: {limit_s:g} s", flush=True)
+
+        def loop():
+            poll_s = max(0.5, min(2.0, limit_s / 4.0))
+            while True:
+                time.sleep(poll_s)
+                try:
+                    self.check_extreme_pressure_once()
+                except EngineStuck as e:
+                    print(f"[strata] elastic pressure unload: {e}", flush=True)
+        threading.Thread(target=loop, daemon=True, name="strata-elastic-pressure").start()
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
@@ -6695,6 +6936,19 @@ class Service:
                             and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
                         te = self.tok.encode(THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
+                    # sasasin: phase-aware sampling - "thinking_temperature" (the request's, else the config's sampling block) is the
+                    # thinking block's temperature and "temperature" the answer's.  The engine switches at </think> itself (READY
+                    # thinktemp, one-token </think>): each pass that starts inside the thinking block carries THINK_KEY.
+                    think_t = (sampling or {}).get("thinking_temperature") if thinking else None
+                    think_end_id = None
+                    if isinstance(think_t, (int, float)) and not isinstance(think_t, bool) and math.isfinite(float(think_t)) and float(think_t) >= 0.0:
+                        if getattr(self.engine, "can_think_temp", False) is True:
+                            te = self.tok.encode(self.think_end, parse_special=True)
+                            think_end_id = te[0] if len(te) == 1 else None
+                        if think_end_id is None and not getattr(self, "_think_temp_said", False):
+                            self._think_temp_said = True
+                            print("[strata] thinking_temperature is ignored: this engine does not switch the temperature at </think> "
+                                  "(READY thinktemp: the solo path, not --parallel or the pipelined windows)", flush=True)
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
@@ -6709,6 +6963,10 @@ class Service:
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                        if pass_sampling and THINK_KEY in pass_sampling:   # (never a client's)
+                            pass_sampling = {k: v for k, v in pass_sampling.items() if k != THINK_KEY}
+                        if think_end_id is not None and parser.state == "reasoning" and getattr(parser, "buf", "") != THINK_END:
+                            pass_sampling = {**(pass_sampling or {}), THINK_KEY: (float(think_t), int(think_end_id))}
                         if (pass_n or os.environ.get("STRATA_INKLING_PROMPT_CKPT") == "0") and self.inkling and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1":
                             # a later pass of this request (the thinking budget's wrap-up, a reply written again): the engine
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
@@ -8356,6 +8614,9 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/v1/elastic":
+                if self._authorized():
+                    self._json(200, svc.elastic_status())
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -10140,6 +10401,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
         lazy = a.lazy or cfg.get("lazy_load") is True
+        vision_thread, vision_box, vision_gate = None, {}, None
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
         if cfg.get("vision"):
@@ -10162,12 +10424,36 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
-            try:
-                vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                                env=vision_env(cfg, env), lazy=lazy)
-            except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
-                cfg = text_only_after_reader_failure(cfg, e)
-                vision = None
+            vlog = appendlog.open_append(cfg["log"]) if cfg.get("log") else None
+            # sasasin FASTLOAD (tools/sasasin/README.md): the picture reader starts on a thread beside the engine instead of
+            # before it; the engine sizes its expert cache from the free VRAM, so it waits at that step until the reader is
+            # up (STRATA_START_GATE, a file this thread creates when the reader is up or failed).  STRATA_VISION_PARALLEL=0:
+            # the reader first, as before.
+            if (not lazy and vcfg.get("elastic") is not True and os.environ.get("STRATA_VISION_PARALLEL", "1") != "0"
+                    and not layer_split_of(cfg) and len(gpu_list(cfg)) <= 1):
+                vision_gate = Path(tempfile.mkdtemp(prefix="strata-gate-")) / "vision-up"
+                env["STRATA_START_GATE"] = str(vision_gate)
+
+                def _vision_bg(vcfg=vcfg, vlog=vlog, venv=vision_env(cfg, env), gate=vision_gate):
+                    try:
+                        vision_box["v"] = Vision(vcfg, log=vlog, env=venv, lazy=lazy)
+                    except BaseException as e:            # noqa: BLE001 - raised again once the engine is up
+                        vision_box["e"] = e
+                    finally:
+                        try:
+                            gate.touch()
+                        except OSError:
+                            pass
+
+                vision_thread = threading.Thread(target=_vision_bg, name="vision-start", daemon=True)
+                vision_thread.start()
+            else:
+                try:
+                    vision = Vision(vcfg, log=vlog,
+                                    env=vision_env(cfg, env), lazy=lazy)
+                except (RuntimeError, OSError) as e:         # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
+                    cfg = text_only_after_reader_failure(cfg, e)
+                    vision = None
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
         from serve import replicas as rp
@@ -10232,7 +10518,32 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         elif split:
             engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
         else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            try:
+                engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            except BaseException:
+                if vision_thread is not None:
+                    vision_thread.join()
+                    if vision_box.get("v") is not None:
+                        vision_box["v"].shutdown()
+                raise
+        if vision_thread is not None:                   # the reader that started beside the engine
+            vision_thread.join()
+            if isinstance(vision_box.get("e"), (RuntimeError, OSError)):   # #5266: text only, the engine keeps running
+                cfg = text_only_after_reader_failure(cfg, vision_box.pop("e"))
+                vision_box["v"] = None
+            if "e" in vision_box:
+                try:
+                    engine.close()
+                except Exception:                       # noqa: BLE001
+                    pass
+                raise vision_box["e"]
+            vision = vision_box["v"]
+            env.pop("STRATA_START_GATE", None)          # a restarted engine sizes its cache at once
+            try:
+                vision_gate.unlink()
+                vision_gate.parent.rmdir()
+            except OSError:
+                pass
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
@@ -10258,6 +10569,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
+        svc.vision_parallel = not layer_split_of(cfg) and len(gpu_list(cfg)) <= 1 and not groups and not split
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
                        else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
@@ -10397,6 +10709,31 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               + ("" if svc.api_key or "*" not in svc.cors_origins else
                  " - WARNING: any web page may use the model (no API key)"), flush=True)
     svc.idle_unload_s = a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0)
+    # Phase 4: early idle-unload on sustained extreme pressure at elastic floor (defaults to 30 s when elastic keep is on).
+    def _cfg_has_elastic_keep() -> bool:
+        cargs = [str(x) for x in (cfg.get("args") or [])]
+        cenv = dict(cfg.get("env") or {})
+        for flag, ek in (("--elastic-vram-keep-mib", "STRATA_ELASTIC_VRAM_KEEP_MIB"),
+                         ("--elastic-sysram-keep-mib", "STRATA_ELASTIC_SYSRAM_KEEP_MIB")):
+            if flag in cargs[:-1]:
+                val = cargs[cargs.index(flag) + 1]
+                if val.isdigit() and int(val) > 0:
+                    return True
+            ev = cenv.get(ek) or os.environ.get(ek)
+            if ev and str(ev).strip().isdigit() and int(str(ev).strip()) > 0:
+                return True
+        return False
+    if cfg.get("elastic_pressure_unload_s") is not None:
+        svc.elastic_pressure_unload_s = max(0.0, float(cfg["elastic_pressure_unload_s"]))
+    else:
+        env_pu = (cfg.get("env") or {}).get("STRATA_ELASTIC_PRESSURE_UNLOAD_S") or os.environ.get("STRATA_ELASTIC_PRESSURE_UNLOAD_S")
+        if env_pu is not None and str(env_pu).strip() != "":
+            try:
+                svc.elastic_pressure_unload_s = max(0.0, float(str(env_pu).strip()))
+            except ValueError:
+                svc.elastic_pressure_unload_s = 0.0
+        elif _cfg_has_elastic_keep():
+            svc.elastic_pressure_unload_s = 30.0
     svc.min_free_vram_mib = a.min_free_vram_mib if a.min_free_vram_mib is not None else \
         int(cfg.get("min_free_vram_mib") or 0)
     svc.before_load = a.before_load or cfg.get("before_load") or None
@@ -10511,6 +10848,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     httpd = serve(svc, host=a.host, port=a.port)
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
+    svc.start_elastic_pressure_unload()
     svc.start_vision_idle()
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
     print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "

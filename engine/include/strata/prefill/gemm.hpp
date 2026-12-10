@@ -49,6 +49,17 @@ public:
     /// shape (so the caller falls back to bf16(), with the same ldx).
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
+    /// sasasin-rdna4 (STRATA_PF_I8_XCACHE=1): mark a scope where consecutive native()/bf16()/f16() calls share an
+    /// immutable activation buffer `X`, so try_gfx12_i8_wmma skips redundant X quantization into (dB, sB).
+    void begin_x_reuse(const uint16_t* X) {
+        reuse_x_ptr_ = X;
+        reuse_x_valid_ = false;
+    }
+    void end_x_reuse() {
+        reuse_x_ptr_ = nullptr;
+        reuse_x_valid_ = false;
+    }
+
     /// Y = X . W^T with both in FP16 (bits).
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
@@ -59,6 +70,16 @@ public:
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+    /// sasasin-rdna4 (STRATA_PF_GDN_F16=1): try gfx12 INT8 WMMA GEMM writing FP16 directly to Y_f16 (half output
+    /// bandwidth). Returns false (no launch) if ineligible; caller falls back to native() with FP32 output.
+    bool try_native_f16out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y_f16, int64_t T,
+                           int64_t N, int64_t K, int64_t ldy = 0, int64_t ldx = 0);
+    /// sasasin-rdna4 (STRATA_HC_DOWN_I8=1): true when gfx12 INT8 WMMA GEMM is enabled on this Gemm instance.
+    bool has_gfx12_i8() const;
+    /// sasasin-rdna4 (STRATA_HC_DOWN_I8=1): HC down projection from pre-quantized per-256 INT8 activations (x_i8, x_sc)
+    /// and either Q8_0 T32-SoA weights (w_q8_t32) or BF16 weights (w_bf16), fusing lo/HC + SiLU -> lo16 output.
+    bool try_hc_down_i8_silu(const int8_t* x_i8, const float* x_sc, const uint8_t* w_q8_t32, const uint16_t* w_bf16,
+                             uint16_t* lo16, int64_t T, int64_t N, int64_t K, bool out_f16, void* stream);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
@@ -66,6 +87,8 @@ public:
     void set_f16_io(bool on) { f16_io_ = on; }
     /// Disable MXFP8 weight-pointer caching for the next bf16() call when W points to a reused scratch buffer.
     void set_bf16_nocache(bool nocache) { mxfp8_nocache_ = nocache; }
+    /// Skip gfx12 INT8 WMMA dispatch for precision-sensitive BF16 projections (e.g. MoE router).
+    void set_i8_skip(bool skip) { i8_skip_ = skip; }
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
@@ -117,6 +140,7 @@ private:
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
     size_t ws_bytes_ = 0;
     bool f16_io_ = false;
+    bool i8_skip_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
     /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
     /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that
@@ -147,6 +171,14 @@ private:
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
     bool mxfp8_nocache_ = false;
+    // STRATA_PF_I8_XCACHE: scoped reuse of quantized activation (dB, sB) across multi-projection groups
+    const uint16_t* reuse_x_ptr_ = nullptr;
+    bool reuse_x_valid_ = false;
+    bool reuse_x_bf16_ = false;
+    int64_t reuse_x_t_ = 0;
+    int64_t reuse_x_k_ = 0;
+    int64_t reuse_x_ldx_ = 0;
+    int reuse_x_blk_ = 0;
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's

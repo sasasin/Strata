@@ -135,6 +135,9 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 # continues from the live session.  Without it the engine ran a window or two past the cut, and the next pass read the
 # whole reasoning again from the checkpoint before it.  The server's own key in `sampling`, never a client's.
 HOLD_KEY = "_strata_hold"
+# sasasin: phase-aware sampling (the request's "thinking_temperature"): (temperature, </think>'s id) for a pass that starts inside the
+# thinking block, set by the server for an engine that says "thinktemp" (GEN think_temperature=F think_end=ID), never by a client
+THINK_KEY = "_strata_think"
 KEEP_CKPT_KEY = "_strata_keep_ckpt"     # Inkling: a later pass of one request - the engine keeps the slot's prompt-end checkpoint (ckpt=0; the server sets it)
 
 

@@ -1,4 +1,5 @@
 #include "strata/core/native_dense.hpp"
+#include "strata/core/sasasin_fastload.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
@@ -335,11 +336,13 @@ void NativeDense::release() {
             for (void*& b : cl)
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
+    for (const void* p : hc_soa_keys_) strata::kernels::fused_gr_hc_soa_unregister(p);
     if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) cudaFree(p);
     scratch_ = nullptr;
     weights_.clear();
     packed_keys_.clear();
+    hc_soa_keys_.clear();
     layer_bytes_.clear();
     bytes_ = 0;
 }
@@ -372,6 +375,63 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
+        // sasasin FASTLOAD: double-buffered pinned staging + async H2D stream avoids 498 synchronous unpinned mmap
+        // cudaMemcpy calls (~2.1 s -> ~0.35 s when warm in page cache, bit-identical bytes).
+        struct DenseStage {
+            enum : size_t { kSlots = 2, kCap = 64ull << 20 };
+            uint8_t* buf[kSlots] = {};
+            cudaEvent_t ev[kSlots] = {};
+            cudaStream_t st = nullptr;
+            size_t cur = 0;
+            bool ok = false;
+            void init() {
+#if defined(__linux__)
+                if (!strata::core::sasasin_fastload_on()) return;
+                if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) { (void) cudaGetLastError(); st = nullptr; return; }
+                for (size_t i = 0; i < kSlots; ++i) {
+                    buf[i] = strata::core::fastload_anon(kCap, 2);
+                    if (buf[i] == nullptr || cudaHostRegister(buf[i], kCap, cudaHostRegisterPortable) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        destroy();
+                        return;
+                    }
+                }
+                ok = true;
+#endif
+            }
+            cudaError_t upload(void* dst, const void* src, size_t n) {
+                if (!ok || n > kCap) return cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice);
+                const size_t s = cur;
+                cur = (cur + 1) % kSlots;
+                (void) cudaEventSynchronize(ev[s]);
+                std::memcpy(buf[s], src, n);
+                cudaError_t r = cudaMemcpyAsync(dst, buf[s], n, cudaMemcpyHostToDevice, st);
+                if (r == cudaSuccess) (void) cudaEventRecord(ev[s], st);
+                return r;
+            }
+            void sync() {
+                if (st != nullptr) (void) cudaStreamSynchronize(st);
+            }
+            void destroy() {
+                sync();
+                for (size_t i = 0; i < kSlots; ++i) {
+                    if (ev[i] != nullptr) { (void) cudaEventDestroy(ev[i]); ev[i] = nullptr; }
+                    if (buf[i] != nullptr) {
+                        (void) cudaHostUnregister(buf[i]);
+                        (void) cudaGetLastError();
+#if defined(__linux__)
+                        munmap(buf[i], kCap);
+#endif
+                        buf[i] = nullptr;
+                    }
+                }
+                if (st != nullptr) { (void) cudaStreamDestroy(st); st = nullptr; }
+                ok = false;
+            }
+            ~DenseStage() { destroy(); }
+        } dstage;
+        dstage.init();
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             const auto* count = gguf.get("split.count");
@@ -486,9 +546,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         std::vector<uint8_t> host(bytes);
                         strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
                                                                (int) ref.ne1);
-                        status = cudaMemcpy(data.get(), host.data(), bytes, cudaMemcpyHostToDevice);
+                        status = dstage.upload(data.get(), host.data(), bytes);
                     } else {
-                        status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
+                        status = dstage.upload(data.get(), gguf.tensor_data(tensor), bytes);
                     }
                 }
                 if (status != cudaSuccess) {
@@ -561,8 +621,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     std::vector<uint8_t> q8;
                     if (f32_inject) q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
                     if (cudaMalloc(&p, bytes) != cudaSuccess ||
-                        cudaMemcpy(p, f32_inject ? (const void*) q8.data() : gguf.tensor_data(tensor), bytes,
-                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        dstage.upload(p, f32_inject ? (const void*) q8.data() : gguf.tensor_data(tensor), bytes) != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
                     ref.hc_q8 = p;
@@ -577,6 +636,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // (--keep-canonical, a layer split) is quantized on the GPU from the arena's bf16; a skipped row (the
             // single-GPU default: add_hc_skip) from the pack file on the host, and has no bf16 copy at all. The
             // inject rows stay bf16 (82 KB), the final mixer stays bf16 (it runs once a window).
+            struct SkippedHc {
+                std::string name;
+                WeightRef* ref = nullptr;
+                uint64_t bytes = 0;
+                std::vector<uint8_t> q8;
+                void* dev = nullptr;
+            };
+            std::vector<SkippedHc> skipped_hc;
             uint64_t made = 0;
             for (auto& [name, ref] : table.table_) {
                 if (ref.q8_scale != nullptr || ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
@@ -587,6 +654,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense (STRATA_HC_Q8): " + name + " is not a bf16 matrix"; return false;
                 }
                 const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
+                if (skipped && strata::core::sasasin_fastload_on()) {
+                    skipped_hc.push_back(SkippedHc{name, &ref, bytes, {}, nullptr});
+                    continue;
+                }
                 void* p = nullptr;
                 if (cudaMalloc(&p, bytes) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + name; return false; }
                 weights_.push_back(p);
@@ -605,8 +676,64 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 allocated += alloc_bytes(bytes);
                 ++made;
             }
+            if (!skipped_hc.empty()) {
+                // sasasin FASTLOAD: read + quantize the 192 skipped BF16 HC projections in parallel across CPU cores
+                // (exact same q8_0_of_bf16 arithmetic -> bit-identical) instead of 1-threaded serial loop (~1.5 s -> ~0.15 s).
+                std::atomic<size_t> next_hc{0};
+                std::atomic<bool> hc_fail{false};
+                std::mutex hc_mu;
+                std::string hc_err;
+                const int nt = std::min<int>((int) skipped_hc.size(), strata::core::fastload_threads());
+                auto hc_work = [&] {
+                    std::vector<uint16_t> host;
+                    std::string lerr;
+                    for (size_t idx; !hc_fail.load(std::memory_order_relaxed) && (idx = next_hc.fetch_add(1)) < skipped_hc.size();) {
+                        if (!table.read_bf16_host(skipped_hc[idx].name, host, lerr)) {
+                            std::lock_guard<std::mutex> lk(hc_mu);
+                            if (hc_err.empty()) hc_err = lerr;
+                            hc_fail.store(true);
+                            return;
+                        }
+                        skipped_hc[idx].q8 = q8_0_of_bf16(host.data(), (uint64_t) host.size());
+                    }
+                };
+                std::vector<std::thread> pool;
+                for (int t = 1; t < nt; ++t) pool.emplace_back(hc_work);
+                hc_work();
+                for (auto& t : pool) t.join();
+                if (hc_fail.load()) { err = hc_err; return false; }
+                for (auto& item : skipped_hc) {
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, item.bytes) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + item.name; return false; }
+                    weights_.push_back(p);
+                    if (dstage.upload(p, item.q8.data(), item.bytes) != cudaSuccess) {
+                        err = "native dense (STRATA_HC_Q8) upload " + item.name; return false;
+                    }
+                    item.ref->hc_q8 = p;
+                    hc_q8_bytes += item.bytes;
+                    allocated += alloc_bytes(item.bytes);
+                    ++made;
+                }
+            }
+            dstage.sync();
             if (made && (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)) {
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
+            }
+            if (strata::kernels::fused_gr_hc_soa_enabled()) {
+                static const bool hc_soa_down = [] {
+                    const char* d = std::getenv("STRATA_HC_Q8_SOA_DOWN");
+                    return d != nullptr && d[0] == '1';
+                }();
+                for (const auto& [name, ref] : table.table_) {
+                    // Repack _up.weight (default) and optionally _down.weight (STRATA_HC_Q8_SOA_DOWN=1) in-place as T32-SoA.
+                    const bool want = name.ends_with("_up.weight") || (hc_soa_down && name.ends_with("_down.weight"));
+                    if (ref.hc_q8 != nullptr && want &&
+                        ref.ne0 % 64 == 0 && ref.ne1 % 32 == 0) {
+                        if (strata::kernels::fused_gr_hc_soa_repack_inplace((void*) ref.hc_q8, ref.ne0, ref.ne1, nullptr))
+                            hc_soa_keys_.push_back(ref.hc_q8);
+                    }
+                }
+                (void) cudaDeviceSynchronize();
             }
         }
         if (hc_q8_env()) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use

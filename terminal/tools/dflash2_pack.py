@@ -144,6 +144,10 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         vec(p + "attention_conv.base_kernel")
         vec(p + "mlp_conv.base_kernel")
     mat("candidate_selector.hidden_projection.weight")
+    if "mtp_prefix_conditioner.linear_fc.weight" in f.header:
+        mat("mtp_prefix_conditioner.linear_fc.weight")
+        vec("mtp_prefix_conditioner.norm1.weight")
+        vec("mtp_prefix_conditioner.norm2.weight")
     for n in ("predecessor_codebook", "successor_codebook"):
         if q4_selector:   # --q4_0-selector: ggml Q4_0 rows in block order (NOT tiled): 8 blocks of 18 bytes a row of 256, the community GGUF's selector_* bytes
             w = load_tensor(f, "candidate_selector." + n)
@@ -152,17 +156,23 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         a = raw_bf16(f, "candidate_selector." + n)
         add("candidate_selector." + n, "bf16", a.shape, a.tobytes())
 
-    if cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [19, 23, 27, 31, 35]:
+    if "mtp_prefix_conditioner.linear_fc.weight" in f.header:
+        src_label = "Piggy12/Qwen3.8-next-120b-dmtp"
+    elif cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [19, 23, 27, 31, 35]:
         src_label = "RadixArk/Qwen4-35B-A3B-Dflash2"
     else:
         src_label = "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744"
+    rope_theta = cfg.get("rope_parameters", {}).get("rope_theta", cfg.get("rope_theta", 10000.0))
+    window_sz = dc.get("swa_window_size", cfg.get("sliding_window", 2048))
     meta = {
         "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
-        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": cfg["rope_parameters"]["rope_theta"],
+        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": window_sz, "rope_theta": rope_theta,
         "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": src_label,
     }
+    if "mtp_prefix_conditioner.linear_fc.weight" in f.header:
+        meta["dmtp_mode"] = "t1_fusion"
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:

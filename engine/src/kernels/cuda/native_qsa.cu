@@ -23,6 +23,9 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_qsa.hpp"
+#define STRATA_Q81_FASTMATH_DIV 1
+#include "strata/kernels/q8_1_finite.hpp"
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -100,6 +103,35 @@ __global__ void gate(const float* attn, const float* __restrict__ q_full, float*
     const float sigmoid = 1.0f / (1.0f + expf(-raw));
     output[i] = attn[i] * sigmoid;
 }
+struct QsaQ81 { half2 ds; int8_t qs[32]; };
+__global__ void __launch_bounds__(256) gate_q8_1(const float* __restrict__ attn, const float* __restrict__ q_full,
+                                                 float* __restrict__ output, QsaQ81* __restrict__ xq,
+                                                 int n_head, int head_dim) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = std::size_t(n_head) * head_dim;
+    if (i >= total) return;
+    const std::size_t head = i / head_dim, channel = i % head_dim;
+    const float raw = q_full[head * 2 * head_dim + head_dim + channel];
+    const float sigmoid = 1.0f / (1.0f + expf(-raw));
+    const float val = attn[i] * sigmoid;
+    if (output != nullptr) output[i] = val;
+    {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+        float amax = fabsf(val), sum = val;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        const float d = q8_1_finite(q81_div(amax, 127.0f));
+        const int8_t q = q8_1_quant(val, d, amax);
+        QsaQ81* dst = xq + (i >> 5);
+        const unsigned lane = (unsigned) (i & 31);
+        dst->qs[lane] = q;
+        if (lane == 0) dst->ds = q8_1_ds(d, sum);
+    }
+}
 std::size_t elements(int cols, int rows) {
     if (cols <= 0 || rows <= 0 || std::uint64_t(cols) * rows > std::uint64_t(std::numeric_limits<int>::max()))
         throw std::invalid_argument("native QSA requires positive bounded dimensions");
@@ -162,6 +194,16 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
     const auto count = elements(head_dim, n_head);
     buffers(attn, count * 4, q_full, count * 8, output, stream);
     gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
+    check_launch();
+}
+void native_qsa_gate_apply_q8_1(const float* attn, const float* q_full, float* output,
+                                void* q8_1_out, int n_head, int head_dim, void* stream) {
+    const auto count = elements(head_dim, n_head);
+    if ((head_dim & 31) != 0 || !q8_1_out || !stream || !valid(attn, count * 4) || !valid(q_full, count * 8) ||
+        (output != nullptr && !valid(output, count * 4)))
+        throw std::invalid_argument("native QSA gate+q8_1 requires head_dim%32==0, stream, and valid spans");
+    gate_q8_1<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        attn, q_full, output, static_cast<QsaQ81*>(q8_1_out), n_head, head_dim);
     check_launch();
 }
 } // namespace strata::kernels

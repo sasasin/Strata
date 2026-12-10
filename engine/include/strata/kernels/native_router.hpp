@@ -16,6 +16,14 @@ bool native_router_enabled();
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream);
 /// n_tok rows at once (logits [n,512], ids/weights [n,10]); each row exactly as the single call.
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
+/// sasasin-rdna4 STRATA_FUSE_ROUTE_PUBLISH: native_router_top10_multi (1..8 tokens), then resident_hits_plan (when `plan` is
+/// not null; res_layer, cache_base, slot_off, blob, capx as there), then doorbell_publish_res (x [nx floats], res_layer,
+/// x_out / ids_out / d_seq as there, k = n_tok * 10) in one launch, bitwise the three calls (route_publish_parity).
+void native_router_top10_multi_publish(const float* logits, int32_t* ids, float* weights, int n_tok, const int32_t* res_layer,
+                                       int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                       int32_t* plan, long long capx, const float* x, int64_t nx, float* x_out, int32_t* ids_out,
+                                       uint32_t* d_seq, void* stream,
+                                       const int32_t* adapt_want = nullptr, const int32_t* adapt_land = nullptr);
 /// The same contract for a model family's (experts, top-k): 512 / 10 (Flash-Next: the two calls above, unchanged) and
 /// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);

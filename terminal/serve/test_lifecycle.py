@@ -3,6 +3,7 @@ import json
 import io
 import os
 import subprocess
+import threading
 import time
 import unittest
 import urllib.error
@@ -200,6 +201,216 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.request("/v1/unload", {})[0], 409)
         self.assertEqual(self.engine.closes, 0)
         self.assertEqual(self.request("/v1/load", {}, {"Content-Type": "text/plain"})[0], 415)
+
+
+class ParallelEnsureLoaded(unittest.TestCase):
+    def _make_pair(self, base_env=None):
+        tok = ByteTokenizer()
+        engine = ResidentEngine(tok)
+        engine.spawn = ("strata", ["--serve"], None, None, base_env, False, None)
+
+        class FakeVision:
+            def __init__(self):
+                self.elastic = False
+                self._alive = False
+                self.restarts = 0
+                self.unloads = 0
+
+            def alive(self):
+                return self._alive
+
+            def restart(self):
+                self.restarts += 1
+                self._alive = True
+
+            def unload(self):
+                self.unloads += 1
+                self._alive = False
+
+        vision = FakeVision()
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"), vision=vision)
+        return svc, engine, vision
+
+    def test_parallel_restart_sets_gate_overlaps_and_cleans_up(self):
+        base_env = {"KEEP": "1"}
+        svc, engine, vision = self._make_pair(base_env=base_env)
+        vision_entered = threading.Event()
+        engine_entered = threading.Event()
+        seen_gate: list[str | None] = []
+
+        def v_restart():
+            vision_entered.set()
+            self.assertTrue(engine_entered.wait(timeout=3), "vision and engine did not overlap")
+            vision.restarts += 1
+            vision._alive = True
+
+        def e_restart():
+            gate = (engine.spawn[4] or {}).get("STRATA_START_GATE")
+            seen_gate.append(gate)
+            engine_entered.set()
+            self.assertTrue(vision_entered.wait(timeout=3), "engine and vision did not overlap")
+            # Wait for the gate file created when vision.restart() finishes
+            deadline = time.time() + 3.0
+            while gate and not os.path.exists(gate) and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(gate and os.path.exists(gate), "STRATA_START_GATE was not created")
+            engine.loaded = True
+            engine.starts += 1
+            engine.unloaded = False
+
+        vision.restart = v_restart
+        engine.restart = e_restart
+
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PARALLEL": "1"}):
+            with svc.fifo:
+                svc.ensure_loaded()
+
+        self.assertTrue(engine.loaded)
+        self.assertTrue(vision.alive())
+        self.assertEqual(len(seen_gate), 1)
+        self.assertIsNotNone(seen_gate[0])
+        self.assertFalse(os.path.exists(seen_gate[0]))
+        self.assertFalse(os.path.exists(os.path.dirname(seen_gate[0])))
+        self.assertIs(engine.spawn[4], base_env)
+        self.assertNotIn("STRATA_START_GATE", base_env)
+
+    def test_engine_failure_unloads_started_vision_and_cleans_gate(self):
+        base_env = {"KEEP": "1"}
+        svc, engine, vision = self._make_pair(base_env=base_env)
+        seen_gate: list[str | None] = []
+
+        def e_fail():
+            seen_gate.append((engine.spawn[4] or {}).get("STRATA_START_GATE"))
+            raise OSError("missing binary")
+
+        engine.restart = e_fail
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PARALLEL": "1"}):
+            with svc.fifo, self.assertRaisesRegex(EngineDied, "could not be started"):
+                svc.ensure_loaded()
+
+        self.assertEqual(vision.restarts, 1)
+        self.assertEqual(vision.unloads, 1)
+        self.assertFalse(vision.alive())
+        self.assertIs(engine.spawn[4], base_env)
+        self.assertFalse(os.path.exists(seen_gate[0]))
+
+    def test_vision_failure_unloads_started_engine_and_raises_engine_died(self):
+        svc, engine, vision = self._make_pair(base_env={"KEEP": "1"})
+        seen_gate: list[str | None] = []
+
+        def v_fail():
+            raise RuntimeError("mmproj corrupt")
+
+        def e_ok():
+            gate = (engine.spawn[4] or {}).get("STRATA_START_GATE")
+            seen_gate.append(gate)
+            deadline = time.time() + 3.0
+            while gate and not os.path.exists(gate) and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(gate and os.path.exists(gate), "gate must still be touched when vision fails")
+            engine.loaded = True
+            engine.starts += 1
+            engine.unloaded = False
+
+        vision.restart = v_fail
+        engine.restart = e_ok
+
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PARALLEL": "1"}):
+            with svc.fifo, self.assertRaisesRegex(EngineDied, "vision encoder failed to start: mmproj corrupt"):
+                svc.ensure_loaded()
+
+        self.assertFalse(engine.loaded)
+        self.assertTrue(engine.unloaded)
+        self.assertEqual(engine.closes, 1)
+        self.assertFalse(os.path.exists(seen_gate[0]))
+
+    def test_disable_switches_fall_back_to_serial(self):
+        for env_val, attr_val in (("0", True), ("1", False)):
+            with self.subTest(env=env_val, vision_parallel=attr_val):
+                svc, engine, vision = self._make_pair(base_env={"KEEP": "1"})
+                svc.vision_parallel = attr_val
+                order: list[str] = []
+
+                def v_restart():
+                    order.append("vision_start")
+                    vision._alive = True
+                    order.append("vision_done")
+
+                def e_restart():
+                    order.append("engine_start")
+                    self.assertNotIn("STRATA_START_GATE", engine.spawn[4] or {})
+                    engine.loaded = True
+                    engine.unloaded = False
+
+                vision.restart = v_restart
+                engine.restart = e_restart
+
+                with mock.patch.dict(os.environ, {"STRATA_VISION_PARALLEL": env_val}):
+                    with svc.fifo:
+                        svc.ensure_loaded()
+
+                self.assertEqual(order, ["vision_start", "vision_done", "engine_start"])
+
+
+class ElasticStatusTests(unittest.TestCase):
+    def test_elastic_status_states(self):
+        tok = ByteTokenizer()
+        engine = ResidentEngine(tok)
+        engine.loaded = False
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        self.assertEqual(svc.elastic_status()["status"], "not loaded")
+        self.assertFalse(svc.elastic_status()["loaded"])
+
+        engine.loaded = True
+        engine.info = {"vram_elastic": 1}
+        self.assertEqual(svc.elastic_status()["status"], "unsupported")
+        self.assertTrue(svc.elastic_status()["loaded"])
+
+        engine.info = {"vram_elastic": 1, "elastic_vram_keep_mib": 4096, "elastic_sysram_keep_mib": 8192}
+        engine.elastic_status = lambda timeout=5.0: {
+            "vram_keep_mib": 4096, "vram_free_mib": 4200, "at_vram_floor": 0,
+            "sysram_keep_mib": 8192, "ram_avail_mib": 9000, "at_ram_floor": 0,
+        }
+        with svc.fifo:
+            self.assertEqual(svc.elastic_status()["status"], "busy")
+        res = svc.elastic_status()
+        self.assertEqual(res["status"], "ok")
+        self.assertTrue(res["loaded"])
+        self.assertEqual(res["vram_keep_mib"], 4096)
+        self.assertEqual(res["sysram_keep_mib"], 8192)
+
+    def test_extreme_pressure_early_unload_triggers_and_resets(self):
+        tok = ByteTokenizer()
+        engine = ResidentEngine(tok)
+        engine.loaded = True
+        engine.info = {"vram_elastic": 1, "elastic_vram_keep_mib": 4096, "elastic_sysram_keep_mib": 8192}
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        svc.elastic_pressure_unload_s = 10.0
+        svc.last_request_at = time.time() - 60.0
+
+        state = {"vram_keep_mib": 4096, "vram_free_mib": 1500, "at_vram_floor": 1,
+                 "sysram_keep_mib": 8192, "ram_avail_mib": 12000, "at_ram_floor": 0}
+        engine.elastic_status = lambda timeout=5.0: dict(state)
+
+        # Starts counting at t=100, does not unload yet at t=105
+        self.assertEqual(svc.check_extreme_pressure_once(now=100.0), "pressure")
+        self.assertTrue(engine.loaded)
+        self.assertEqual(svc.check_extreme_pressure_once(now=105.0), "pressure")
+        self.assertTrue(engine.loaded)
+
+        # Pressure clears at t=108 -> timer resets
+        state["vram_free_mib"] = 4100
+        self.assertEqual(svc.check_extreme_pressure_once(now=108.0), "ok")
+        self.assertIsNone(svc._extreme_pressure_since)
+
+        # Sustained SysRAM floor pressure from t=200 to t=211 -> triggers early unload
+        state["at_vram_floor"] = 0
+        state["at_ram_floor"] = 1
+        state["ram_avail_mib"] = 3000
+        self.assertEqual(svc.check_extreme_pressure_once(now=200.0), "pressure")
+        self.assertEqual(svc.check_extreme_pressure_once(now=211.0), "unloaded")
+        self.assertFalse(engine.loaded)
+        self.assertEqual(svc._extreme_pressure_unloads, 1)
 
 
 if __name__ == "__main__":

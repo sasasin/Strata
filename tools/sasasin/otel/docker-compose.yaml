@@ -1,0 +1,15 @@
+# sasasin-rdna4: a local trace store for Strata performance analysis.
+# Jaeger v2 all-in-one: OTLP in on 127.0.0.1:4317 (gRPC) / 4318 (HTTP), the UI and the query API on 127.0.0.1:16686,
+# and Jaeger's built-in MCP server (2.23+) at http://127.0.0.1:16686/api/ai/mcp/ for Claude Code (.mcp.json at the
+# repository root).  Traces are kept in memory: restarting the container clears them.
+#   docker compose -f tools/sasasin/otel/docker-compose.yaml up -d
+#   python3 tools/sasasin/otel/strata_otel.py tail        (the engine log -> spans)
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    container_name: strata-jaeger
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
