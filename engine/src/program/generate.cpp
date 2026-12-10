@@ -18784,7 +18784,9 @@ int main(int argc, char** argv) {
             const int64_t floor_slots = xcache.segmented()
                                             ? vram_floor_slots_of(xcache, pf_parts.empty() ? nullptr : &pf_parts[0])
                                             : xcache.slots();
-            const bool at_vram_floor = (!xcache.segmented() || xcache.slots() <= floor_slots) && own_b == 0;
+            const int64_t seg_b = xcache.segment_bytes() > 0 ? xcache.segment_bytes() : 1;
+            const int64_t floor_seg_b = ((xcache.bytes_of(floor_slots) + seg_b - 1) / seg_b) * seg_b;
+            const bool at_vram_floor = (!xcache.segmented() || xcache.mapped_bytes() <= floor_seg_b) && own_b == 0;
             const bool at_ram_floor = !src.ram_elastic() || src.ram_mapped_bytes() == 0;
             std::printf("ELASTIC vram_keep_mib=%d vram_eff_mib=%lld vram_free_mib=%lld "
                         "expert_cache_mib=%lld expert_cache_full_mib=%lld expert_slots=%lld expert_slots_full=%lld "

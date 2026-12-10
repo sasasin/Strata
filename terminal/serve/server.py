@@ -4746,6 +4746,10 @@ class Service:
         # only start it again when this much VRAM is free, and run this command first (e.g. to unload another
         # server's model); the next request after an unload starts the engine again
         self.idle_unload_s = 0
+        self.elastic_pressure_unload_s = 0.0
+        self._extreme_pressure_since: float | None = None
+        self._extreme_pressure_reason: str | None = None
+        self._extreme_pressure_unloads = 0
         self.min_free_vram_mib = 0
         self.before_load = None
         self.before_load_timeout_s = 120.0               # #1997: how long the before_load command may run
@@ -5600,19 +5604,27 @@ class Service:
 
     def elastic_status(self, timeout: float = 10.0) -> dict:
         """GET /v1/elastic: report current automatic VRAM/SysRAM elastic headroom state without disrupting requests."""
+        ps = float(getattr(self, "elastic_pressure_unload_s", 0.0) or 0.0)
+        since = getattr(self, "_extreme_pressure_since", None)
+        p_info = {
+            "pressure_unload_s": ps,
+            "extreme_pressure_s": round(max(0.0, time.monotonic() - since), 1) if since is not None else 0.0,
+            "extreme_pressure_reason": getattr(self, "_extreme_pressure_reason", None),
+            "extreme_pressure_unloads": int(getattr(self, "_extreme_pressure_unloads", 0) or 0),
+        }
         if not self.loaded():
-            return {"status": "not loaded", "loaded": False}
+            return {"status": "not loaded", "loaded": False, **p_info}
         if not hasattr(self.engine, "elastic_status") or not self._engine_has_elastic_command():
-            return {"status": "unsupported", "loaded": True}
+            return {"status": "unsupported", "loaded": True, **p_info}
         if not self.fifo.acquire(blocking=False):
-            return {"status": "busy", "loaded": True}
+            return {"status": "busy", "loaded": True, **p_info}
         try:
             if not self.loaded():
-                return {"status": "not loaded", "loaded": False}
+                return {"status": "not loaded", "loaded": False, **p_info}
             out = self.engine.elastic_status(timeout=timeout)
-            return {"status": "ok", "loaded": True, **out}
+            return {"status": "ok", "loaded": True, **out, **p_info}
         except (ValueError, TimeoutError, EngineDied) as e:
-            return {"status": "error", "loaded": self.loaded(), "error": str(e)}
+            return {"status": "error", "loaded": self.loaded(), "error": str(e), **p_info}
         finally:
             self.fifo.release()
 
@@ -5778,6 +5790,74 @@ class Service:
                 except EngineStuck as e:                # tried again at the next turn; the thread keeps running
                     print(f"[strata] idle unload: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
+
+    def check_extreme_pressure_once(self, now: float | None = None) -> str:
+        """Phase 4: inspect elastic floor state once; if extreme VRAM or SysRAM pressure persists for
+        `elastic_pressure_unload_s` seconds while idle, unload the model early (next request reloads it)."""
+        limit_s = float(getattr(self, "elastic_pressure_unload_s", 0.0) or 0.0)
+        if limit_s <= 0 or not hasattr(self.engine, "unload"):
+            self._extreme_pressure_since = None
+            self._extreme_pressure_reason = None
+            return "off"
+        if not self.loaded():
+            self._extreme_pressure_since = None
+            self._extreme_pressure_reason = None
+            return "not loaded"
+        st = self.elastic_status(timeout=5.0)
+        if st.get("status") != "ok":
+            # Busy inference or transient read error resets the sustained-pressure timer so we never unload mid-work.
+            self._extreme_pressure_since = None
+            self._extreme_pressure_reason = None
+            return str(st.get("status") or "skip")
+        t_now = time.monotonic() if now is None else float(now)
+        vram_keep = int(st.get("vram_keep_mib") or 0)
+        vram_free = int(st.get("vram_free_mib") or 0)
+        at_vram_floor = int(st.get("at_vram_floor") or 0) == 1
+        ram_keep = int(st.get("sysram_keep_mib") or 0)
+        ram_avail = int(st.get("ram_avail_mib") or 0)
+        at_ram_floor = int(st.get("at_ram_floor") or 0) == 1
+        reasons: list[str] = []
+        if vram_keep > 0 and at_vram_floor and vram_free < max(0, vram_keep - 512):
+            reasons.append(f"VRAM at floor ({vram_free} MiB free < keep {vram_keep} MiB)")
+        if ram_keep > 0 and at_ram_floor and ram_avail < max(0, ram_keep - 512):
+            reasons.append(f"SysRAM at floor ({ram_avail} MiB avail < keep {ram_keep} MiB)")
+        if not reasons:
+            self._extreme_pressure_since = None
+            self._extreme_pressure_reason = None
+            return "ok"
+        self._extreme_pressure_reason = "; ".join(reasons)
+        if self._extreme_pressure_since is None:
+            self._extreme_pressure_since = t_now
+            print(f"[strata] extreme memory pressure detected ({self._extreme_pressure_reason}); "
+                  f"early unload in {limit_s:.0f} s if sustained while idle", flush=True)
+            return "pressure"
+        if t_now - self._extreme_pressure_since < limit_s:
+            return "pressure"
+        min_idle = min(10.0, limit_s)
+        res = self.unload(idle_for=min_idle)
+        if res == "unloaded":
+            self._extreme_pressure_unloads += 1
+            print(f"[strata] early unload triggered after {limit_s:.0f} s of extreme pressure "
+                  f"({self._extreme_pressure_reason}); the next request loads the model again", flush=True)
+            self._extreme_pressure_since = None
+            self._extreme_pressure_reason = None
+        return res
+
+    def start_elastic_pressure_unload(self):
+        limit_s = float(getattr(self, "elastic_pressure_unload_s", 0.0) or 0.0)
+        if limit_s <= 0 or not hasattr(self.engine, "unload"):
+            return
+        print(f"[strata] early unload on sustained extreme elastic pressure: {limit_s:g} s", flush=True)
+
+        def loop():
+            poll_s = max(0.5, min(2.0, limit_s / 4.0))
+            while True:
+                time.sleep(poll_s)
+                try:
+                    self.check_extreme_pressure_once()
+                except EngineStuck as e:
+                    print(f"[strata] elastic pressure unload: {e}", flush=True)
+        threading.Thread(target=loop, daemon=True, name="strata-elastic-pressure").start()
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
@@ -10629,6 +10709,31 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               + ("" if svc.api_key or "*" not in svc.cors_origins else
                  " - WARNING: any web page may use the model (no API key)"), flush=True)
     svc.idle_unload_s = a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0)
+    # Phase 4: early idle-unload on sustained extreme pressure at elastic floor (defaults to 30 s when elastic keep is on).
+    def _cfg_has_elastic_keep() -> bool:
+        cargs = [str(x) for x in (cfg.get("args") or [])]
+        cenv = dict(cfg.get("env") or {})
+        for flag, ek in (("--elastic-vram-keep-mib", "STRATA_ELASTIC_VRAM_KEEP_MIB"),
+                         ("--elastic-sysram-keep-mib", "STRATA_ELASTIC_SYSRAM_KEEP_MIB")):
+            if flag in cargs[:-1]:
+                val = cargs[cargs.index(flag) + 1]
+                if val.isdigit() and int(val) > 0:
+                    return True
+            ev = cenv.get(ek) or os.environ.get(ek)
+            if ev and str(ev).strip().isdigit() and int(str(ev).strip()) > 0:
+                return True
+        return False
+    if cfg.get("elastic_pressure_unload_s") is not None:
+        svc.elastic_pressure_unload_s = max(0.0, float(cfg["elastic_pressure_unload_s"]))
+    else:
+        env_pu = (cfg.get("env") or {}).get("STRATA_ELASTIC_PRESSURE_UNLOAD_S") or os.environ.get("STRATA_ELASTIC_PRESSURE_UNLOAD_S")
+        if env_pu is not None and str(env_pu).strip() != "":
+            try:
+                svc.elastic_pressure_unload_s = max(0.0, float(str(env_pu).strip()))
+            except ValueError:
+                svc.elastic_pressure_unload_s = 0.0
+        elif _cfg_has_elastic_keep():
+            svc.elastic_pressure_unload_s = 30.0
     svc.min_free_vram_mib = a.min_free_vram_mib if a.min_free_vram_mib is not None else \
         int(cfg.get("min_free_vram_mib") or 0)
     svc.before_load = a.before_load or cfg.get("before_load") or None
@@ -10743,6 +10848,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     httpd = serve(svc, host=a.host, port=a.port)
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
+    svc.start_elastic_pressure_unload()
     svc.start_vision_idle()
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
     print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
