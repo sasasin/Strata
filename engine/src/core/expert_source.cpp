@@ -1739,6 +1739,22 @@ void FileExpertSource::close() {
     ram_stop();
     io_stop();
     inputs_.clear();
+    if (spill_bounce_ != nullptr) {
+        (void) cudaFreeHost(spill_bounce_);
+        spill_bounce_ = nullptr;
+        spill_bounce_bytes_ = 0;
+    }
+    if (ram_elastic_active_ || !ram_segs_.empty()) {
+        for (size_t i = 0; i < ram_segs_.size(); ++i) unmap_ram_segment(i);
+        ram_segs_.clear();
+        ram_loc_.clear();
+        ram_base_count_ = 0;
+        ram_mapped_bytes_ = 0;
+        ram_pinned_bytes_ = 0;
+        ram_base_total_bytes_ = 0;
+        ram_spill_bytes_ = 0;
+        ram_elastic_active_ = false;
+    }
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
         else {
@@ -3024,12 +3040,13 @@ bool FileExpertSource::recheck_unbuffered(std::string& why) {
     // is exactly the experts outside it - the GPU cache's (refilled after a prompt borrowed their slots) and the
     // ones neither holds
     const uint64_t experts = expert_bytes();
-    const uint64_t read = experts > complement_bytes_ ? experts - complement_bytes_ : 0;
+    const uint64_t res_b = resident_bytes();
+    const uint64_t read = experts > res_b ? experts - res_b : 0;
     std::string w;
     const bool ub = file_tier_unbuffered(paths_, 0, read, w);
     char head[96];
     std::snprintf(head, sizeof head, "re-checked with the RAM copy built (%.2f GiB): ",
-                  (double) complement_bytes_ / 1073741824.0);
+                  (double) res_b / 1073741824.0);
     why = head + w;
     if (ub == !direct_.empty()) return ub;
     if (ub) return open_direct(why);
@@ -4150,6 +4167,12 @@ bool FileExpertSource::pin_cache_complement(
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
     if (!cache.valid()) { err = "FileExpertSource: the GPU expert cache is not open"; return false; }
+#if defined(__linux__)
+    if (ram_seg_req_ > 0) {
+        return pin_cache_complement_segmented(cache, err, pin, additional_gpu_pairs, lend_from_slot,
+                                              headroom_bytes, budget_bytes, rank);
+    }
+#endif
     const bool onepass = deferred_cache_ != nullptr && deferred_cache_ == &cache && (!sdirect_.empty() || !direct_.empty());
     if (cache.fills() != cache.resident() && !onepass) {
         err = "FileExpertSource: the GPU expert cache is not fully filled";
@@ -5469,7 +5492,839 @@ bool FileExpertSource::pin_cache_complement(
     return true;
 }
 
+int64_t FileExpertSource::ram_mapped_base_segments() const {
+    int64_t n = 0;
+    for (size_t i = 0; i < ram_base_count_ && i < ram_segs_.size(); ++i)
+        if (ram_segs_[i].mapped) ++n;
+    return n;
+}
+
+int64_t FileExpertSource::ram_spill_segments() const {
+    int64_t n = 0;
+    for (size_t i = ram_base_count_; i < ram_segs_.size(); ++i)
+        if (ram_segs_[i].mapped) ++n;
+    return n;
+}
+
+uint8_t* FileExpertSource::ram_loc_mut_ptr(size_t index, uint64_t need_bytes) const {
+    if (!ram_elastic_active_ || index >= ram_loc_.size()) return nullptr;
+    const RamLoc loc = ram_loc_[index];
+    if (loc.seg < 0 || (size_t) loc.seg >= ram_segs_.size()) return nullptr;
+    const RamSegment& s = ram_segs_[(size_t) loc.seg];
+    if (!s.mapped || s.host == nullptr || (uint64_t) loc.off > s.bytes || need_bytes > s.bytes - (uint64_t) loc.off)
+        return nullptr;
+    return s.host + loc.off;
+}
+
+bool FileExpertSource::ram_loc_exchange(size_t in, size_t out) {
+    if (!ram_elastic_active_ || in >= ram_loc_.size() || out >= ram_loc_.size()) return false;
+    const RamLoc loc = ram_loc_[in];
+    if (loc.seg < 0 || ram_loc_[out].seg >= 0 || (size_t) loc.seg >= ram_segs_.size()) return false;
+    RamSegment& s = ram_segs_[(size_t) loc.seg];
+    if (!s.mapped) return false;
+    if (loc.entry_idx < s.entries.size() && s.entries[loc.entry_idx].first == (uint32_t) in)
+        s.entries[loc.entry_idx].first = (uint32_t) out;
+    ram_loc_[out] = loc;
+    ram_loc_[in] = {-1, 0, 0};
+    return true;
+}
+
+bool FileExpertSource::alloc_ram_segment(RamSegment& seg, bool pin_now, std::string& err, bool use_thp) {
+#if !defined(__linux__)
+    (void) seg; (void) pin_now; (void) use_thp;
+    err = "FileExpertSource: segmented elastic SysRAM is Linux-only";
+    return false;
+#else
+    if (seg.bytes == 0) { err = "FileExpertSource: zero-size RAM segment"; return false; }
+    void* p = mmap(nullptr, (size_t) seg.bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED || p == nullptr) {
+        err = "FileExpertSource: mmap for RAM segment failed (errno " + std::to_string(errno) + ")";
+        return false;
+    }
+    if (use_thp && fastload_thp()) (void) madvise(p, (size_t) seg.bytes, MADV_HUGEPAGE);
+    seg.host = static_cast<uint8_t*>(p);
+    seg.device = nullptr;
+    seg.mapped = true;
+    seg.pinned = false;
+    if (pin_now) {
+        touch_pages_parallel(seg.host, 0, seg.bytes, std::min(fastload_threads(), 8));
+        if (cudaHostRegister(seg.host, (size_t) seg.bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+            void* dev = nullptr;
+            if (cudaHostGetDevicePointer(&dev, seg.host, 0) == cudaSuccess && dev != nullptr) {
+                seg.device = static_cast<const uint8_t*>(dev);
+                seg.pinned = true;
+            } else {
+                (void) cudaGetLastError();
+                (void) cudaHostUnregister(seg.host);
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    ram_mapped_bytes_ += seg.bytes;
+    if (seg.pinned) ram_pinned_bytes_ += seg.bytes;
+    if (seg.spill) ram_spill_bytes_ += seg.bytes;
+    complement_bytes_ = ram_mapped_bytes_;
+    complement_pinned_ = ram_pinned_bytes_ > 0;
+    return true;
+#endif
+}
+
+void FileExpertSource::unmap_ram_segment(size_t seg_idx) {
+    if (seg_idx >= ram_segs_.size()) return;
+    RamSegment& s = ram_segs_[seg_idx];
+    if (!s.mapped && s.host == nullptr) return;
+    ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
+    for (const auto& [idx, off] : s.entries) {
+        (void) off;
+        if (idx < ram_loc_.size() && ram_loc_[idx].seg == (int32_t) seg_idx) {
+            if (fs != nullptr && n_expert_ > 0)
+                fs->hold((int64_t) (idx / (size_t) n_expert_), (int32_t) (idx % (size_t) n_expert_));
+            ram_loc_[idx] = {-1, 0, 0};
+            if (fs != nullptr && n_expert_ > 0)
+                fs->unhold((int64_t) (idx / (size_t) n_expert_), (int32_t) (idx % (size_t) n_expert_));
+        }
+    }
+    if (s.pinned && s.host != nullptr) {
+        (void) cudaHostUnregister(s.host);
+        (void) cudaGetLastError();
+        if (ram_pinned_bytes_ >= s.bytes) ram_pinned_bytes_ -= s.bytes;
+        else ram_pinned_bytes_ = 0;
+    }
+#if defined(__linux__)
+    if (s.host != nullptr && s.bytes > 0) (void) munmap(s.host, (size_t) s.bytes);
+#endif
+    if (ram_mapped_bytes_ >= s.bytes) ram_mapped_bytes_ -= s.bytes;
+    else ram_mapped_bytes_ = 0;
+    if (s.spill) {
+        if (ram_spill_bytes_ >= s.bytes) ram_spill_bytes_ -= s.bytes;
+        else ram_spill_bytes_ = 0;
+        s.entries.clear();
+        s.used = 0;
+        s.bytes = 0;
+    }
+    s.host = nullptr;
+    s.device = nullptr;
+    s.mapped = false;
+    s.pinned = false;
+    s.live_entries = 0;
+    complement_bytes_ = ram_mapped_bytes_;
+    complement_pinned_ = ram_pinned_bytes_ > 0;
+}
+
+bool FileExpertSource::pin_cache_complement_segmented(
+    const ExpertCache& cache, std::string& err, bool pin,
+    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+#if !defined(__linux__)
+    (void) cache; (void) pin; (void) additional_gpu_pairs; (void) lend_from_slot; (void) headroom_bytes; (void) budget_bytes; (void) rank;
+    err = "FileExpertSource: segmented elastic SysRAM is Linux-only";
+    return false;
+#else
+    err.clear();
+    const auto pin_t0 = std::chrono::steady_clock::now();
+    const bool onepass = deferred_cache_ != nullptr && deferred_cache_ == &cache && (!sdirect_.empty() || !direct_.empty());
+    if (cache.fills() != cache.resident() && !onepass) {
+        err = "FileExpertSource: the GPU expert cache is not fully filled";
+        return false;
+    }
+    if (const cudaError_t sync = cudaDeviceSynchronize(); sync != cudaSuccess) {
+        err = std::string("FileExpertSource: GPU expert cache is not ready: ") + cudaGetErrorString(sync);
+        (void) cudaGetLastError();
+        return false;
+    }
+    const size_t total_experts = (size_t) n_layers_ * (size_t) n_expert_;
+    std::vector<uint8_t> on_gpu(total_experts, 0);
+    std::vector<std::pair<int32_t, int32_t>> lend_tail;
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const int32_t slot = cache.slot_of(l, e);
+            if (slot != kNotResident) {
+                on_gpu[(size_t) l * (size_t) n_expert_ + (size_t) e] = 1;
+                if (lend_from_slot >= 0 && slot >= lend_from_slot && additional_gpu_pairs.empty())
+                    lend_tail.emplace_back((int32_t) l, (int32_t) e);
+            }
+        }
+    }
+    for (const auto& pr : additional_gpu_pairs) {
+        if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_)
+            on_gpu[(size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second] = 1;
+    }
+
+    // Build profile-ranked list of all non-GPU experts (hottest first), followed by any unranked non-GPU experts.
+    std::vector<uint8_t> scheduled(total_experts, 0);
+    std::vector<uint32_t> order;
+    order.reserve(total_experts);
+    if (rank != nullptr) {
+        for (const auto& pr : *rank) {
+            if (pr.first < 0 || pr.first >= n_layers_ || pr.second < 0 || pr.second >= n_expert_) continue;
+            const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+            if (on_gpu[idx] || scheduled[idx]) continue;
+            scheduled[idx] = 1;
+            order.push_back((uint32_t) idx);
+        }
+    }
+    for (size_t idx = 0; idx < total_experts; ++idx) {
+        if (!on_gpu[idx] && !scheduled[idx]) {
+            scheduled[idx] = 1;
+            order.push_back((uint32_t) idx);
+        }
+    }
+
+    // Pack into independent segments of at most `seg_cap` bytes (default 512 MiB, min 64 MiB), 2 MiB aligned.
+    constexpr uint64_t kAlign = 2ull << 20;
+    const uint64_t seg_cap = std::max<uint64_t>(64ull << 20, (ram_seg_req_ + kAlign - 1) / kAlign * kAlign);
+    ram_segs_.clear();
+    ram_loc_.assign(total_experts, {-1, 0, 0});
+    ram_mapped_bytes_ = 0;
+    ram_pinned_bytes_ = 0;
+    ram_base_total_bytes_ = 0;
+    ram_spill_bytes_ = 0;
+    ram_pin_req_ = pin;
+
+    RamSegment cur{};
+    for (const uint32_t idx : order) {
+        const size_t layer = (size_t) idx / (size_t) n_expert_;
+        const uint64_t b = layer_blob_bytes_[layer];
+        if (b == 0) continue;
+        if (!cur.entries.empty() && cur.used + b > seg_cap) {
+            cur.bytes = (cur.used + kAlign - 1) / kAlign * kAlign;
+            ram_base_total_bytes_ += cur.bytes;
+            ram_segs_.push_back(std::move(cur));
+            cur = RamSegment{};
+        }
+        cur.entries.emplace_back(idx, (uint32_t) cur.used);
+        cur.used += b;
+    }
+    if (!cur.entries.empty()) {
+        cur.bytes = (cur.used + kAlign - 1) / kAlign * kAlign;
+        ram_base_total_bytes_ += cur.bytes;
+        ram_segs_.push_back(std::move(cur));
+    }
+    ram_base_count_ = ram_segs_.size();
+
+    // Determine initial physical commitment from current MemAvailable minus headroom (and optional explicit cap).
+    uint64_t avail = 0;
+    uint64_t commit = std::numeric_limits<uint64_t>::max();
+    std::string mem_why;
+    if (!available_memory_bytes(avail, &commit, &mem_why)) {
+        err = "FileExpertSource: cannot determine available RAM for segmented elastic complement" + mem_why;
+        return false;
+    }
+    const uint64_t margin = 256ull << 20;
+    uint64_t init_cap = avail > headroom_bytes + margin ? avail - headroom_bytes - margin : 0;
+    if (budget_bytes > 0 && budget_bytes != kResidentWhatFits && budget_bytes < init_cap) init_cap = budget_bytes;
+
+    // Pre-assign per-expert destination pointers for segments [0, init_segs) that fit now.
+    size_t init_segs = 0;
+    uint64_t acc = 0;
+    std::vector<uint8_t*> dst_of(total_experts, nullptr);
+    for (size_t si = 0; si < ram_base_count_; ++si) {
+        if (acc + ram_segs_[si].bytes > init_cap) break;
+        if (!alloc_ram_segment(ram_segs_[si], false, err)) {
+            std::fprintf(stderr, "FileExpertSource: elastic RAM init stopped at segment %zu/%zu: %s\n",
+                         si, ram_base_count_, err.c_str());
+            err.clear();
+            break;
+        }
+        acc += ram_segs_[si].bytes;
+        for (uint32_t ei = 0; ei < (uint32_t) ram_segs_[si].entries.size(); ++ei) {
+            const auto [idx, off] = ram_segs_[si].entries[ei];
+            dst_of[idx] = ram_segs_[si].host + off;
+            ram_loc_[idx] = {(int32_t) si, off, ei};
+        }
+        ram_segs_[si].live_entries = (int64_t) ram_segs_[si].entries.size();
+        ++init_segs;
+    }
+
+    // Ensure O_DIRECT startup fds are open so initial load AND future grow_ram_segments() run fast without polluting page cache.
+    if (direct_.empty() && sdirect_.empty()) {
+        std::string sd_why;
+        if (!open_startup_direct(sd_why))
+            std::fprintf(stderr, "FileExpertSource: elastic RAM: O_DIRECT unavailable (%s), reading through mapping\n",
+                         sd_why.c_str());
+    }
+
+    // Read all initial RAM segments (plus deferred GPU cache slots in one pass if deferred) in parallel per layer.
+    const auto copy_t0 = std::chrono::steady_clock::now();
+    std::atomic<int64_t> next_layer{0}, layers_done{0};
+    std::atomic<uint64_t> copied_ram{0}, onepass_slots{0};
+    std::atomic<bool> failed{false};
+    std::mutex fail_mu, onepass_mu;
+    std::string fail_msg;
+    auto fail = [&](const std::string& m) {
+        std::lock_guard<std::mutex> lk(fail_mu);
+        if (fail_msg.empty()) fail_msg = m;
+        failed.store(true);
+    };
+    uint64_t max_blob = 0;
+    for (uint64_t b : layer_blob_bytes_) max_blob = std::max(max_blob, b);
+    const int n_threads = std::max(1, std::min(fastload_threads(), (int) std::max<int64_t>(1, n_layers_)));
+    std::vector<std::thread> workers;
+    workers.reserve((size_t) n_threads);
+    for (int t = 0; t < n_threads; ++t) {
+        workers.emplace_back([&]() {
+            fastload_unpin_thread(false);
+            constexpr size_t kBatch = 64;
+            uint8_t* stage = nullptr;
+            bool stage_reg = false;
+            cudaStream_t st = nullptr;
+            if (onepass) {
+                const uint64_t sb = (kBatch * max_blob + 4095) / 4096 * 4096;
+                stage = fastload_anon(sb);
+                stage_reg = stage != nullptr && cudaHostRegister(stage, (size_t) sb, cudaHostRegisterPortable) == cudaSuccess;
+                if (!stage_reg) (void) cudaGetLastError();
+                if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) { (void) cudaGetLastError(); st = nullptr; }
+                if (stage == nullptr || st == nullptr) { fail("elastic RAM one-pass: staging/stream failed"); return; }
+            }
+            struct Pend { int32_t slot; const uint8_t* src; uint64_t n; };
+            std::vector<Fill> batch;
+            std::vector<Pend> pend;
+            std::vector<int32_t> eslot((size_t) n_expert_, -1);
+            std::string ferr;
+            auto flush = [&]() -> bool {
+                if (batch.empty()) return true;
+                if (!read_direct(batch.data(), batch.size(), sdirect_.empty() ? nullptr : &sdirect_)) {
+                    for (const Fill& f : batch)
+                        if (!copy_from_files(f.layer, f.e, f.dst)) return false;
+                }
+                if (!pend.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(onepass_mu);
+                        for (const Pend& p : pend)
+                            if (!deferred_cache_->fill_slot(p.slot, p.src, st, ferr, (int64_t) p.n)) return false;
+                    }
+                    if (cudaStreamSynchronize(st) != cudaSuccess) { (void) cudaGetLastError(); ferr = "stream sync failed"; return false; }
+                    onepass_slots.fetch_add(pend.size());
+                }
+                batch.clear();
+                pend.clear();
+                return true;
+            };
+            for (;;) {
+                const int64_t layer = next_layer.fetch_add(1);
+                if (layer >= n_layers_ || failed.load()) break;
+                const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
+                if (onepass) {
+                    std::fill(eslot.begin(), eslot.end(), -1);
+                    for (const auto& [e, slot] : deferred_[(size_t) layer])
+                        if (e >= 0 && e < n_expert_) eslot[(size_t) e] = slot;
+                }
+                size_t staged = 0;
+                for (int64_t e = 0; e < n_expert_ && !failed.load(); ++e) {
+                    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+                    uint8_t* rdst = dst_of[idx];
+                    const int32_t slot = onepass ? eslot[(size_t) e] : -1;
+                    if (rdst == nullptr && slot < 0) continue;
+                    if (rdst != nullptr) {
+                        batch.push_back({0, layer, e, rdst});
+                        copied_ram.fetch_add(blob_bytes, std::memory_order_relaxed);
+                        if (slot >= 0) pend.push_back({slot, rdst, blob_bytes});
+                    } else {
+                        uint8_t* sd = stage + staged++ * max_blob;
+                        batch.push_back({0, layer, e, sd});
+                        pend.push_back({slot, sd, blob_bytes});
+                    }
+                    if (batch.size() == kBatch || (onepass && staged == kBatch)) {
+                        if (!flush()) { fail("elastic RAM load failed: " + ferr); break; }
+                        staged = 0;
+                    }
+                }
+                if (!failed.load() && !flush()) fail("elastic RAM load failed: " + ferr);
+                const int64_t done = layers_done.fetch_add(1) + 1;
+                if (done % 12 == 0 || done == n_layers_)
+                    std::fprintf(stderr, "FileExpertSource: elastic RAM loaded through layer %lld/%lld (%.2f GiB, %.1f s)\n",
+                                 (long long) done, (long long) n_layers_, (double) copied_ram.load() / 1073741824.0,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
+            }
+            if (st != nullptr) (void) cudaStreamDestroy(st);
+            if (stage != nullptr) {
+                if (stage_reg) (void) cudaHostUnregister(stage);
+                munmap(stage, (size_t) ((kBatch * max_blob + 4095) / 4096 * 4096));
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    if (failed.load()) {
+        for (size_t i = 0; i < ram_segs_.size(); ++i) unmap_ram_segment(i);
+        ram_segs_.clear();
+        ram_loc_.clear();
+        err = fail_msg.empty() ? "FileExpertSource: elastic RAM load failed" : fail_msg;
+        return false;
+    }
+    if (onepass) {
+        deferred_.clear();
+        deferred_cache_ = nullptr;
+    }
+
+    // Pin each initially mapped segment independently so any single segment can be unregistered + munmap'd later.
+    if (pin) {
+        const auto reg_t0 = std::chrono::steady_clock::now();
+        size_t pinned_segs = 0;
+        for (size_t si = 0; si < init_segs; ++si) {
+            RamSegment& s = ram_segs_[si];
+            if (!s.mapped || s.host == nullptr) continue;
+            if (cudaHostRegister(s.host, (size_t) s.bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+                void* dev = nullptr;
+                if (cudaHostGetDevicePointer(&dev, s.host, 0) == cudaSuccess && dev != nullptr) {
+                    s.device = static_cast<const uint8_t*>(dev);
+                    s.pinned = true;
+                    ram_pinned_bytes_ += s.bytes;
+                    ++pinned_segs;
+                } else {
+                    (void) cudaGetLastError();
+                    (void) cudaHostUnregister(s.host);
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        std::fprintf(stderr, "FileExpertSource: elastic RAM pinned %zu/%zu segments (%.2f GiB) in %.2f s\n",
+                     pinned_segs, init_segs, (double) ram_pinned_bytes_ / 1073741824.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_t0).count());
+    }
+
+    ram_elastic_active_ = true;
+    complement_bytes_ = ram_mapped_bytes_;
+    complement_pinned_ = ram_pinned_bytes_ > 0;
+    complement_ready_.store(true, std::memory_order_release);
+    std::fprintf(stderr, "FileExpertSource: elastic segmented RAM ready: %zu/%zu base segments mapped (%.2f of %.2f GiB, "
+                         "%.0f MiB/seg, keep %.2f GiB, total %.1f s%s)\n",
+                 init_segs, ram_base_count_, (double) ram_mapped_bytes_ / 1073741824.0,
+                 (double) ram_base_total_bytes_ / 1073741824.0, (double) seg_cap / 1048576.0,
+                 (double) headroom_bytes / 1073741824.0,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count(),
+                 onepass ? ", one-pass GPU fill" : "");
+    std::fflush(stderr);
+    return true;
+#endif
+}
+
+uint64_t FileExpertSource::shrink_ram_bytes(uint64_t release_target_bytes) {
+    if (!ram_elastic_active_ || release_target_bytes == 0) return 0;
+    uint64_t freed = 0;
+    // 1. Demote coldest base segments (tail -> head) to SSD fallback first.
+    for (size_t i = ram_base_count_; i > 0 && freed < release_target_bytes; --i) {
+        const size_t idx = i - 1;
+        if (!ram_segs_[idx].mapped) continue;
+        const uint64_t b = ram_segs_[idx].bytes;
+        unmap_ram_segment(idx);
+        freed += b;
+    }
+    // 2. If still short, release spill segments (oldest first) to SSD fallback.
+    for (size_t i = ram_base_count_; i < ram_segs_.size() && freed < release_target_bytes; ++i) {
+        if (!ram_segs_[i].mapped) continue;
+        const uint64_t b = ram_segs_[i].bytes;
+        unmap_ram_segment(i);
+        freed += b;
+    }
+    return freed;
+}
+
+uint64_t FileExpertSource::grow_ram_segments(int max_segs, const int32_t* host_res, int64_t n_expert, std::string& err) {
+    err.clear();
+    if (!ram_elastic_active_ || max_segs <= 0) return 0;
+#if !defined(__linux__)
+    return 0;
+#else
+    if (direct_.empty() && sdirect_.empty()) {
+        std::string sd_why;
+        (void) open_startup_direct(sd_why);
+    }
+    uint64_t loaded_bytes = 0;
+    int done_segs = 0;
+    for (size_t si = 0; si < ram_base_count_ && done_segs < max_segs; ++si) {
+        RamSegment& s = ram_segs_[si];
+        if (s.mapped || s.bytes == 0 || s.entries.empty()) continue;
+        if (!alloc_ram_segment(s, false, err)) return loaded_bytes;
+
+        // Collect entries that are neither on GPU nor already held in a spill segment.
+        struct LoadItem { uint32_t idx; uint32_t off; uint32_t ei; int64_t layer; int64_t expert; };
+        std::vector<LoadItem> items;
+        items.reserve(s.entries.size());
+        for (uint32_t ei = 0; ei < (uint32_t) s.entries.size(); ++ei) {
+            const auto [idx, off] = s.entries[ei];
+            if (idx >= ram_loc_.size()) continue;
+            if (ram_loc_[idx].seg >= 0) continue;   // already in a spill segment
+            if (host_res != nullptr && n_expert > 0 && host_res[idx] >= 0) continue;   // currently on GPU
+            const int64_t layer = (int64_t) (idx / (size_t) n_expert_);
+            const int64_t expert = (int64_t) (idx % (size_t) n_expert_);
+            items.push_back({idx, off, ei, layer, expert});
+        }
+        std::sort(items.begin(), items.end(), [](const LoadItem& a, const LoadItem& b) {
+            return a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
+        });
+
+        // Parallel O_DIRECT read of this single segment (~100-200 ms for 512 MiB on NVMe).
+        std::atomic<size_t> cursor{0};
+        std::atomic<bool> failed{false};
+        const int nt = std::max(1, std::min(4, (int) std::min<size_t>(items.size(), 8)));
+        std::vector<std::thread> ths;
+        ths.reserve((size_t) nt);
+        for (int t = 0; t < nt; ++t) {
+            ths.emplace_back([&]() {
+                constexpr size_t kChunk = 32;
+                std::vector<Fill> batch;
+                batch.reserve(kChunk);
+                for (;;) {
+                    const size_t lo = cursor.fetch_add(kChunk);
+                    if (lo >= items.size() || failed.load()) break;
+                    const size_t hi = std::min(items.size(), lo + kChunk);
+                    batch.clear();
+                    for (size_t k = lo; k < hi; ++k)
+                        batch.push_back({0, items[k].layer, items[k].expert, s.host + items[k].off});
+                    if (!read_direct(batch.data(), batch.size(), sdirect_.empty() ? nullptr : &sdirect_)) {
+                        for (const Fill& f : batch) {
+                            if (!copy_from_files(f.layer, f.e, f.dst)) { failed.store(true); break; }
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        if (failed.load()) {
+            unmap_ram_segment(si);
+            err = "FileExpertSource: elastic RAM segment reload failed";
+            return loaded_bytes;
+        }
+        if (ram_pin_req_) {
+            if (cudaHostRegister(s.host, (size_t) s.bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+                void* dev = nullptr;
+                if (cudaHostGetDevicePointer(&dev, s.host, 0) == cudaSuccess && dev != nullptr) {
+                    s.device = static_cast<const uint8_t*>(dev);
+                    s.pinned = true;
+                    ram_pinned_bytes_ += s.bytes;
+                    complement_pinned_ = true;
+                } else {
+                    (void) cudaGetLastError();
+                    (void) cudaHostUnregister(s.host);
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        s.live_entries = 0;
+        for (const LoadItem& it : items) {
+            ram_loc_[it.idx] = {(int32_t) si, it.off, it.ei};
+            ++s.live_entries;
+        }
+        loaded_bytes += s.bytes;
+        ++done_segs;
+    }
+    return loaded_bytes;
+#endif
+}
+
+bool FileExpertSource::spill_from_vram(const std::vector<VramSpillItem>& items, uint64_t sysram_keep_bytes,
+                                       VramSpillStats& stats, std::string& err) {
+    err.clear();
+    stats = VramSpillStats{};
+    if (!ram_elastic_active_ || items.empty()) return true;
+#if !defined(__linux__)
+    stats.dropped_ssd = (int64_t) items.size();
+    return true;
+#else
+    std::vector<VramSpillItem> todo;
+    todo.reserve(items.size());
+    for (const VramSpillItem& it : items) {
+        if (it.layer < 0 || it.layer >= n_layers_ || it.expert < 0 || it.expert >= n_expert_ ||
+            it.dev_ptr == nullptr || it.bytes == 0)
+            continue;
+        const size_t idx = (size_t) it.layer * (size_t) n_expert_ + (size_t) it.expert;
+        if (idx < ram_loc_.size() && ram_loc_[idx].seg >= 0) {
+            ++stats.already_ram;
+            continue;
+        }
+        todo.push_back(it);
+    }
+    if (todo.empty()) return true;
+
+    constexpr uint64_t kAlign = 2ull << 20;
+    const uint64_t seg_cap = std::max<uint64_t>(64ull << 20, (ram_seg_req_ + kAlign - 1) / kAlign * kAlign);
+    size_t pos = 0;
+    while (pos < todo.size()) {
+        // Group up to seg_cap bytes into one spill segment.
+        size_t end = pos;
+        uint64_t used = 0;
+        while (end < todo.size() && (end == pos || used + todo[end].bytes <= seg_cap)) {
+            used += todo[end].bytes;
+            ++end;
+        }
+        const uint64_t need_bytes = (used + kAlign - 1) / kAlign * kAlign;
+
+        // Check SysRAM headroom; if tight, demote coldest base segments to SSD to keep hotness ordering.
+        uint64_t avail = 0;
+        const bool have_avail = available_memory_bytes(avail);
+        if (have_avail && sysram_keep_bytes > 0 && avail < need_bytes + sysram_keep_bytes) {
+            for (size_t bi = ram_base_count_; bi > 0 && avail < need_bytes + sysram_keep_bytes; --bi) {
+                if (!ram_segs_[bi - 1].mapped) continue;
+                const uint64_t b = ram_segs_[bi - 1].bytes;
+                unmap_ram_segment(bi - 1);
+                ++stats.cold_demoted_segs;
+                if (!available_memory_bytes(avail)) avail += b;
+            }
+        }
+        // If still cannot keep sysram_keep_bytes (with 256 MiB tolerance), drop remaining items to SSD fallback.
+        const uint64_t tol = 256ull << 20;
+        const uint64_t floor_keep = sysram_keep_bytes > tol ? sysram_keep_bytes - tol : 0;
+        if (have_avail && sysram_keep_bytes > 0 && avail < need_bytes + floor_keep) {
+            stats.dropped_ssd += (int64_t) (todo.size() - pos);
+            break;
+        }
+
+        // Reuse an unmapped spill slot or append a new one.
+        size_t seg_idx = ram_segs_.size();
+        for (size_t i = ram_base_count_; i < ram_segs_.size(); ++i) {
+            if (!ram_segs_[i].mapped && ram_segs_[i].host == nullptr) { seg_idx = i; break; }
+        }
+        if (seg_idx == ram_segs_.size()) ram_segs_.emplace_back();
+        RamSegment& seg = ram_segs_[seg_idx];
+        seg = RamSegment{};
+        // Allocate unpinned 4 KiB anonymous mmap for spill segments so we never push AMDGPU/KFD past its pinned GTT
+        // cap (which would cause multi-second KFD evictions), and copy VRAM -> reusable 16 MiB pinned bounce -> seg.
+        seg.bytes = need_bytes;
+        seg.used = used;
+        seg.spill = true;
+        std::string aerr;
+        if (!alloc_ram_segment(seg, /*pin_now=*/false, aerr, /*use_thp=*/false)) {
+            seg.spill = false;
+            seg.bytes = 0;
+            stats.dropped_ssd += (int64_t) (todo.size() - pos);
+            break;
+        }
+
+        constexpr uint64_t kBounceBytes = 16ull << 20;
+        if (spill_bounce_ == nullptr) {
+            void* bp = nullptr;
+            if (cudaHostAlloc(&bp, (size_t) kBounceBytes, cudaHostAllocDefault) == cudaSuccess && bp != nullptr) {
+                spill_bounce_ = static_cast<uint8_t*>(bp);
+                spill_bounce_bytes_ = kBounceBytes;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+
+        // Batched D2H through the 16 MiB pinned bounce buffer into the unpinned spill segment (~15-25 GB/s, 0 KFD evictions).
+        uint64_t off = 0;
+        bool copy_ok = true;
+        seg.entries.reserve(end - pos);
+        if (spill_bounce_ != nullptr && spill_bounce_bytes_ > 0) {
+            size_t k = pos;
+            while (k < end && copy_ok) {
+                size_t bk_end = k;
+                uint64_t boff = 0;
+                while (bk_end < end && boff + todo[bk_end].bytes <= spill_bounce_bytes_) {
+                    const cudaError_t e = cudaMemcpyAsync(spill_bounce_ + boff, todo[bk_end].dev_ptr,
+                                                          (size_t) todo[bk_end].bytes, cudaMemcpyDeviceToHost,
+                                                          (cudaStream_t) 0);
+                    if (e != cudaSuccess) {
+                        err = std::string("FileExpertSource: VRAM->RAM bounce D2H failed: ") + cudaGetErrorString(e);
+                        (void) cudaGetLastError();
+                        copy_ok = false;
+                        break;
+                    }
+                    boff += todo[bk_end].bytes;
+                    ++bk_end;
+                }
+                if (!copy_ok) break;
+                if (bk_end == k) {
+                    // Single blob larger than bounce buffer: direct copy
+                    const cudaError_t e = cudaMemcpy(seg.host + off, todo[k].dev_ptr, (size_t) todo[k].bytes,
+                                                     cudaMemcpyDeviceToHost);
+                    if (e != cudaSuccess) {
+                        err = std::string("FileExpertSource: VRAM->RAM direct D2H failed: ") + cudaGetErrorString(e);
+                        (void) cudaGetLastError();
+                        copy_ok = false;
+                        break;
+                    }
+                    const uint32_t idx = (uint32_t) ((size_t) todo[k].layer * (size_t) n_expert_ + (size_t) todo[k].expert);
+                    seg.entries.emplace_back(idx, (uint32_t) off);
+                    off += todo[k].bytes;
+                    ++k;
+                    continue;
+                }
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    err = std::string("FileExpertSource: VRAM->RAM bounce D2H sync failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                    copy_ok = false;
+                    break;
+                }
+                std::memcpy(seg.host + off, spill_bounce_, (size_t) boff);
+                for (size_t j = k; j < bk_end; ++j) {
+                    const uint32_t idx = (uint32_t) ((size_t) todo[j].layer * (size_t) n_expert_ + (size_t) todo[j].expert);
+                    seg.entries.emplace_back(idx, (uint32_t) off);
+                    off += todo[j].bytes;
+                }
+                k = bk_end;
+            }
+        } else {
+            for (size_t k = pos; k < end; ++k) {
+                const VramSpillItem& it = todo[k];
+                const cudaError_t e = cudaMemcpy(seg.host + off, it.dev_ptr, (size_t) it.bytes, cudaMemcpyDeviceToHost);
+                if (e != cudaSuccess) {
+                    err = std::string("FileExpertSource: VRAM->RAM D2H spill failed: ") + cudaGetErrorString(e);
+                    (void) cudaGetLastError();
+                    copy_ok = false;
+                    break;
+                }
+                const uint32_t idx = (uint32_t) ((size_t) it.layer * (size_t) n_expert_ + (size_t) it.expert);
+                seg.entries.emplace_back(idx, (uint32_t) off);
+                off += it.bytes;
+            }
+        }
+        if (!copy_ok) {
+            unmap_ram_segment(seg_idx);
+            stats.dropped_ssd += (int64_t) (todo.size() - pos);
+            return false;
+        }
+        for (uint32_t ei = 0; ei < (uint32_t) seg.entries.size(); ++ei) {
+            const auto [idx, eoff] = seg.entries[ei];
+            ram_loc_[idx] = {(int32_t) seg_idx, eoff, ei};
+        }
+        seg.live_entries = (int64_t) seg.entries.size();
+        stats.spilled += (int64_t) seg.entries.size();
+        stats.spilled_bytes += need_bytes;
+        pos = end;
+    }
+    return true;
+#endif
+}
+
+uint64_t FileExpertSource::reclaim_spilled_experts(const std::vector<std::pair<int32_t, int32_t>>& returned_to_vram) {
+    if (!ram_elastic_active_ || returned_to_vram.empty()) return 0;
+    std::vector<size_t> empty_segs;
+    int64_t matched = 0;
+    for (const auto& [layer, expert] : returned_to_vram) {
+        if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) continue;
+        const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        if (idx >= ram_loc_.size()) continue;
+        const RamLoc loc = ram_loc_[idx];
+        if (loc.seg < 0 || (size_t) loc.seg < ram_base_count_ || (size_t) loc.seg >= ram_segs_.size()) continue;
+        RamSegment& s = ram_segs_[(size_t) loc.seg];
+        if (!s.mapped || !s.spill) continue;
+        ram_loc_[idx] = {-1, 0, 0};
+        ++matched;
+        if (s.live_entries > 0) --s.live_entries;
+        if (s.live_entries == 0) empty_segs.push_back((size_t) loc.seg);
+    }
+    uint64_t freed = 0;
+    for (const size_t si : empty_segs) {
+        if (si < ram_segs_.size() && ram_segs_[si].mapped && ram_segs_[si].spill && ram_segs_[si].live_entries <= 0) {
+            const uint64_t b = ram_segs_[si].bytes;
+            unmap_ram_segment(si);
+            freed += b;
+        }
+    }
+    // Compact sparse spill segments (< 50% live): copy surviving entries into compact new segment(s) and unmap the
+    // sparse ones immediately so a handful of adaptive-swapped survivors never pin gigabytes of dead spill RAM.
+    std::vector<size_t> sparse_segs;
+    uint64_t sparse_total_bytes = 0;
+    uint64_t live_payload_bytes = 0;
+    struct Survivor { uint32_t idx; const uint8_t* src; uint64_t bytes; };
+    std::vector<Survivor> survivors;
+    for (size_t si = ram_base_count_; si < ram_segs_.size(); ++si) {
+        const RamSegment& s = ram_segs_[si];
+        if (!s.mapped || !s.spill || s.entries.empty()) continue;
+        if (s.live_entries * 2 >= (int64_t) s.entries.size()) continue;
+        sparse_segs.push_back(si);
+        sparse_total_bytes += s.bytes;
+        for (const auto& [idx, off] : s.entries) {
+            if (idx >= ram_loc_.size() || ram_loc_[idx].seg != (int32_t) si) continue;
+            const size_t layer = n_expert_ > 0 ? (size_t) idx / (size_t) n_expert_ : 0;
+            const uint64_t bb = layer < layer_blob_bytes_.size() ? layer_blob_bytes_[layer] : 0;
+            if (bb > 0 && (uint64_t) off + bb <= s.bytes) {
+                survivors.push_back({idx, s.host + off, bb});
+                live_payload_bytes += bb;
+            }
+        }
+    }
+    constexpr uint64_t kAlign = 2ull << 20;
+    const uint64_t need_compact = live_payload_bytes > 0 ? (live_payload_bytes + kAlign - 1) / kAlign * kAlign : 0;
+    if (!sparse_segs.empty() && sparse_total_bytes >= need_compact + (64ull << 20)) {
+        const uint64_t seg_cap = std::max<uint64_t>(64ull << 20, (ram_seg_req_ + kAlign - 1) / kAlign * kAlign);
+        std::vector<size_t> new_segs;
+        bool ok = true;
+        size_t pos = 0;
+        while (pos < survivors.size()) {
+            size_t end = pos;
+            uint64_t used = 0;
+            while (end < survivors.size() && (end == pos || used + survivors[end].bytes <= seg_cap)) {
+                used += survivors[end].bytes;
+                ++end;
+            }
+            const uint64_t nb = (used + kAlign - 1) / kAlign * kAlign;
+            size_t nsi = ram_segs_.size();
+            for (size_t i = ram_base_count_; i < ram_segs_.size(); ++i) {
+                if (!ram_segs_[i].mapped && ram_segs_[i].host == nullptr) { nsi = i; break; }
+            }
+            if (nsi == ram_segs_.size()) ram_segs_.emplace_back();
+            RamSegment& ns = ram_segs_[nsi];
+            ns = RamSegment{};
+            ns.bytes = nb;
+            ns.used = used;
+            ns.spill = true;
+            std::string aerr;
+            if (!alloc_ram_segment(ns, /*pin_now=*/false, aerr, /*use_thp=*/false)) {
+                ns.spill = false;
+                ns.bytes = 0;
+                ok = false;
+                break;
+            }
+            uint64_t off = 0;
+            ns.entries.reserve(end - pos);
+            for (size_t k = pos; k < end; ++k) {
+                std::memcpy(ns.host + off, survivors[k].src, (size_t) survivors[k].bytes);
+                ns.entries.emplace_back(survivors[k].idx, (uint32_t) off);
+                off += survivors[k].bytes;
+            }
+            ns.live_entries = (int64_t) ns.entries.size();
+            new_segs.push_back(nsi);
+            pos = end;
+        }
+        if (ok) {
+            // Re-point surviving entries to their compact segments, then unmap all sparse segments.
+            for (const size_t nsi : new_segs) {
+                const RamSegment& ns = ram_segs_[nsi];
+                for (uint32_t ei = 0; ei < (uint32_t) ns.entries.size(); ++ei) {
+                    const auto [idx, off] = ns.entries[ei];
+                    ram_loc_[idx] = {(int32_t) nsi, off, ei};
+                }
+            }
+            for (const size_t si : sparse_segs) {
+                const uint64_t b = ram_segs_[si].bytes;
+                unmap_ram_segment(si);
+                freed += b;
+            }
+            if (freed > need_compact) freed -= need_compact;
+            else freed = 0;
+        } else {
+            for (const size_t nsi : new_segs) unmap_ram_segment(nsi);
+        }
+    }
+    int64_t rem_segs = 0, rem_entries = 0;
+    for (size_t si = ram_base_count_; si < ram_segs_.size(); ++si) {
+        if (ram_segs_[si].mapped && ram_segs_[si].spill) {
+            ++rem_segs;
+            rem_entries += ram_segs_[si].live_entries;
+        }
+    }
+    if (matched > 0 || freed > 0 || rem_segs > 0) {
+        std::fprintf(stderr, "FileExpertSource: spill reclaim: returned=%zu matched=%lld net_freed=%.0f MiB "
+                             "(remaining spill=%lld segs, %lld live entries, %.0f MiB)\n",
+                     returned_to_vram.size(), (long long) matched, (double) freed / 1048576.0,
+                     (long long) rem_segs, (long long) rem_entries, (double) ram_spill_bytes_ / 1048576.0);
+    }
+    return freed;
+}
+
 const uint8_t* FileExpertSource::resident_blob(size_t index) const {
+    if (ram_elastic_active_) {
+        if (!complement_ready_.load(std::memory_order_acquire) || index >= ram_loc_.size()) return nullptr;
+        const RamLoc loc = ram_loc_[index];
+        if (loc.seg < 0 || (size_t) loc.seg >= ram_segs_.size()) return nullptr;
+        const RamSegment& s = ram_segs_[(size_t) loc.seg];
+        return s.mapped && s.host != nullptr ? s.host + loc.off : nullptr;
+    }
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host;
     if (!complement_ready_.load(std::memory_order_acquire)) {
         if (!complement_bg_active_.load(std::memory_order_acquire)) return nullptr;
@@ -5510,7 +6365,8 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     // layers of several block sizes (a GGUF's mixed i-quants): spares of every size, see ExchangeStorage
     bounce = std::max<int64_t>(0, std::min(bounce, n));
     const uint64_t rotate_total = detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n, (size_t) bounce);
-    const bool eligible = requested && rotate_total != 0 && rotate_total <= std::numeric_limits<size_t>::max() &&
+    const bool eligible = !ram_elastic_active_ && requested && rotate_total != 0 &&
+                          rotate_total <= std::numeric_limits<size_t>::max() &&
                           complement_pinned_ && !complement_partial_ &&
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
@@ -5578,6 +6434,7 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
 
 bool FileExpertSource::soft_commit_exchanges() {
     if (staged_.empty()) return true;
+    if (ram_elastic_active_) return false;
     if (exchange_storage_.active() || !xstage_pinned_ || xstage_ == nullptr || !complement_pinned_ || complement_device_ == nullptr)
         return false;
     if (xstage_dev_ == nullptr) {
@@ -5619,6 +6476,15 @@ int64_t FileExpertSource::commit_exchanges() {
             override_[x.out] = nullptr;
             continue;
         }
+        if (ram_elastic_active_) {
+            uint8_t* dst = ram_loc_mut_ptr(x.in, x.bytes);
+            if (src != nullptr && dst != nullptr) {
+                std::memcpy(dst, src, (size_t) x.bytes);
+                if (ram_loc_exchange(x.in, x.out)) ++n;
+            }
+            override_[x.out] = nullptr;
+            continue;
+        }
         const uint64_t at = complement_offsets_[x.in];
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
             complement_host_ != nullptr) {
@@ -5634,6 +6500,24 @@ int64_t FileExpertSource::commit_exchanges() {
 }
 
 bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) {
+    if (ram_elastic_active_) {
+        if (!complement_ready_ || !staged_.empty() || layer < 0 || layer >= n_layers_ || in < 0 || out < 0 ||
+            in >= n_expert_ || out >= n_expert_ || in == out)
+            return false;
+        const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
+        const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+        if (i_in >= ram_loc_.size() || i_out >= ram_loc_.size()) return false;
+        if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
+        const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
+        if (ram_loc_[i_in].seg >= 0 || ram_loc_mut_ptr(i_out, bytes) == nullptr) return false;
+        if (ram_adapt_buf_.size() < (size_t) bytes) ram_adapt_buf_.resize((size_t) bytes);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!copy_from_files(layer, in, ram_adapt_buf_.data())) return false;
+        file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                           std::memory_order_relaxed);
+        file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+        return install_resident(layer, in, out, ram_adapt_buf_.data());
+    }
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
@@ -5656,6 +6540,31 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
 }
 
 bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_t out) {
+    if (ram_elastic_active_) {
+        if (!complement_ready_ || !staged_.empty() || layer < 0 || layer >= n_layers_ || in < 0 || out < 0 ||
+            in >= n_expert_ || out >= n_expert_ || in == out)
+            return false;
+        const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
+        const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+        if (i_in >= ram_loc_.size() || i_out >= ram_loc_.size()) return false;
+        if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
+        const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
+        uint8_t* dst = ram_loc_mut_ptr(i_out, bytes);
+        if (ram_loc_[i_in].seg >= 0 || dst == nullptr || bytes > stage_blob_) return false;
+        ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
+        bool moved = false;
+        {
+            std::lock_guard<std::mutex> lk(stage_mu_);
+            const auto it = stage_of_.find((int64_t) i_in);
+            if (it == stage_of_.end() || stage_busy_[it->second] || stage_key_[it->second] != (int64_t) i_in) return false;
+            if (fs != nullptr) fs->hold(layer, (int32_t) out);
+            std::memcpy(dst, stage_buf_[it->second].get(), (size_t) bytes);
+            moved = ram_loc_exchange(i_out, i_in);
+            if (fs != nullptr) fs->unhold(layer, (int32_t) out);
+        }
+        if (moved) { ++ram_adapts_; ++ram_staged_; }
+        return moved;
+    }
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
@@ -5685,6 +6594,26 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
 // `in`'s bytes (src) into `out`'s place of the compact copy, and the two offsets swapped - the checks again, as the caller
 // may have read `src` a while ago (149-prefetch: ram_install)
 bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, const uint8_t* src) {
+    if (ram_elastic_active_) {
+        if (!complement_ready_ || !staged_.empty() || layer < 0 || layer >= n_layers_ || in < 0 || out < 0 ||
+            in >= n_expert_ || out >= n_expert_ || in == out || src == nullptr)
+            return false;
+        const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
+        const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+        if (i_in >= ram_loc_.size() || i_out >= ram_loc_.size()) return false;
+        if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
+        const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
+        uint8_t* dst = ram_loc_mut_ptr(i_out, bytes);
+        if (ram_loc_[i_in].seg >= 0 || dst == nullptr) return false;
+        ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
+        if (fs != nullptr) fs->hold(layer, (int32_t) out);
+        std::memcpy(dst, src, (size_t) bytes);
+        const bool moved = ram_loc_exchange(i_out, i_in);
+        if (fs != nullptr) fs->unhold(layer, (int32_t) out);
+        if (!moved) return false;
+        ++ram_adapts_;
+        return true;
+    }
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out || src == nullptr)
         return false;
@@ -5709,8 +6638,8 @@ bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, 
 // ---- 149-prefetch: staged promotions.  The read of `in` runs on this source's own thread (one at a time: the drive's
 // queue stays the decode's first); the install is the decode thread's (ram_install, at a window boundary).
 bool FileExpertSource::ram_stage(int64_t layer, int64_t in, int64_t out) {
-    if (!complement_ready_ || complement_host_ == nullptr || layer < 0 || layer >= n_layers_ || in < 0 || out < 0 ||
-        in >= n_expert_ || out >= n_expert_ || in == out)
+    if (!complement_ready_ || (!ram_elastic_active_ && complement_host_ == nullptr) || layer < 0 || layer >= n_layers_ ||
+        in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
     {
         std::lock_guard<std::mutex> lk(ram_mu_);
@@ -5825,6 +6754,11 @@ void FileExpertSource::commit_copies() {
     if (exchange_storage_.active()) return;   // STRATA_EXCHANGE_ROTATE: ownership moves in commit_flip, nothing to copy
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_.empty() ? nullptr : override_[x.out];
+        if (ram_elastic_active_) {
+            uint8_t* dst = ram_loc_mut_ptr(x.in, x.bytes);
+            if (src != nullptr && dst != nullptr) std::memcpy(dst, src, (size_t) x.bytes);
+            continue;
+        }
         const uint64_t at = complement_offsets_[x.in];
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
             complement_host_ != nullptr)
@@ -5846,6 +6780,11 @@ int64_t FileExpertSource::commit_flip() {
             override_[x.out] = nullptr;
             continue;
         }
+        if (ram_elastic_active_) {
+            if (src != nullptr && ram_loc_mut_ptr(x.in, x.bytes) != nullptr && ram_loc_exchange(x.in, x.out)) ++n;
+            override_[x.out] = nullptr;
+            continue;
+        }
         const uint64_t at = complement_offsets_[x.in];
         // the same test as commit_copies: an exchange whose bytes were copied is the one that flips
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
@@ -5860,6 +6799,11 @@ int64_t FileExpertSource::commit_flip() {
 }
 
 const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) const {
+    if (ram_elastic_active_) {
+        if (!complement_avail_() || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+        const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        return resident_blob(index);
+    }
     if (!complement_avail_() || complement_host_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ ||
         expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -5940,6 +6884,15 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
 }
 
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
+    if (ram_elastic_active_) {
+        if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+        const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        if (index >= ram_loc_.size()) return false;
+        const RamLoc loc = ram_loc_[index];
+        if (loc.seg < 0 || (size_t) loc.seg >= ram_segs_.size()) return false;
+        const RamSegment& s = ram_segs_[(size_t) loc.seg];
+        return s.mapped && s.pinned;
+    }
     if (!complement_ready_ || !complement_pinned_ || complement_host_ == nullptr || layer < 0 || expert < 0 ||
         layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -5953,6 +6906,15 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
 }
 
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {
+    if (ram_elastic_active_) {
+        if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+        const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        if (index >= ram_loc_.size()) return nullptr;
+        const RamLoc loc = ram_loc_[index];
+        if (loc.seg < 0 || (size_t) loc.seg >= ram_segs_.size()) return nullptr;
+        const RamSegment& s = ram_segs_[(size_t) loc.seg];
+        return s.mapped && s.pinned && s.device != nullptr ? s.device + loc.off : nullptr;
+    }
     if (!pinned(layer, expert) || complement_device_ == nullptr) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).device;
@@ -5963,6 +6925,7 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
 }
 
 bool FileExpertSource::pcie_layer(int64_t layer) const {
+    if (ram_elastic_active_) return complement_ready_ && ram_pinned_bytes_ > 0 && layer >= 0 && layer < n_layers_;
     if (complement_ready_ && complement_pinned_ && complement_device_ != nullptr)
         return layer >= 0 && layer < n_layers_;
     return device_alias(layer, 0) != nullptr;

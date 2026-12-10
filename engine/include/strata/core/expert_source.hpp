@@ -818,12 +818,53 @@ public:
     /// The budget passed to `pin_cache_complement` is the automatic RAM copy's (the engine chose it because the expert
     /// arena did not fit), not --resident-budget-gib: the line printed when it is cut names no flag.  Set BEFORE it.
     void budget_is_automatic(bool automatic) { budget_automatic_ = automatic; }
+    /// Elastic segmented SysRAM complement (Linux, opt-in): back the RAM complement with independent `seg_bytes`
+    /// (e.g. 512 MiB) anonymous mmap + pinned segments so cold segments can be unregistered and unmapped on demand
+    /// (falling back to SSD file reads) and reloaded later via parallel O_DIRECT, and VRAM evictions can D2H-spill
+    /// into pinned RAM segments. 0 (default): existing single-arena complement, unchanged.
+    void set_ram_elastic(uint64_t seg_bytes) { ram_seg_req_ = seg_bytes; }
+    bool ram_elastic() const { return ram_elastic_active_; }
+    uint64_t ram_segment_bytes() const { return ram_seg_req_; }
+    uint64_t ram_mapped_bytes() const { return ram_mapped_bytes_; }
+    uint64_t ram_base_total_bytes() const { return ram_base_total_bytes_; }
+    uint64_t ram_spill_bytes() const { return ram_spill_bytes_; }
+    int64_t ram_mapped_base_segments() const;
+    int64_t ram_total_base_segments() const { return (int64_t) ram_base_count_; }
+    int64_t ram_spill_segments() const;
+    /// Between requests: release coldest mapped RAM segments (unpin + munmap, falling back to SSD) until at least
+    /// `release_target_bytes` have been returned to the OS or no segments remain. Returns bytes freed.
+    uint64_t shrink_ram_bytes(uint64_t release_target_bytes);
+    /// Between requests: reload up to `max_segs` unmapped base segments (hottest first) from the model files via
+    /// parallel O_DIRECT and pin them. Experts currently VRAM-resident (`host_res[idx] >= 0`) or already in a spill
+    /// segment are not overwritten. Returns bytes loaded (0 if none or error).
+    uint64_t grow_ram_segments(int max_segs, const int32_t* host_res, int64_t n_expert, std::string& err);
+    struct VramSpillItem {
+        int32_t layer = 0;
+        int32_t expert = 0;
+        const uint8_t* dev_ptr = nullptr;
+        uint64_t bytes = 0;
+    };
+    struct VramSpillStats {
+        int64_t spilled = 0;
+        int64_t already_ram = 0;
+        int64_t dropped_ssd = 0;
+        int64_t cold_demoted_segs = 0;
+        uint64_t spilled_bytes = 0;
+    };
+    /// Called immediately BEFORE ExpertCache::shrink unmaps VRAM segments: D2H-copy evicted GPU experts into pinned
+    /// 512 MiB RAM spill segments while honoring `sysram_keep_bytes` (demoting coldest base RAM segments to SSD first
+    /// to preserve hotness order; falling back to SSD if RAM cannot hold them).
+    bool spill_from_vram(const std::vector<VramSpillItem>& items, uint64_t sysram_keep_bytes,
+                         VramSpillStats& stats, std::string& err);
+    /// Called after ExpertCache::grow refills VRAM slots: drop those experts from any spill segments and immediately
+    /// unpin + munmap spill segments whose live count reaches zero. Returns RAM bytes freed.
+    uint64_t reclaim_spilled_experts(const std::vector<std::pair<int32_t, int32_t>>& returned_to_vram);
     void close();
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
-    uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
-    uint64_t resident_bytes() const { return complement_bytes_; }
+    uint64_t pinned_bytes() const { return ram_elastic_active_ ? ram_pinned_bytes_ : (complement_pinned_ ? complement_pin_limit_ : 0); }
+    uint64_t resident_bytes() const { return ram_elastic_active_ ? ram_mapped_bytes_ : complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_ready() const { return complement_ready_.load(std::memory_order_acquire); }
     bool complement_bg_active() const { return complement_bg_active_.load(std::memory_order_acquire); }
@@ -1323,6 +1364,44 @@ private:
     uint64_t complement_bytes_ = 0;
     std::vector<uint64_t> complement_offsets_;
     detail::ExchangeStorage exchange_storage_; // authoritative when active; original arenas still own memory
+    // Elastic segmented SysRAM complement (set_ram_elastic)
+    struct RamSegment {
+        uint8_t* host = nullptr;
+        const uint8_t* device = nullptr;
+        uint64_t bytes = 0;         ///< mmap'd size (page/2MiB aligned)
+        uint64_t used = 0;          ///< payload bytes packed inside
+        bool mapped = false;
+        bool pinned = false;
+        bool spill = false;         ///< true: dynamically allocated for VRAM eviction spill
+        int64_t live_entries = 0;   ///< active entries pointing into this segment (for spill reclaim)
+        std::vector<std::pair<uint32_t, uint32_t>> entries;   ///< (expert_index, offset_in_seg)
+    };
+    struct RamLoc {
+        int32_t seg = -1;
+        uint32_t off = 0;
+        uint32_t entry_idx = 0;
+    };
+    uint64_t ram_seg_req_ = 0;
+    bool ram_elastic_active_ = false;
+    bool ram_pin_req_ = true;
+    size_t ram_base_count_ = 0;
+    std::vector<RamSegment> ram_segs_;
+    std::vector<RamLoc> ram_loc_;
+    uint64_t ram_mapped_bytes_ = 0;
+    uint64_t ram_pinned_bytes_ = 0;
+    uint64_t ram_base_total_bytes_ = 0;
+    uint64_t ram_spill_bytes_ = 0;
+    uint8_t* spill_bounce_ = nullptr;
+    uint64_t spill_bounce_bytes_ = 0;
+    bool pin_cache_complement_segmented(
+        const ExpertCache& cache, std::string& err, bool pin,
+        const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+        uint64_t headroom_bytes, uint64_t budget_bytes,
+        const std::vector<std::pair<int32_t, int32_t>>* rank);
+    bool alloc_ram_segment(RamSegment& seg, bool pin_now, std::string& err, bool use_thp = true);
+    void unmap_ram_segment(size_t seg_idx);
+    uint8_t* ram_loc_mut_ptr(size_t index, uint64_t need_bytes) const;
+    bool ram_loc_exchange(size_t in, size_t out);
     bool complement_pinned_ = false;
     bool complement_partial_ = false;         ///< CS-T: only the first complement_pin_limit_ bytes are registered
     bool complement_registered_ = false;      ///< the arena is ordinary memory registered with cudaHostRegister (not cudaHostAlloc)
