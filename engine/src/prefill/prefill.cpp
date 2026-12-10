@@ -5921,14 +5921,37 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const char* v = std::getenv("STRATA_KVA_GDN_NORM");
                         return v != nullptr && std::atoi(v) != 0;
                     }();
+                    const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    static const bool pf_gdn_f16_env = [] {
+                        const char* v = std::getenv("STRATA_PF_GDN_F16");
+                        return v != nullptr && v[0] == '1';
+                    }();
+                    bool want_gdn_f16 = pf_gdn_f16_env && !kva_state_only && gdn_conv_recurrence_fused_available(T, ld_y);
+#ifdef STRATA_WITH_LOOP
+                    if (loop_on) want_gdn_f16 = false;
+#endif
+                    bool qkv_is_f16 = false, z_is_f16 = false;
                     {
                         ScopedXReuse xreuse_gdn(m.gemm, m.mixed_h);
-                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                        if (want_gdn_f16 && wqkv->native_data != nullptr &&
+                            m.gemm.try_native_f16out(m.mixed_h, wqkv->native_type, wqkv->native_data,
+                                                     reinterpret_cast<uint16_t*>(m.qkv), T, wqkv->ne1, wqkv->ne0)) {
+                            qkv_is_f16 = true;
+                        } else if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) {
+                            return false;
+                        }
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
 #endif
-                        if ((!kva_state_only || kva_gdn_norm) &&
-                            !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                        if (!kva_state_only || kva_gdn_norm) {
+                            if (want_gdn_f16 && wg->native_data != nullptr &&
+                                m.gemm.try_native_f16out(m.mixed_h, wg->native_type, wg->native_data,
+                                                         reinterpret_cast<uint16_t*>(m.z), T, wg->ne1, wg->ne0)) {
+                                z_is_f16 = true;
+                            } else if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) {
+                                return false;
+                            }
+                        }
                     }
 #ifdef STRATA_WITH_LOOP
                     if (loop_on && (!kva_state_only || kva_gdn_norm))
@@ -5944,13 +5967,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
-                    const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool fused_gdn = false;
 #if defined(STRATA_USE_HIP)
                     // gfx12, STRATA_GDN_CHUNKED=1: conv and recurrence together, the conv output as FP16 (their time then shows in "gdn conv+gates")
                     if (!kva_state_only)
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y);
+                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, qkv_is_f16, z_is_f16);
 #endif
                     if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pt.mark(kPfGdnRec, cs);
