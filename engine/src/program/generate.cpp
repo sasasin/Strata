@@ -13335,6 +13335,11 @@ int main(int argc, char** argv) {
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
 #if defined(__linux__)
+        if (const char* re = std::getenv("STRATA_RAM_ELASTIC"); re != nullptr && re[0] != '0' && re[0] != '\0') {
+            const char* sm = std::getenv("STRATA_RAM_SEGMENT_MIB");
+            const uint64_t seg_mib = (sm != nullptr && std::atoi(sm) >= 64) ? (uint64_t) std::atoi(sm) : 512ull;
+            src.set_ram_elastic(seg_mib << 20);
+        }
         if (strata::core::sasasin_fastload_on() && !src.unbuffered() && !src.startup_direct()) {   // sasasin FASTLOAD: the copy's reads unbuffered
             std::string why;
             if (!src.open_startup_direct(why))
@@ -18305,6 +18310,41 @@ int main(int argc, char** argv) {
                         at_floor = true;
                         note = " (a cache keeps its smallest size: the prompt path's buffers)";
                     }
+                    // Phase 2: before unmapping VRAM segments, D2H-spill evicted GPU experts into pinned SysRAM
+                    // segments (preserving hotness order; falling back to SSD if SysRAM headroom is exhausted).
+                    if (src.ram_elastic() && seg_b > 0 && keep < mapped) {
+                        const int64_t keep_aligned = std::min<int64_t>(mapped, ((keep + seg_b - 1) / seg_b) * seg_b);
+                        const int64_t new_live = cd.c->slots_within(keep_aligned);
+                        if (new_live < cd.c->slots()) {
+                            std::vector<strata::core::FileExpertSource::VramSpillItem> spill_items;
+                            const auto& lay = strata::kernels::cpu::expert_layout();
+                            for (int64_t l = cd.lo; l < cd.hi; ++l) {
+                                const uint64_t bb = lay.blob_bytes(l);
+                                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                    const int32_t sl = host_res[(size_t) (l * g.n_expert + ex)];
+                                    if (sl >= new_live) {
+                                        const uint8_t* dp = cd.c->device_slot(sl);
+                                        if (dp != nullptr) spill_items.push_back({(int32_t) l, (int32_t) ex, dp, bb});
+                                    }
+                                }
+                            }
+                            if (!spill_items.empty()) {
+                                strata::core::FileExpertSource::VramSpillStats sstat;
+                                std::string serr;
+                                const auto st0 = Clock::now();
+                                if (!src.spill_from_vram(spill_items, o.resident_headroom, sstat, serr)) {
+                                    std::fprintf(stderr, "strata serve: VRAM->RAM spill warning: %s\n", serr.c_str());
+                                }
+                                std::fprintf(stderr, "strata serve: VRAM->RAM D2H spill: %lld experts (%.0f MiB) spilled, "
+                                                     "%lld already in RAM, %lld cold base segs demoted, %lld dropped to SSD "
+                                                     "in %.0f ms\n",
+                                             (long long) sstat.spilled, (double) sstat.spilled_bytes / 1048576.0,
+                                             (long long) sstat.already_ram, (long long) sstat.cold_demoted_segs,
+                                             (long long) sstat.dropped_ssd,
+                                             std::chrono::duration<double, std::milli>(Clock::now() - st0).count());
+                            }
+                        }
+                    }
                     const bool shrunk = cd.c->shrink(keep, e);
                     strata::core::evict_slots_past(host_res, cd.c->slots(), cd.lo, cd.hi, g.n_expert, vram_evicted);
                     if (!shrunk) { relend(); res_upload(); return false; }
@@ -18328,6 +18368,7 @@ int main(int argc, char** argv) {
                         if (!cd.c->grow(mapped + ((int64_t) fb - want_free), gerr)) note = " (" + gerr + ")";
                         const int64_t live = cd.c->slots();
                         std::vector<std::pair<int32_t, int32_t>> keep_out;
+                        std::vector<std::pair<int32_t, int32_t>> restored_pairs;
                         for (const auto& [i, slot] : vram_evicted) {
                             const int64_t layer = i / g.n_expert;
                             if (layer < cd.lo || layer >= cd.hi) { keep_out.emplace_back(i, slot); continue; }
@@ -18355,9 +18396,16 @@ int main(int argc, char** argv) {
                             }
                             srcp->note_async_read(b, nullptr);
                             host_res[(size_t) pick] = slot;
+                            restored_pairs.emplace_back((int32_t) layer, (int32_t) (pick % g.n_expert));
                         }
                         vram_evicted.swap(keep_out);
                         if (!cd.c->sync_queued(e)) { e = "VRAM: " + e; relend(); res_upload(); return false; }
+                        if (src.ram_elastic() && !restored_pairs.empty()) {
+                            const uint64_t freed_spill = src.reclaim_spilled_experts(restored_pairs);
+                            if (freed_spill > 0)
+                                std::fprintf(stderr, "strata serve: VRAM grow reclaimed %.0f MiB of RAM spill segments\n",
+                                             (double) freed_spill / 1048576.0);
+                        }
                     }
                     // Stage 2 VRAM restore: once the expert cache is back to full size and spare VRAM remains,
                     // re-arm Prefill own_region cap so the next prompt reclaims dedicated scratch.
@@ -18413,6 +18461,60 @@ int main(int argc, char** argv) {
                         "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld%s\n", reserve,
                         sum_slots, sum_full, (long long) (sum_mapped >> 20), (long long) (sum_bytes >> 20),
                         (long long) (free_b >> 20), (long long) o.prefill_chunk, extra.c_str());
+            return true;
+        };
+        auto ram_command = [&](const std::string& cmd, std::string& e) -> bool {
+            if (!src.ram_elastic()) {
+                e = "RAM needs an engine started with segmented elastic SysRAM (STRATA_RAM_ELASTIC=1 / --elastic-sysram-keep-mib)";
+                return false;
+            }
+            if (!ver.wait_commit(e)) return false;
+            adapt_quiesce();
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                e = std::string("RAM: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            std::string arg = cmd.size() > 3 ? cmd.substr(3) : std::string();
+            while (!arg.empty() && (arg.front() == ' ' || arg.front() == '\t')) arg.erase(arg.begin());
+            while (!arg.empty() && (arg.back() == ' ' || arg.back() == '\t')) arg.pop_back();
+            long long keep_mib = (long long) (o.resident_headroom >> 20);
+            if (!arg.empty()) {
+                for (char ch : arg) if (ch < '0' || ch > '9') { e = "expected: RAM [keep_mib]"; return false; }
+                keep_mib = std::strtoll(arg.c_str(), nullptr, 10);
+            }
+            strata::core::detail::HostMemory hm;
+            if (!strata::core::detail::host_available_memory(hm)) {
+                e = "RAM: cannot read available host memory";
+                return false;
+            }
+            const auto t0 = Clock::now();
+            const uint64_t want_free = (uint64_t) std::max<long long>(0, keep_mib) << 20;
+            uint64_t freed = 0, loaded = 0;
+            if (hm.available < want_free) {
+                freed = src.shrink_ram_bytes(want_free - hm.available);
+            } else if (src.ram_mapped_base_segments() < src.ram_total_base_segments()) {
+                const uint64_t seg_b = std::max<uint64_t>(64ull << 20, src.ram_segment_bytes());
+                const uint64_t spare = hm.available - want_free;
+                const int n_grow = (int) std::min<uint64_t>(spare / seg_b, (uint64_t) (src.ram_total_base_segments() - src.ram_mapped_base_segments()));
+                if (n_grow > 0) {
+                    std::string gerr;
+                    loaded = src.grow_ram_segments(n_grow, host_res.data(), g.n_expert, gerr);
+                    if (!gerr.empty()) std::fprintf(stderr, "strata serve: RAM grow warning: %s\n", gerr.c_str());
+                }
+            }
+            (void) strata::core::detail::host_available_memory(hm);
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::fprintf(stderr, "strata serve: RAM keep %lld MiB: mapped %lld/%lld MiB (spill %lld MiB, %lld/%lld base segs), "
+                                 "avail %lld MiB, freed %lld MiB, loaded %lld MiB in %.0f ms\n",
+                         keep_mib, (long long) (src.ram_mapped_bytes() >> 20), (long long) (src.ram_base_total_bytes() >> 20),
+                         (long long) (src.ram_spill_bytes() >> 20), (long long) src.ram_mapped_base_segments(),
+                         (long long) src.ram_total_base_segments(), (long long) (hm.available >> 20),
+                         (long long) (freed >> 20), (long long) (loaded >> 20), ms);
+            std::printf("RAM keep_mib=%lld ram_mapped_mib=%lld ram_total_mib=%lld ram_spill_mib=%lld "
+                        "ram_segs=%lld ram_segs_total=%lld ram_avail_mib=%lld\n",
+                        keep_mib, (long long) (src.ram_mapped_bytes() >> 20), (long long) (src.ram_base_total_bytes() >> 20),
+                        (long long) (src.ram_spill_bytes() >> 20), (long long) src.ram_mapped_base_segments(),
+                        (long long) src.ram_total_base_segments(), (long long) (hm.available >> 20));
             return true;
         };
         // ---- --batch: the slots of the batch windows
@@ -20488,6 +20590,14 @@ int main(int argc, char** argv) {
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
                 else vram_command(line, verr);
                 if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (line == "RAM" || line.rfind("RAM ", 0) == 0) {
+                std::string rerr;
+                if (batch_on()) rerr = "RAM: not while batch slots are decoding";
+                else ram_command(line, rerr);
+                if (!rerr.empty()) std::printf("ERR %s\n", rerr.c_str());
                 std::fflush(stdout);
                 continue;
             }
