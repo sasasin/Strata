@@ -352,5 +352,31 @@ class ParallelEnsureLoaded(unittest.TestCase):
                 self.assertEqual(order, ["vision_start", "vision_done", "engine_start"])
 
 
+class ElasticStatusTests(unittest.TestCase):
+    def test_elastic_status_states(self):
+        tok = ByteTokenizer()
+        engine = ResidentEngine(tok)
+        engine.loaded = False
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        self.assertEqual(svc.elastic_status(), {"status": "not loaded", "loaded": False})
+
+        engine.loaded = True
+        engine.info = {"vram_elastic": 1}
+        self.assertEqual(svc.elastic_status(), {"status": "unsupported", "loaded": True})
+
+        engine.info = {"vram_elastic": 1, "elastic_vram_keep_mib": 4096, "elastic_sysram_keep_mib": 8192}
+        engine.elastic_status = lambda timeout=5.0: {
+            "vram_keep_mib": 4096, "vram_free_mib": 4200, "at_vram_floor": 0,
+            "sysram_keep_mib": 8192, "ram_avail_mib": 9000, "at_ram_floor": 0,
+        }
+        with svc.fifo:
+            self.assertEqual(svc.elastic_status(), {"status": "busy", "loaded": True})
+        res = svc.elastic_status()
+        self.assertEqual(res["status"], "ok")
+        self.assertTrue(res["loaded"])
+        self.assertEqual(res["vram_keep_mib"], 4096)
+        self.assertEqual(res["sysram_keep_mib"], 8192)
+
+
 if __name__ == "__main__":
     unittest.main()

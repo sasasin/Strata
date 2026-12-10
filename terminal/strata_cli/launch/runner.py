@@ -1031,9 +1031,39 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     server_extra = {k: v for k, v in extra.items() if k in SERVER_CONFIG_OPTIONS}
     engine_extra = {k: v for k, v in extra.items() if k not in SERVER_CONFIG_OPTIONS} if server_extra else extra
+    # Elastic headroom exclusivity: refuse conflicting pairs within the same launch extra, and strip inherited base/prev
+    # static reserve/budget flags so `--set elastic-vram-keep-mib=N` / `--set elastic-sysram-keep-mib=N` work cleanly.
+    def _positive_int(raw) -> bool:
+        if raw is None or isinstance(raw, bool):
+            return False
+        sval = str(raw).strip().lower()
+        return sval.isdigit() and int(sval) > 0
+    ev_on = _positive_int(engine_extra.get("--elastic-vram-keep-mib"))
+    er_on = _positive_int(engine_extra.get("--elastic-sysram-keep-mib"))
+    if ev_on and "--vram-reserve-mib" in engine_extra and str(engine_extra["--vram-reserve-mib"]).strip().lower() not in ("", "off", "none"):
+        raise LaunchError("--elastic-vram-keep-mib cannot be combined with --vram-reserve-mib.",
+                          "Remove --vram-reserve-mib when using --elastic-vram-keep-mib.")
+    _STATIC_RAM_FLAGS = ("--resident-budget-gib", "--ram-experts-gb", "--ssd-experts", "--resident-experts")
+    if er_on:
+        for rf in _STATIC_RAM_FLAGS:
+            if rf in engine_extra and str(engine_extra[rf]).strip().lower() not in ("", "off", "false", "no", "none", "0"):
+                raise LaunchError(f"--elastic-sysram-keep-mib cannot be combined with {rf}.",
+                                  f"Remove {rf} when using --elastic-sysram-keep-mib.")
     a_changes, e_changes = S.as_argv_changes(engine_extra, bool_flags, word_flags) if engine_extra else ({}, {})
     server_set = take_server_options(server_extra)           # a server setting (--set idle-unload=..., --set lazy-load=...) never rides to the engine
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has
+    if ev_on or er_on:
+        from strata_control import user_args as _ua_el
+        drop_flags = set()
+        if ev_on:
+            drop_flags.add("--vram-reserve-mib")
+        if er_on:
+            drop_flags.update(_STATIC_RAM_FLAGS)
+        for key in ("args", _ua_el.USER_KEY):
+            if isinstance(cfg.get(key), list):
+                cfg[key] = _ua_el.flat([g for g in _ua_el.groups(cfg[key]) if _ua_el.flag_of(g) not in drop_flags])
+        if not cfg.get(_ua_el.USER_KEY):
+            cfg.pop(_ua_el.USER_KEY, None)
     if is_qwen4 and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):      # Loop is OFF (--loop off, or no Loop key): none of its flags stays, in either spelling, in "args" or in the person's copy in "user_args" (the layers above put them back from the installed config and the earlier launch)
         from strata_control import user_args as _ua_off
         loop_flags = frozenset(qwen4_family.ALL_LOOP_FLAGS)

@@ -50,6 +50,7 @@
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/elastic_policy.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/lookup_default.hpp"
@@ -991,6 +992,10 @@ struct Options {
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
     int64_t vram_segment_mib = 512;
+    /// Automatic elastic VRAM / SysRAM headroom targets (MiB; 0 = off).
+    int elastic_vram_keep_mib = 0;
+    int elastic_sysram_keep_mib = 0;
+    bool resident_explicit = false;    ///< --resident-budget-gib / --ram-experts-gb / --ssd-experts / --resident-experts given
     /// `--vram-reserve-later-mib N`: the reserve on a layer split's later cards (default: the same as the first).
     /// A card that drives no display needs less than the one the monitors are on.
     int vram_reserve_later_mib = -1;
@@ -4404,6 +4409,16 @@ int main(int argc, char** argv) {
         else if (a == "--no-prefill-borrow") o.no_prefill_borrow = true;
         else if (a == "--vram-elastic") o.vram_elastic = true;
         else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(next("--vram-segment-mib"));
+        else if (a == "--elastic-vram-keep-mib") {
+            const int v = std::atoi(next("--elastic-vram-keep-mib"));
+            if (v < 0) { std::fprintf(stderr, "strata generate: --elastic-vram-keep-mib needs N >= 0\n"); return 2; }
+            o.elastic_vram_keep_mib = v;
+        }
+        else if (a == "--elastic-sysram-keep-mib") {
+            const int v = std::atoi(next("--elastic-sysram-keep-mib"));
+            if (v < 0) { std::fprintf(stderr, "strata generate: --elastic-sysram-keep-mib needs N >= 0\n"); return 2; }
+            o.elastic_sysram_keep_mib = v;
+        }
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
@@ -4622,6 +4637,7 @@ int main(int argc, char** argv) {
         else if (a == "--shared-expert-arena") o.shared_expert_arena = next("--shared-expert-arena");
         else if (a == "--resident-cpu-experts") o.resident_cpu_experts = o.resident_cpu_explicit = true;
         else if (a == "--resident-experts") {
+            o.resident_explicit = true;
             o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
             o.resident_headroom = 4ull << 30;
             // A/B arms: STRATA_RESIDENT_PIN=0 keeps the copy pageable (the --resident-cpu-experts form);
@@ -4637,12 +4653,14 @@ int main(int argc, char** argv) {
             ram_keep_by_flag = true;
         }
         else if (a == "--ssd-experts") {
+            o.resident_explicit = true;
             o.ssd_experts = true;
             o.mmap_experts = true;
             o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
             o.resident_budget = 0;
         }
         else if (a == "--resident-budget-gib" || a == "--ram-experts-gb") {
+            o.resident_explicit = true;
             const double gib = std::atof(next(a.c_str()));
             if (!(gib >= 0.0)) { std::fprintf(stderr, "strata generate: %s needs N >= 0\n", a.c_str()); return 2; }
             if (gib == 0.0) {
@@ -4686,6 +4704,48 @@ int main(int argc, char** argv) {
         const char* hv = std::getenv("STRATA_RESIDENT_HEADROOM_GIB");
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
+    }
+    // Automatic elastic VRAM / SysRAM headroom targets (CLI overrides env; 0 = off).
+    if (o.elastic_vram_keep_mib == 0) {
+        if (const char* v = std::getenv("STRATA_ELASTIC_VRAM_KEEP_MIB"); v != nullptr && v[0] != '\0') {
+            const int m = std::atoi(v);
+            if (m > 0) o.elastic_vram_keep_mib = m;
+        }
+    }
+    if (o.elastic_sysram_keep_mib == 0) {
+        if (const char* v = std::getenv("STRATA_ELASTIC_SYSRAM_KEEP_MIB"); v != nullptr && v[0] != '\0') {
+            const int m = std::atoi(v);
+            if (m > 0) o.elastic_sysram_keep_mib = m;
+        }
+    }
+    if (o.elastic_vram_keep_mib > 0) {
+        if (o.vram_reserve_given) {
+            std::fprintf(stderr, "strata generate: --elastic-vram-keep-mib cannot be combined with --vram-reserve-mib\n");
+            return 2;
+        }
+        if (o.kv_grow) {
+            std::fprintf(stderr, "strata generate: --elastic-vram-keep-mib cannot be combined with --kv-grow\n");
+            return 2;
+        }
+        if (o.peer_device >= 0) {
+            std::fprintf(stderr, "strata generate: --elastic-vram-keep-mib cannot be combined with --peer-device\n");
+            return 2;
+        }
+        o.vram_elastic = true;
+        o.vram_reserve_mib = o.elastic_vram_keep_mib;
+        o.vram_reserve_given = true;   // keep the requested headroom intact against auto-reserve lowering
+    }
+    if (o.elastic_sysram_keep_mib > 0) {
+        if (o.resident_explicit) {
+            std::fprintf(stderr, "strata generate: --elastic-sysram-keep-mib cannot be combined with --resident-budget-gib / "
+                                 "--ram-experts-gb / --ssd-experts / --resident-experts\n");
+            return 2;
+        }
+        o.mmap_experts = true;
+        o.resident_cpu_experts = true;
+        o.resident_budget = 0;
+        o.resident_pin = strata::core::resident_pin_from_env(std::getenv("STRATA_RESIDENT_PIN"));
+        o.resident_headroom = (uint64_t) o.elastic_sysram_keep_mib << 20;
     }
     struct Rdna23UserEnv {
         bool attn_lanecell = false;
@@ -6101,6 +6161,9 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
+    size_t startup_vram_free_b = 0, startup_vram_total_b = 0;
+    (void) cudaMemGetInfo(&startup_vram_free_b, &startup_vram_total_b);
+    (void) cudaGetLastError();
     // ---- STRATA_EXPERT_NIBBLE=1 keeps the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as 4-bit codes in their VRAM
     // slots (strata/core/expert_nibble.hpp).  Unset or 0: nothing here runs, no table is set, and every slot size below is
     // the GGUF blob's, as before.  On: if anything would read a converted slot as GGUF blocks or write GGUF bytes into
@@ -10226,6 +10289,31 @@ int main(int argc, char** argv) {
         post_cache_extra_b = (prefill_mib << 20) + mtp_bind + post_cache_late_b;
         int64_t slots = auto_slots.slots;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+        // Phase 3 VA pre-reservation: if --elastic-vram-keep-mib is active and another app currently holds VRAM,
+        // reserve VA space for the card's full capacity (minus dense/KV/keep) while mapping only currently-free
+        // physical segments at startup so we can grow back to full capacity when the other app exits.
+        int64_t elastic_init_map_b = 0;
+        if (o.elastic_vram_keep_mib > 0 && o.vram_elastic && stages.empty() && startup_vram_total_b > 0) {
+            constexpr uint64_t kDesktopFloor = 1ull << 30;
+            const uint64_t other_used = startup_vram_total_b > startup_vram_free_b + kDesktopFloor
+                                            ? startup_vram_total_b - startup_vram_free_b - kDesktopFloor
+                                            : 0;
+            if (other_used >= (512ull << 20)) {
+                const uint64_t va_free_b = std::min<uint64_t>(startup_vram_total_b, (uint64_t) free_b + other_used);
+                int64_t va_slots = strata::core::auto_cache_slots((int64_t) va_free_b, reserve, blob, min_slots, late_mib).slots;
+                if (!profile.empty()) va_slots = std::min<int64_t>(va_slots, (int64_t) profile.size());
+                if (va_slots > slots && slots >= min_slots) {
+                    elastic_init_map_b = std::max<int64_t>(min_slots * blob, (int64_t) free_b - reserve - post_cache_late_b);
+                    std::fprintf(stderr, "strata generate: elastic VRAM VA pre-reserve: %lld max slots (%.2f GiB VA), "
+                                         "initial physical map %.2f GiB (~%lld slots; %.2f GiB currently held by other apps)\n",
+                                 (long long) va_slots, (double) (va_slots * blob) / 1073741824.0,
+                                 (double) elastic_init_map_b / 1073741824.0, (long long) slots,
+                                 (double) other_used / 1073741824.0);
+                    slots = va_slots;
+                }
+            }
+        }
+        if (elastic_init_map_b > 0) xcache.set_initial_map_bytes(elastic_init_map_b);
 #if defined(STRATA_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
         // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on
@@ -13149,10 +13237,10 @@ int main(int argc, char** argv) {
             o.batch <= 1 && strata::prefill::Prefill::own_region_enabled()) {
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
-                const uint64_t res_mib = [] {
-                    const char* v = std::getenv("STRATA_PF_OWN_REGION_RESERVE_MIB");
-                    return v != nullptr && std::atoi(v) > 0 ? (uint64_t) std::atoi(v) : (uint64_t) 1280;
-                }();
+            const char* v = std::getenv("STRATA_PF_OWN_REGION_RESERVE_MIB");
+            const uint64_t res_mib = v != nullptr && std::atoi(v) > 0
+                                         ? (uint64_t) std::atoi(v)
+                                         : (o.elastic_vram_keep_mib > 0 ? (uint64_t) o.elastic_vram_keep_mib : (uint64_t) 1280);
                 const uint64_t keep = res_mib << 20;
                 if ((uint64_t) fb > keep) {
                     const uint64_t avail = ((uint64_t) fb - keep) & ~((2ull << 20) - 1);
@@ -13335,7 +13423,9 @@ int main(int argc, char** argv) {
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
 #if defined(__linux__)
-        if (const char* re = std::getenv("STRATA_RAM_ELASTIC"); re != nullptr && re[0] != '0' && re[0] != '\0') {
+        if (o.elastic_sysram_keep_mib > 0 ||
+            (std::getenv("STRATA_RAM_ELASTIC") != nullptr && std::getenv("STRATA_RAM_ELASTIC")[0] != '0' &&
+             std::getenv("STRATA_RAM_ELASTIC")[0] != '\0')) {
             const char* sm = std::getenv("STRATA_RAM_SEGMENT_MIB");
             const uint64_t seg_mib = (sm != nullptr && std::atoi(sm) >= 64) ? (uint64_t) std::atoi(sm) : 512ull;
             src.set_ram_elastic(seg_mib << 20);
@@ -17619,6 +17709,16 @@ int main(int argc, char** argv) {
             in_lines.pop_front();
             return true;
         };
+        // Returns 1 = got line, 0 = timed out (idle tick), -1 = EOF.
+        auto next_line_wait_ms = [&](std::string& out, int timeout_ms) -> int {
+            std::unique_lock<std::mutex> lk(in_mu);
+            if (!in_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return !in_lines.empty() || in_eof; }))
+                return 0;
+            if (in_lines.empty()) return -1;
+            out = std::move(in_lines.front());
+            in_lines.pop_front();
+            return 1;
+        };
         sp.should_stop = [&] { return stop_req.load(); };
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(&stop_req);   // EXIT (kfd_quiet.hpp): a signal ends the running request like STOP (nothing without the handler)
@@ -17788,7 +17888,7 @@ int main(int argc, char** argv) {
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
-                        "tail_role_token=%lld vram_elastic=%d "
+                        "tail_role_token=%lld vram_elastic=%d elastic_vram_keep_mib=%d elastic_sysram_keep_mib=%d "
 #ifdef STRATA_WITH_LOOP
                         "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
 #else
@@ -17806,6 +17906,7 @@ int main(int argc, char** argv) {
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
                         (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
+                        o.elastic_vram_keep_mib, o.elastic_sysram_keep_mib,
                         // the prompt path: its chunk cap (the VRAM command's relend can lower it later), the stages a
                         // prompt flows through, the chunk size from which a chunk streams every expert, --prefill-pipe
                         (long long) o.prefill_chunk, sp.stage_count(),
@@ -18179,6 +18280,14 @@ int main(int argc, char** argv) {
         // again and puts each slot's expert back (or, when the adaptive tier already brought that one back, the
         // most-routed missing expert of the same layer); the adaptive tier carries on from there.
         std::vector<std::pair<int32_t, int32_t>> vram_evicted;   // (residency index, slot) the shrinks took
+        // Phase 3 VA pre-reserve: any trailing slots reserved in VA but not yet physically mapped at startup are
+        // queued in vram_evicted in profile rank order so automatic grow populates them once other apps release VRAM.
+        if (xcache.segmented() && xcache.slots() < xcache.full_slots() && !profile.empty()) {
+            for (int64_t s = xcache.slots(); s < xcache.full_slots() && s < (int64_t) profile.size(); ++s) {
+                const int32_t idx = (int32_t) (profile[(size_t) s].first * g.n_expert + profile[(size_t) s].second);
+                vram_evicted.emplace_back(idx, (int32_t) s);
+            }
+        }
         const int64_t chunk_full = o.prefill_chunk;              // the loan's chunk with the whole cache
         auto relend = [&]() {   // the prompt path's loan: one chunk that fits every card, each part ending at its own slots left.
             if (pf_parts.empty()) return;
@@ -18224,26 +18333,27 @@ int main(int argc, char** argv) {
             }
         };
         const uint64_t init_own_region_cap = strata::prefill::Prefill::own_region_cap();
-        auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
-            // Grammar (back-compat kept): `VRAM` = every card to start reserve; `VRAM <reserve_mib>` = every card;
-            // `VRAM <reserve_mib> <dev>` = ONE card only (CUDA device id).
-            std::vector<std::string> tk;
-            { std::string t; for (char ch : (cmd.size() > 4 ? cmd.substr(4) : std::string()))
-                  if (ch == ' ' || ch == '\t') { if (!t.empty()) { tk.push_back(t); t.clear(); } } else t += ch;
-              if (!t.empty()) tk.push_back(t); }
-            const auto is_nonneg_int = [](const std::string& x) {
-                if (x.empty()) return false;
-                for (char ch : x) if (ch < '0' || ch > '9') return false;
-                return true;
-            };
-            long long reserve = o.vram_reserve_mib;
-            int dev_sel = -1;
-            if (tk.empty()) { /* bare: start reserve, every card */ }
-            else if (tk.size() == 1 && is_nonneg_int(tk[0])) { reserve = std::strtoll(tk[0].c_str(), nullptr, 10); }
-            else if (tk.size() == 2 && is_nonneg_int(tk[0]) && is_nonneg_int(tk[1])) {
-                reserve = std::strtoll(tk[0].c_str(), nullptr, 10);
-                dev_sel = (int) std::strtoll(tk[1].c_str(), nullptr, 10);
-            } else { e = "expected: VRAM [reserve_mib] [dev]"; return false; }
+        long long manual_vram_reserve_mib = 0;   // set by explicit VRAM <N>, 0 = follow elastic_vram_keep_mib / start reserve
+        auto effective_vram_keep_mib = [&]() -> long long {
+            if (o.elastic_vram_keep_mib > 0)
+                return std::max<long long>((long long) o.elastic_vram_keep_mib, manual_vram_reserve_mib);
+            return manual_vram_reserve_mib > 0 ? manual_vram_reserve_mib : (long long) o.vram_reserve_mib;
+        };
+        auto vram_floor_slots_of = [&](const strata::core::ExpertCache& c, const PfPart* part) -> int64_t {
+            int64_t min_loan_slots = 0;
+            if (part != nullptr && part->first >= 0) {
+                const uint64_t saved_cap = strata::prefill::Prefill::own_region_cap();
+                if (saved_cap > 0 && part->sp != nullptr && part->sp->own_region_bytes() > 0)
+                    strata::prefill::Prefill::set_own_region_cap(0);
+                min_loan_slots = part_slots(*part, 256);
+                if (saved_cap > 0) strata::prefill::Prefill::set_own_region_cap(saved_cap);
+            }
+            return std::min<int64_t>(c.full_slots(), g_lend_keep + min_loan_slots);
+        };
+        auto vram_resize_impl = [&](long long reserve, int dev_sel, int64_t max_grow_bytes, bool quiet_stdout,
+                                    std::string& e, uint64_t* out_shed = nullptr, uint64_t* out_grown = nullptr) -> bool {
+            if (out_shed) *out_shed = 0;
+            if (out_grown) *out_grown = 0;
             if (!xcache.segmented()) {
                 e = "VRAM needs an engine started with --vram-elastic (CUDA or ROCm 6+ HIP GPU, --serve)";
                 return false;
@@ -18284,21 +18394,9 @@ int main(int argc, char** argv) {
                 cudaMemGetInfo(&fb, &tb);
                 const int64_t mapped = cd.c->mapped_bytes();
                 if ((int64_t) fb < want_free) {
-                    // Compute floor slots conservatively without own_region if own_region may be released as stage 2,
-                    // so releasing own_region never leaves the expert cache too small for a minimum 256-token loan.
-                    int64_t min_loan_slots = 0;
-                    if (cd.part != nullptr && cd.part->first >= 0) {
-                        const uint64_t saved_cap = strata::prefill::Prefill::own_region_cap();
-                        if (saved_cap > 0 && cd.part->sp != nullptr && cd.part->sp->own_region_bytes() > 0)
-                            strata::prefill::Prefill::set_own_region_cap(0);
-                        min_loan_slots = part_slots(*cd.part, 256);
-                        if (saved_cap > 0) strata::prefill::Prefill::set_own_region_cap(saved_cap);
-                    }
-                    const int64_t floor_slots = std::min<int64_t>(cd.c->full_slots(), g_lend_keep + min_loan_slots);
+                    const int64_t floor_slots = vram_floor_slots_of(*cd.c, cd.part);
                     const int64_t floor_b = cd.c->bytes_of(floor_slots);
                     int64_t keep = mapped - (want_free - (int64_t) fb);
-                    // Round down to a segment boundary when above floor so ExpertCache alone reaches want_free
-                    // instead of leaving 1 segment short and triggering stage-2 own_region shed prematurely.
                     const int64_t seg_b = cd.c->segment_bytes();
                     if (seg_b > 0 && keep > floor_b) {
                         const int64_t floored = (keep / seg_b) * seg_b;
@@ -18310,8 +18408,6 @@ int main(int argc, char** argv) {
                         at_floor = true;
                         note = " (a cache keeps its smallest size: the prompt path's buffers)";
                     }
-                    // Phase 2: before unmapping VRAM segments, D2H-spill evicted GPU experts into pinned SysRAM
-                    // segments (preserving hotness order; falling back to SSD if SysRAM headroom is exhausted).
                     if (src.ram_elastic() && seg_b > 0 && keep < mapped) {
                         const int64_t keep_aligned = std::min<int64_t>(mapped, ((keep + seg_b - 1) / seg_b) * seg_b);
                         const int64_t new_live = cd.c->slots_within(keep_aligned);
@@ -18348,13 +18444,13 @@ int main(int argc, char** argv) {
                     const bool shrunk = cd.c->shrink(keep, e);
                     strata::core::evict_slots_past(host_res, cd.c->slots(), cd.lo, cd.hi, g.n_expert, vram_evicted);
                     if (!shrunk) { relend(); res_upload(); return false; }
-                    // Stage 2 VRAM shed: only when the expert cache has already hit its floor and free VRAM is
-                    // still below want_free, release Prefill's dedicated own_region (falls back to tail borrowing).
+                    if (out_shed && cd.c->mapped_bytes() < mapped) *out_shed += (uint64_t) (mapped - cd.c->mapped_bytes());
                     size_t fb_after = 0, tb_after = 0;
                     if (at_floor && cudaMemGetInfo(&fb_after, &tb_after) == cudaSuccess && (int64_t) fb_after < want_free &&
                         cd.part != nullptr && cd.part->sp != nullptr && cd.part->sp->own_region_bytes() > 0) {
                         const uint64_t freed_own = cd.part->sp->release_own_region();
                         if (freed_own > 0) {
+                            if (out_shed) *out_shed += freed_own;
                             std::fprintf(stderr, "strata serve: VRAM stage-2 shed: released %.2f GiB prefill own_region "
                                                  "(falls back to tail borrowing)\n",
                                          (double) freed_own / 1073741824.0);
@@ -18364,8 +18460,11 @@ int main(int argc, char** argv) {
                            (init_own_region_cap > 0 && strata::prefill::Prefill::own_region_cap() == 0 &&
                             cd.part != nullptr && cd.part->sp != nullptr && cd.part->sp->own_region_bytes() == 0)) {
                     if (mapped < cd.c->full_bytes()) {
+                        int64_t want_grow_b = mapped + ((int64_t) fb - want_free);
+                        if (max_grow_bytes > 0) want_grow_b = std::min<int64_t>(want_grow_b, mapped + max_grow_bytes);
                         std::string gerr;
-                        if (!cd.c->grow(mapped + ((int64_t) fb - want_free), gerr)) note = " (" + gerr + ")";
+                        if (!cd.c->grow(want_grow_b, gerr)) note = " (" + gerr + ")";
+                        if (out_grown && cd.c->mapped_bytes() > mapped) *out_grown += (uint64_t) (cd.c->mapped_bytes() - mapped);
                         const int64_t live = cd.c->slots();
                         std::vector<std::pair<int32_t, int32_t>> keep_out;
                         std::vector<std::pair<int32_t, int32_t>> restored_pairs;
@@ -18407,8 +18506,6 @@ int main(int argc, char** argv) {
                                              (double) freed_spill / 1048576.0);
                         }
                     }
-                    // Stage 2 VRAM restore: once the expert cache is back to full size and spare VRAM remains,
-                    // re-arm Prefill own_region cap so the next prompt reclaims dedicated scratch.
                     size_t fb_after = 0, tb_after = 0;
                     if (cd.c->mapped_bytes() >= cd.c->full_bytes() && init_own_region_cap > 0 &&
                         strata::prefill::Prefill::own_region_cap() == 0 &&
@@ -18419,6 +18516,7 @@ int main(int argc, char** argv) {
                         const uint64_t cap = std::min<uint64_t>(init_own_region_cap, spare);
                         if (cap >= (512ull << 20)) {
                             strata::prefill::Prefill::set_own_region_cap(cap);
+                            if (out_grown) *out_grown += cap;
                             std::fprintf(stderr, "strata serve: VRAM stage-2 restore: re-armed prefill own_region cap "
                                                  "%.2f GiB\n", (double) cap / 1073741824.0);
                         }
@@ -18446,22 +18544,52 @@ int main(int argc, char** argv) {
                 card_detail += buf;
                 if (dev_sel >= 0 && cd.dev == dev_sel) dev_free = (long long) (f2 >> 20);
             }
-            std::fprintf(stderr, "strata serve: VRAM %lld MiB kept free on each card: the expert caches hold %lld of %lld slots "
+            std::fprintf(stderr, "strata serve: %sVRAM %lld MiB kept free on each card: the expert caches hold %lld of %lld slots "
                                  "(%.2f of %.2f GiB over %zu cache(s)), CUDA0 %lld MiB free now, prompt chunk %lld, in %.0f ms%s\n",
+                         quiet_stdout ? "auto-elastic " : "",
                          reserve, sum_slots, sum_full, (double) sum_mapped / 1073741824.0, (double) sum_bytes / 1073741824.0,
                          cards.size(), (long long) (free_b >> 20), (long long) o.prefill_chunk,
                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), note.c_str());
-            std::string extra = " cards=" + card_detail;
-            if (dev_sel >= 0) {
-                char d[80];
-                std::snprintf(d, sizeof d, " device=%d vram_free_on_device_mib=%lld", dev_sel, dev_free);
-                extra += d;
+            if (!quiet_stdout) {
+                std::string extra = " cards=" + card_detail;
+                if (dev_sel >= 0) {
+                    char d[80];
+                    std::snprintf(d, sizeof d, " device=%d vram_free_on_device_mib=%lld", dev_sel, dev_free);
+                    extra += d;
+                }
+                std::printf("VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld "
+                            "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld%s\n", reserve,
+                            sum_slots, sum_full, (long long) (sum_mapped >> 20), (long long) (sum_bytes >> 20),
+                            (long long) (free_b >> 20), (long long) o.prefill_chunk, extra.c_str());
             }
-            std::printf("VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld "
-                        "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld%s\n", reserve,
-                        sum_slots, sum_full, (long long) (sum_mapped >> 20), (long long) (sum_bytes >> 20),
-                        (long long) (free_b >> 20), (long long) o.prefill_chunk, extra.c_str());
             return true;
+        };
+        auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
+            // Grammar (back-compat kept): `VRAM` = every card to start reserve; `VRAM <reserve_mib>` = every card;
+            // `VRAM <reserve_mib> <dev>` = ONE card only (CUDA device id).
+            std::vector<std::string> tk;
+            { std::string t; for (char ch : (cmd.size() > 4 ? cmd.substr(4) : std::string()))
+                  if (ch == ' ' || ch == '\t') { if (!t.empty()) { tk.push_back(t); t.clear(); } } else t += ch;
+              if (!t.empty()) tk.push_back(t); }
+            const auto is_nonneg_int = [](const std::string& x) {
+                if (x.empty()) return false;
+                for (char ch : x) if (ch < '0' || ch > '9') return false;
+                return true;
+            };
+            long long reserve = o.vram_reserve_mib;
+            int dev_sel = -1;
+            if (tk.empty()) {
+                manual_vram_reserve_mib = 0;
+                reserve = effective_vram_keep_mib();
+            } else if (tk.size() == 1 && is_nonneg_int(tk[0])) {
+                manual_vram_reserve_mib = std::strtoll(tk[0].c_str(), nullptr, 10);
+                reserve = (o.elastic_vram_keep_mib > 0) ? effective_vram_keep_mib() : manual_vram_reserve_mib;
+            } else if (tk.size() == 2 && is_nonneg_int(tk[0]) && is_nonneg_int(tk[1])) {
+                manual_vram_reserve_mib = std::strtoll(tk[0].c_str(), nullptr, 10);
+                reserve = (o.elastic_vram_keep_mib > 0) ? effective_vram_keep_mib() : manual_vram_reserve_mib;
+                dev_sel = (int) std::strtoll(tk[1].c_str(), nullptr, 10);
+            } else { e = "expected: VRAM [reserve_mib] [dev]"; return false; }
+            return vram_resize_impl(reserve, dev_sel, -1, false, e);
         };
         auto ram_command = [&](const std::string& cmd, std::string& e) -> bool {
             if (!src.ram_elastic()) {
@@ -18516,6 +18644,162 @@ int main(int argc, char** argv) {
                         (long long) (src.ram_spill_bytes() >> 20), (long long) src.ram_mapped_base_segments(),
                         (long long) src.ram_total_base_segments(), (long long) (hm.available >> 20));
             return true;
+        };
+        // ---- Phase 3: automatic VRAM & SysRAM elastic guard (runs only between requests and on 500 ms idle ticks)
+        strata::core::ElasticMonitor elastic_vram_mon, elastic_ram_mon;
+        {
+            const auto env_u32 = [](const char* k, uint32_t def) {
+                const char* v = std::getenv(k);
+                return (v != nullptr && v[0] != '\0' && std::atoi(v) >= 0) ? (uint32_t) std::atoi(v) : def;
+            };
+            const uint32_t dwell_ms = env_u32("STRATA_ELASTIC_DWELL_MS", 3000);
+            const uint32_t step_gap_ms = env_u32("STRATA_ELASTIC_STEP_GAP_MS", 1000);
+            const uint32_t quiet_ms = env_u32("STRATA_ELASTIC_QUIET_MS", 5000);
+            if (o.elastic_vram_keep_mib > 0 && xcache.segmented()) {
+                const uint64_t seg_b = xcache.segment_bytes() > 0 ? (uint64_t) xcache.segment_bytes() : (512ull << 20);
+                elastic_vram_mon.configure((uint64_t) o.elastic_vram_keep_mib << 20, seg_b, dwell_ms, step_gap_ms, quiet_ms);
+                const auto& b = elastic_vram_mon.band();
+                std::fprintf(stderr, "strata serve: auto-elastic VRAM guard armed: keep=%d MiB (low=%llu, target=%llu, high=%llu MiB, seg=%llu MiB)\n",
+                             o.elastic_vram_keep_mib, (unsigned long long) (b.low >> 20),
+                             (unsigned long long) (b.target >> 20), (unsigned long long) (b.high >> 20),
+                             (unsigned long long) (b.seg >> 20));
+            }
+            if (o.elastic_sysram_keep_mib > 0 && src.ram_elastic()) {
+                const uint64_t seg_b = src.ram_segment_bytes() > 0 ? src.ram_segment_bytes() : (512ull << 20);
+                elastic_ram_mon.configure((uint64_t) o.elastic_sysram_keep_mib << 20, seg_b, dwell_ms, step_gap_ms, quiet_ms);
+                const auto& b = elastic_ram_mon.band();
+                std::fprintf(stderr, "strata serve: auto-elastic SysRAM guard armed: keep=%d MiB (low=%llu, target=%llu, high=%llu MiB, seg=%llu MiB)\n",
+                             o.elastic_sysram_keep_mib, (unsigned long long) (b.low >> 20),
+                             (unsigned long long) (b.target >> 20), (unsigned long long) (b.high >> 20),
+                             (unsigned long long) (b.seg >> 20));
+            }
+        }
+        const bool auto_elastic_active = elastic_vram_mon.enabled() || elastic_ram_mon.enabled();
+        const auto elastic_t0 = Clock::now();
+        auto elastic_now_ms = [&]() -> uint64_t {
+            return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - elastic_t0).count();
+        };
+        auto elastic_tick = [&]() {
+            if (!auto_elastic_active) return;
+            for (const PfPart& p : pf_parts) if (!p.lent.empty()) return;
+            const uint64_t now_ms = elastic_now_ms();
+            bool vram_acted = false;
+            if (elastic_vram_mon.enabled()) {
+                const long long eff_mib = effective_vram_keep_mib();
+                elastic_vram_mon.set_target((uint64_t) std::max<long long>(0, eff_mib) << 20, false);
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    const uint64_t cache_missing = xcache.full_bytes() > xcache.mapped_bytes()
+                                                       ? (uint64_t) (xcache.full_bytes() - xcache.mapped_bytes()) : 0;
+                    const uint64_t own_missing = (init_own_region_cap > 0 && strata::prefill::Prefill::own_region_cap() == 0 &&
+                                                  !pf_parts.empty() && pf_parts[0].sp != nullptr &&
+                                                  pf_parts[0].sp->own_region_bytes() == 0)
+                                                     ? init_own_region_cap : 0;
+                    const uint64_t can_reclaim = cache_missing + own_missing;
+                    const auto adv = elastic_vram_mon.evaluate((uint64_t) fb, (uint64_t) tb, now_ms, can_reclaim);
+                    if (adv.kind == strata::platform::VramAdvice::Shed) {
+                        std::string verr;
+                        uint64_t shed = 0, grown = 0;
+                        if (vram_resize_impl(eff_mib, -1, 0, true, verr, &shed, &grown)) {
+                            elastic_vram_mon.report_applied(shed, 0, elastic_now_ms());
+                            if (shed > 0) vram_acted = true;
+                        } else if (!verr.empty()) {
+                            std::fprintf(stderr, "strata serve: auto-elastic VRAM shed error: %s\n", verr.c_str());
+                        }
+                    } else if (adv.kind == strata::platform::VramAdvice::MayReclaim && adv.bytes > 0) {
+                        std::string verr;
+                        uint64_t shed = 0, grown = 0;
+                        if (vram_resize_impl(eff_mib, -1, (int64_t) adv.bytes, true, verr, &shed, &grown)) {
+                            elastic_vram_mon.report_applied(0, grown, elastic_now_ms());
+                            if (grown > 0) vram_acted = true;
+                        } else if (!verr.empty()) {
+                            std::fprintf(stderr, "strata serve: auto-elastic VRAM grow error: %s\n", verr.c_str());
+                        }
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (elastic_ram_mon.enabled()) {
+                strata::core::detail::HostMemory hm;
+                if (strata::core::detail::host_available_memory(hm)) {
+                    const uint64_t mapped_base = src.ram_mapped_bytes() > src.ram_spill_bytes()
+                                                     ? src.ram_mapped_bytes() - src.ram_spill_bytes() : 0;
+                    const uint64_t can_reclaim = src.ram_base_total_bytes() > mapped_base
+                                                     ? src.ram_base_total_bytes() - mapped_base : 0;
+                    const auto adv = elastic_ram_mon.evaluate(hm.available, hm.available + src.ram_mapped_bytes(),
+                                                              now_ms, can_reclaim);
+                    if (adv.kind == strata::platform::VramAdvice::Shed && src.ram_mapped_bytes() > 0) {
+                        std::string cerr;
+                        if (ver.wait_commit(cerr)) {
+                            adapt_quiesce();
+                            (void) cudaDeviceSynchronize();
+                            const auto t0 = Clock::now();
+                            const uint64_t freed = src.shrink_ram_bytes(adv.bytes);
+                            elastic_ram_mon.report_applied(freed, 0, elastic_now_ms());
+                            if (freed > 0) {
+                                (void) strata::core::detail::host_available_memory(hm);
+                                std::fprintf(stderr, "strata serve: auto-elastic SysRAM shed: freed %llu MiB -> mapped %llu/%llu MiB "
+                                                     "(spill %llu MiB), avail %llu MiB in %.0f ms\n",
+                                             (unsigned long long) (freed >> 20),
+                                             (unsigned long long) (src.ram_mapped_bytes() >> 20),
+                                             (unsigned long long) (src.ram_base_total_bytes() >> 20),
+                                             (unsigned long long) (src.ram_spill_bytes() >> 20),
+                                             (unsigned long long) (hm.available >> 20),
+                                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                            }
+                        }
+                    } else if (adv.kind == strata::platform::VramAdvice::MayReclaim && !vram_acted &&
+                               src.ram_mapped_base_segments() < src.ram_total_base_segments()) {
+                        std::string cerr, gerr;
+                        if (ver.wait_commit(cerr)) {
+                            adapt_quiesce();
+                            (void) cudaDeviceSynchronize();
+                            const auto t0 = Clock::now();
+                            const uint64_t loaded = src.grow_ram_segments(1, host_res.data(), g.n_expert, gerr);
+                            elastic_ram_mon.report_applied(0, loaded, elastic_now_ms());
+                            if (loaded > 0) {
+                                (void) strata::core::detail::host_available_memory(hm);
+                                std::fprintf(stderr, "strata serve: auto-elastic SysRAM grow: loaded %llu MiB -> mapped %llu/%llu MiB "
+                                                     "(%lld/%lld segs), avail %llu MiB in %.0f ms\n",
+                                             (unsigned long long) (loaded >> 20),
+                                             (unsigned long long) (src.ram_mapped_bytes() >> 20),
+                                             (unsigned long long) (src.ram_base_total_bytes() >> 20),
+                                             (long long) src.ram_mapped_base_segments(),
+                                             (long long) src.ram_total_base_segments(),
+                                             (unsigned long long) (hm.available >> 20),
+                                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        auto elastic_status_command = [&]() {
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); fb = tb = 0; }
+            strata::core::detail::HostMemory hm;
+            if (!strata::core::detail::host_available_memory(hm)) hm.available = 0;
+            const uint64_t own_b = (!pf_parts.empty() && pf_parts[0].sp != nullptr) ? pf_parts[0].sp->own_region_bytes() : 0;
+            const int64_t floor_slots = xcache.segmented()
+                                            ? vram_floor_slots_of(xcache, pf_parts.empty() ? nullptr : &pf_parts[0])
+                                            : xcache.slots();
+            const bool at_vram_floor = (!xcache.segmented() || xcache.slots() <= floor_slots) && own_b == 0;
+            const bool at_ram_floor = !src.ram_elastic() || src.ram_mapped_bytes() == 0;
+            std::printf("ELASTIC vram_keep_mib=%d vram_eff_mib=%lld vram_free_mib=%lld "
+                        "expert_cache_mib=%lld expert_cache_full_mib=%lld expert_slots=%lld expert_slots_full=%lld "
+                        "own_region_mib=%lld at_vram_floor=%d "
+                        "sysram_keep_mib=%d ram_avail_mib=%lld ram_mapped_mib=%lld ram_total_mib=%lld "
+                        "ram_spill_mib=%lld ram_segs=%lld ram_segs_total=%lld at_ram_floor=%d\n",
+                        o.elastic_vram_keep_mib, effective_vram_keep_mib(), (long long) (fb >> 20),
+                        (long long) (xcache.mapped_bytes() >> 20), (long long) (xcache.full_bytes() >> 20),
+                        (long long) xcache.slots(), (long long) xcache.full_slots(),
+                        (long long) (own_b >> 20), at_vram_floor ? 1 : 0,
+                        o.elastic_sysram_keep_mib, (long long) (hm.available >> 20),
+                        (long long) (src.ram_mapped_bytes() >> 20), (long long) (src.ram_base_total_bytes() >> 20),
+                        (long long) (src.ram_spill_bytes() >> 20),
+                        (long long) src.ram_mapped_base_segments(), (long long) src.ram_total_base_segments(),
+                        at_ram_floor ? 1 : 0);
         };
         // ---- --batch: the slots of the batch windows
         struct BSlot {
@@ -20529,6 +20813,7 @@ int main(int argc, char** argv) {
             if (!batch_on() && !(piped && pipe_inflight()) && !strata::core::progress().busy.load()) {
                 pool_topup();
                 segpool_kick();
+                elastic_tick();
             }
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
@@ -20554,6 +20839,14 @@ int main(int argc, char** argv) {
                         std::fflush(stderr);
                     }
                 }
+            } else if (auto_elastic_active) {
+                for (;;) {
+                    const int got = next_line_wait_ms(line, 500);
+                    if (got > 0) break;
+                    if (got < 0) { line.clear(); break; }
+                    elastic_tick();
+                }
+                if (line.empty() && in_eof) break;
             } else if (!next_line(line)) {
                 break;
             }
@@ -20598,6 +20891,12 @@ int main(int argc, char** argv) {
                 if (batch_on()) rerr = "RAM: not while batch slots are decoding";
                 else ram_command(line, rerr);
                 if (!rerr.empty()) std::printf("ERR %s\n", rerr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (line == "ELASTIC") {
+                if (batch_on()) std::printf("ERR ELASTIC: not while batch slots are decoding\n");
+                else elastic_status_command();
                 std::fflush(stdout);
                 continue;
             }

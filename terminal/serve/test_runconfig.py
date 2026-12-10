@@ -163,6 +163,19 @@ class Http(unittest.TestCase):
             self.assertIn(f'id="{el}"', html)
         self.assertIn('fetch("config", {method: "POST", headers: headers(true)', js)
 
+    def test_elastic_keep_keys_and_exclusivity(self):
+        new, changed = runconfig.apply(CFG, {"elastic_vram_keep_mib": 4096, "elastic_sysram_keep_mib": 8192})
+        self.assertEqual(set(changed), {"elastic_vram_keep_mib", "elastic_sysram_keep_mib"})
+        self.assertIn("--elastic-vram-keep-mib", new["args"])
+        self.assertIn("--elastic-sysram-keep-mib", new["args"])
+        self.assertNotIn("--vram-reserve-mib", new["args"])
+        with self.assertRaises(ValueError):
+            runconfig.apply(CFG, {"elastic_vram_keep_mib": 4096, "vram_reserve_mib": 5120})
+        reverted, changed2 = runconfig.apply(new, {"vram_reserve_mib": 5120})
+        self.assertEqual(changed2, ["vram_reserve_mib"])
+        self.assertIn("--vram-reserve-mib", reverted["args"])
+        self.assertNotIn("--elastic-vram-keep-mib", reverted["args"])
+
 
 if __name__ == "__main__":
     unittest.main()

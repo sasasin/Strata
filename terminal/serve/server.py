@@ -1477,6 +1477,42 @@ class StrataEngine:
         with self._exclusive_control():
             return self._vram(reserve_mib, timeout, device)
 
+    def elastic_status(self, timeout: float = 10.0) -> dict:
+        """Query the engine's current automatic VRAM & SysRAM elastic state between requests (`ELASTIC`)."""
+        with self._exclusive_control():
+            return self._elastic_status(timeout)
+
+    def _elastic_status(self, timeout: float = 10.0) -> dict:
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        self.proc.stdin.write("ELASTIC\n")
+        self.proc.stdin.flush()
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                if not self.alive():
+                    raise EngineDied("the engine ended while reporting elastic status")
+                if time.time() >= deadline:
+                    raise TimeoutError("timed out waiting for ELASTIC status from engine")
+                continue
+            if line is None:
+                raise EngineDied("the engine ended while reporting elastic status")
+            if line.startswith("ERR "):
+                raise ValueError(line[4:])
+            if line.startswith("ELASTIC "):
+                out: dict[str, object] = {}
+                for part in line.split()[1:]:
+                    k, eq, v = part.partition("=")
+                    if not eq:
+                        continue
+                    try:
+                        out[k] = int(v)
+                    except ValueError:
+                        out[k] = v
+                return out
+
     def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
@@ -4126,7 +4162,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
-        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
+        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args and "--elastic-vram-keep-mib" not in args:
             args += ["--vram-reserve-mib", "700"]
             note += " and --vram-reserve-mib 700"
         print(f'[strata] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
@@ -5557,6 +5593,28 @@ class Service:
                 print(f"[strata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
+
+    def _engine_has_elastic_command(self) -> bool:
+        info = getattr(self.engine, "info", None) or {}
+        return "elastic_vram_keep_mib" in info or "elastic_sysram_keep_mib" in info
+
+    def elastic_status(self, timeout: float = 10.0) -> dict:
+        """GET /v1/elastic: report current automatic VRAM/SysRAM elastic headroom state without disrupting requests."""
+        if not self.loaded():
+            return {"status": "not loaded", "loaded": False}
+        if not hasattr(self.engine, "elastic_status") or not self._engine_has_elastic_command():
+            return {"status": "unsupported", "loaded": True}
+        if not self.fifo.acquire(blocking=False):
+            return {"status": "busy", "loaded": True}
+        try:
+            if not self.loaded():
+                return {"status": "not loaded", "loaded": False}
+            out = self.engine.elastic_status(timeout=timeout)
+            return {"status": "ok", "loaded": True, **out}
+        except (ValueError, TimeoutError, EngineDied) as e:
+            return {"status": "error", "loaded": self.loaded(), "error": str(e)}
+        finally:
+            self.fifo.release()
 
     def vram(self, reserve_mib: int | None, device: int | None = None) -> dict:
         """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
@@ -8476,6 +8534,9 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/v1/elastic":
+                if self._authorized():
+                    self._json(200, svc.elastic_status())
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
