@@ -110,6 +110,7 @@ int main() {
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_ASYNC_REFILL", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_GDN_F16", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_HC_DOWN_I8", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_R_Q16", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_HC_REGION", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_EMB_REUSE_ACCOUNT", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_OWN_REGION", "1"));
@@ -130,6 +131,7 @@ int main() {
                           "STRATA_PF_HC_REGION", "STRATA_EMB_REUSE_ACCOUNT", "STRATA_PF_OWN_REGION",
                           "STRATA_HC_Q8_SOA_V2", "STRATA_PF_I8_XCACHE",
                           "STRATA_GFX12_WMMA_Q6K", "STRATA_GFX12_WMMA_Q80",
+                          "STRATA_PF_GDN_F16", "STRATA_HC_DOWN_I8", "STRATA_PF_R_Q16",
                           "STRATA_GFX12_CHUNK"}) unset(k);
     // the value-changing default (separate commit): gfx12 only, the same off switches, and the user's own setting wins
     unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");

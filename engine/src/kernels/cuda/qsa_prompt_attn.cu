@@ -3047,50 +3047,47 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_g12_kernel(
     };
     struct Chunk {
         long long row;
+        uint4 k[4];
         uint4 v[4];
-        float vsc, ksc[2];
-        uint2 kx[2][4];
+        float ksc, vsc;
     };
     auto fetch = [&](long long row, Chunk& d) {
         d.row = row;
+        d.k[0] = d.k[1] = d.k[2] = d.k[3] = make_uint4(0, 0, 0, 0);
         d.v[0] = d.v[1] = d.v[2] = d.v[3] = make_uint4(0, 0, 0, 0);
+        d.ksc = 0.0f;
         d.vsc = 0.0f;
         if (row >= 0) {
-            const uint4* src = reinterpret_cast<const uint4*>(p.v_q + row * HD + dim0);
-            d.v[0] = __ldg(src); d.v[1] = __ldg(src + 1); d.v[2] = __ldg(src + 2); d.v[3] = __ldg(src + 3);
+            const uint4* ksrc = reinterpret_cast<const uint4*>(p.k_q + row * HD + dim0);
+            const uint4* vsrc = reinterpret_cast<const uint4*>(p.v_q + row * HD + dim0);
+            d.k[0] = __ldg(ksrc); d.k[1] = __ldg(ksrc + 1); d.k[2] = __ldg(ksrc + 2); d.k[3] = __ldg(ksrc + 3);
+            d.v[0] = __ldg(vsrc); d.v[1] = __ldg(vsrc + 1); d.v[2] = __ldg(vsrc + 2); d.v[3] = __ldg(vsrc + 3);
+            d.ksc = __half2float(__ushort_as_half(__ldg(p.k_scale + row * (HD / KV_Q8_GROUP) + warp)));
             d.vsc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
-        }
-#pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            const long long rr = __shfl(row, nt * 16 + col);
-            d.ksc[nt] = 0.0f;
-            if (rr >= 0) d.ksc[nt] = __half2float(__ushort_as_half(__ldg(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
-#pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
-                d.kx[nt][kk] = rr >= 0
-                    ? __ldg(reinterpret_cast<const uint2*>(p.k_q + rr * HD + dim0 + kk * 16 + half * 8))
-                    : make_uint2(0, 0);
-            }
         }
     };
     auto chunk = [&](const Chunk& cd) {
+        // Stage K into this warp's S.v/S.vs slice (intra-warp only: 0 block barriers, 0 extra LDS, 2x fewer K global loads!)
         {
             uint2* dst = reinterpret_cast<uint2*>(&S.v[warp][lane][0]);
-            dst[0] = make_uint2(cd.v[0].x, cd.v[0].y); dst[1] = make_uint2(cd.v[0].z, cd.v[0].w);
-            dst[2] = make_uint2(cd.v[1].x, cd.v[1].y); dst[3] = make_uint2(cd.v[1].z, cd.v[1].w);
-            dst[4] = make_uint2(cd.v[2].x, cd.v[2].y); dst[5] = make_uint2(cd.v[2].z, cd.v[2].w);
-            dst[6] = make_uint2(cd.v[3].x, cd.v[3].y); dst[7] = make_uint2(cd.v[3].z, cd.v[3].w);
-            S.vs[warp][lane] = cd.vsc;
-            if (warp == 0) S.valid[lane] = cd.row >= 0;
+            dst[0] = make_uint2(cd.k[0].x, cd.k[0].y); dst[1] = make_uint2(cd.k[0].z, cd.k[0].w);
+            dst[2] = make_uint2(cd.k[1].x, cd.k[1].y); dst[3] = make_uint2(cd.k[1].z, cd.k[1].w);
+            dst[4] = make_uint2(cd.k[2].x, cd.k[2].y); dst[5] = make_uint2(cd.k[2].z, cd.k[2].w);
+            dst[6] = make_uint2(cd.k[3].x, cd.k[3].y); dst[7] = make_uint2(cd.k[3].z, cd.k[3].w);
+            S.vs[warp][lane] = cd.ksc;
         }
+        __builtin_amdgcn_wave_barrier();
         // Direct INT8 x INT8 Q.K WMMA (345 TOPS, zero i8_to_h conversion! QK2: 15-bit 2-term Q)
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
+            const int kv_i = nt * 16 + col;
+            const float ksc = S.vs[warp][kv_i];
             pa_i8 s = pa_i8{0, 0, 0, 0, 0, 0, 0, 0};
             pa_i8 sl = pa_i8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
-                const pa_i2 kb = {(int) cd.kx[nt][kk].x, (int) cd.kx[nt][kk].y};
+                const uint2 ku = *reinterpret_cast<const uint2*>(&S.v[warp][kv_i][kk * 16 + half * 8]);
+                const pa_i2 kb = {(int) ku.x, (int) ku.y};
                 s = pa_wmma_i8_ss(q_i8[kk], kb, s);
                 if constexpr (QK2) sl = pa_wmma_i8_ss(q_i8_lo[kk], kb, sl);
             }
@@ -3103,8 +3100,18 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_g12_kernel(
             for (int i = 0; i < 8; ++i)
                 if (half * 8 + i < G) {
                     const float qk = QK2 ? fmaf((float) sl[i], 1.0f / 254.0f, (float) s[i]) : (float) s[i];
-                    S.part[warp][half * 8 + i][nt * 16 + col] = qk * (cd.ksc[nt] * qrow_sc[i]);
+                    S.part[warp][half * 8 + i][kv_i] = qk * (ksc * qrow_sc[i]);
                 }
+        }
+        __builtin_amdgcn_wave_barrier();
+        {
+            uint2* dst = reinterpret_cast<uint2*>(&S.v[warp][lane][0]);
+            dst[0] = make_uint2(cd.v[0].x, cd.v[0].y); dst[1] = make_uint2(cd.v[0].z, cd.v[0].w);
+            dst[2] = make_uint2(cd.v[1].x, cd.v[1].y); dst[3] = make_uint2(cd.v[1].z, cd.v[1].w);
+            dst[4] = make_uint2(cd.v[2].x, cd.v[2].y); dst[5] = make_uint2(cd.v[2].z, cd.v[2].w);
+            dst[6] = make_uint2(cd.v[3].x, cd.v[3].y); dst[7] = make_uint2(cd.v[3].z, cd.v[3].w);
+            S.vs[warp][lane] = cd.vsc;
+            if (warp == 0) S.valid[lane] = cd.row >= 0;
         }
         __syncthreads();
         if (t < G * 8) {
@@ -3191,27 +3198,35 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_g12_kernel(
             float psc_row[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) psc_row[i] = __shfl_sync(0xffffffffu, psc, half * 8 + i);
+            // Fused ks=0..1 P.V accumulation + 2-stage lo/hi byte transpose (32 vs 48 perms, 32 vs 64 FMAs & cvts!)
+            uint32_t w0[8], w1[8];
 #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
-                const int cb = ks * 16 + half * 8;
-                const pa_i2 pa = ks == 0 ? pa0 : pa1;
-                const pa_i2 pal = ks == 0 ? pa0_lo : pa1_lo;
-                uint32_t w[8];
+            for (int i = 0; i < 8; ++i) {
+                w0[i] = *reinterpret_cast<const uint32_t*>(&S.v[warp][half * 8 + i][4 * col]);
+                w1[i] = *reinterpret_cast<const uint32_t*>(&S.v[warp][16 + half * 8 + i][4 * col]);
+            }
 #pragma unroll
-                for (int i = 0; i < 8; ++i) w[i] = *reinterpret_cast<const uint32_t*>(&S.v[warp][cb + i][4 * col]);
+            for (int lh = 0; lh < 2; ++lh) {
+                const uint32_t p_sel = lh == 0 ? 0x05010400u : 0x07030602u;
+                uint32_t u0[4], u1[4];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint32_t s01_sel = 0x0c0c0400u + 0x00000101u * (uint32_t) j;
-                    const uint32_t t0 = __builtin_amdgcn_perm(w[1], w[0], s01_sel);
-                    const uint32_t t1 = __builtin_amdgcn_perm(w[3], w[2], s01_sel);
-                    const uint32_t b0 = __builtin_amdgcn_perm(t1, t0, 0x05040100u);
-                    const uint32_t t2 = __builtin_amdgcn_perm(w[5], w[4], s01_sel);
-                    const uint32_t t3 = __builtin_amdgcn_perm(w[7], w[6], s01_sel);
-                    const uint32_t b1 = __builtin_amdgcn_perm(t3, t2, 0x05040100u);
-                    const pa_i2 vb = {(int) b0, (int) b1};
-                    const pa_i8 th = pa_wmma_i8_us(pa, vb, pa_i8{0, 0, 0, 0, 0, 0, 0, 0});
+                for (int k = 0; k < 4; ++k) {
+                    u0[k] = __builtin_amdgcn_perm(w0[2 * k + 1], w0[2 * k], p_sel);
+                    u1[k] = __builtin_amdgcn_perm(w1[2 * k + 1], w1[2 * k], p_sel);
+                }
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    const int j = 2 * lh + b;
+                    const uint32_t b_sel = b == 0 ? 0x05040100u : 0x07060302u;
+                    const pa_i2 vb0 = {(int) __builtin_amdgcn_perm(u0[1], u0[0], b_sel),
+                                       (int) __builtin_amdgcn_perm(u0[3], u0[2], b_sel)};
+                    const pa_i2 vb1 = {(int) __builtin_amdgcn_perm(u1[1], u1[0], b_sel),
+                                       (int) __builtin_amdgcn_perm(u1[3], u1[2], b_sel)};
+                    pa_i8 th = pa_wmma_i8_us(pa0, vb0, pa_i8{0, 0, 0, 0, 0, 0, 0, 0});
+                    th = pa_wmma_i8_us(pa1, vb1, th);
                     if constexpr (PV2) {
-                        const pa_i8 tl = pa_wmma_i8_us(pal, vb, pa_i8{0, 0, 0, 0, 0, 0, 0, 0});
+                        pa_i8 tl = pa_wmma_i8_us(pa0_lo, vb0, pa_i8{0, 0, 0, 0, 0, 0, 0, 0});
+                        tl = pa_wmma_i8_us(pa1_lo, vb1, tl);
 #pragma unroll
                         for (int i = 0; i < 8; ++i)
                             acc[j][i] = fmaf(fmaf((float) tl[i], 1.0f / 255.0f, (float) th[i]), psc_row[i], acc[j][i]);
