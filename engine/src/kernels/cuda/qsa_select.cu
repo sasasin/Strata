@@ -1714,9 +1714,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
 // lowest index): identical ids.
 // campaign3: also compiled on HIP (gfx11: plain shared/atomic code, no sm_90 features; the dispatch still needs
 // reach > fit, i.e. the deep contexts where the ref radix was the only option on AMD).
-#if !defined(__HIPCC__)
-// 512-thread warp-striped coalesced register top-k with __match_any_sync histogram dedup (100% bit-exact to
-// block_topk_kernel): 16 KB SMEM histogram, 0 spills, 2-3 CTAs/SM for PER=8/16/24/32.
+// 512-thread warp-striped coalesced register top-k (100% bit-exact to block_topk_kernel):
+// 16 KB SMEM histogram, 0 spills, 2-3 CTAs/SM for PER=8/16/24/32.
 template <int PER, int MIN_BLK>
 __global__ void __launch_bounds__(512, MIN_BLK)
 block_topk_reg512_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps, int64_t max_blocks,
@@ -1761,7 +1760,7 @@ block_topk_reg512_kernel(const float* __restrict__ scores, const int32_t* __rest
             if (w0 + j * 32 >= w1) break;
             const int b = w0 + j * 32 + lane;
             const int w = b < w1 ? (b < n_bid ? R : w_tail) : 0;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
             const int bin = (w > 0 && (key[j] & hi_mask) == (prefix & hi_mask)) ? (int) ((key[j] >> shift) & 255u) : -1;
             const unsigned same = __match_any_sync(0xffffffffu, bin);
             if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hist[warp][bin], __popc(same) * R);
@@ -1866,6 +1865,7 @@ block_topk_reg512_kernel(const float* __restrict__ scores, const int32_t* __rest
     }
 }
 
+#if !defined(__HIPCC__)
 // 2-pass coalesced float4 12-bit radix + SMEM candidate-resolve top-k (100% bit-exact to block_topk_kernel):
 // Pass 0: aligned float4 LDG.E.128 stream into 4096-bin 12-bit histogram + parallel warp/block descending scan.
 // Pass 1: L2-cached aligned float4 stream compacting >d0 and ==d0 into SMEM, pure-SMEM 20-bit threshold resolve,
@@ -3712,7 +3712,11 @@ void launch_topk_two(const float* scores, const uint32_t* gk, int64_t gstride, c
         return;
     }
     if (gk != nullptr && lite && nq <= TS_MAXQ && reach <= 131072) {
-        if (reach <= 65536)
+        if (reach <= 8192)
+            block_topk_gm_kernel<4, uint16_t><<<(unsigned) nq, GT, 0, stream>>>(scores, gk, gstride, steps, max_blocks, cap, ids);
+        else if (reach <= 32768)
+            block_topk_gm_kernel<16, uint16_t><<<(unsigned) nq, GT, 0, stream>>>(scores, gk, gstride, steps, max_blocks, cap, ids);
+        else if (reach <= 65536)
             block_topk_gm_kernel<32, uint16_t><<<(unsigned) nq, GT, 0, stream>>>(scores, gk, gstride, steps, max_blocks, cap, ids);
         else
             block_topk_gm_kernel<64, uint32_t><<<(unsigned) nq, GT, 0, stream>>>(scores, gk, gstride, steps, max_blocks, cap, ids);
@@ -6168,6 +6172,29 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         launch_topk_two(scores, gm.gk, gm.gstride, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream, reach, gm.pooled, gm.q_idx);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (exact_boundary): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+    // sasasin-rdna4: fast bit-exact top-k for short/medium reaches below kRegMinBlocks (7168).
+    // - reach <= 4096 (<=16K tokens, where G <= 512 groups < m=512 so gm_kernel's bound L=0 fails):
+    //   use single-pass coalesced register top-k (block_topk_reg512_kernel<8, 2>, 0-ULP bit-exact to block_topk_kernel).
+    // - 4096 < reach <= 131072 with group maxima (e.g. STRATA_SELECT_EXACT_BOUNDARY=2): dispatch directly to launch_topk_two.
+    if (!old && counted && reach >= 512 && reach <= 4096 && s.idx_block == R && cap >= qsa_selection_width(kTopkMaxCells, s)) {
+        block_topk_reg512_kernel<8, 2><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (reg512): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+    const bool use_gm_fast = !old && !gm.exact_refine && gm.gk != nullptr &&
+                             gm.scores == scores && gm.steps == steps && gm.nq == nq && gm.max_blocks == max_blocks &&
+                             nq <= TS_MAXQ && reach <= 131072 && reach > 4096;
+    if (use_gm_fast) {
+        if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
+            std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
+            std::exit(1);
+        }
+        launch_topk_two(scores, gm.gk, gm.gstride, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream, reach);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (gm_fast): %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
     }
 #endif

@@ -904,9 +904,14 @@ inline int ring_slots(size_t T) {
         // under ROCP_TOOL_ATTACH=1 (the profiler's attach thread slows the expert copies: ring 96 3505-3546 tok/s with "wait copy"
         // ~714 ms, 256 3937-3980 with 14 ms); a plain start (bench.py, chunk pinned at 16384) runs both at ~3,830-3,845 with ~218 ms
         // of wait copy, and the RAM copy's lend region grows 6.10 -> 6.43 GiB.  So it stays off.  The same bits either way.
-        static const bool big = [] { const char* e = std::getenv("STRATA_GFX12_RING_BIG"); return e != nullptr && e[0] == '1'; }();
+        static const int big = [] {
+            const char* e = std::getenv("STRATA_GFX12_RING_BIG");
+            if (e == nullptr || e[0] == '\0' || e[0] == '0') return 0;
+            const int v = std::atoi(e);
+            return v == 1 ? 256 : v;
+        }();
         if (!deeper) return 96;
-        if ((int64_t) T >= 12288) return big ? std::min(cap, 256) : 96;
+        if ((int64_t) T >= 12288) return big > 0 ? std::min(cap, big) : 96;
         return std::min(cap, (int64_t) T <= 6144 ? 256 : 192);
     }
 #endif
@@ -6156,8 +6161,47 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     const bool has_pf16 = false;
 #endif
-                    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-                        const int64_t nb = std::min(m.sel_batch, T - t0);
+                    static const bool dyn_sel_batch = [] {
+                        const char* v = std::getenv("STRATA_SELECT_DYN_BATCH");
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+                        return v == nullptr || v[0] != '0';
+#else
+                        return v != nullptr && v[0] == '1';
+#endif
+                    }();
+                    const int64_t total_sc_elems = m.sel_batch * m.max_blocks;
+                    for (int64_t t0 = 0; t0 < T;) {
+                        // Exact 0-ULP shortcut: queries with n_kv <= width select every cell [0..n_kv-1] unconditionally,
+                        // so block_scores is completely unused; emit identity IDs directly via qsa_block_topk.
+                        int64_t id_end = t0;
+                        while (id_end < T) {
+                            const int32_t* sh = m.steps_host.data() + id_end * strata::kernels::kStepCount;
+                            if (sh[strata::kernels::kStepNKv] > sh[strata::kernels::kStepWidth]) break;
+                            ++id_end;
+                        }
+                        if (id_end > t0) {
+                            const int64_t nb_id = id_end - t0;
+                            const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
+                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb_id, m.max_blocks, m.cap, s,
+                                                            m.sel_ids + t0 * m.cap, m.cs, 1);
+                            t0 = id_end;
+                            continue;
+                        }
+                        int64_t nb = std::min(m.sel_batch, T - t0);
+                        int64_t eff_stride = m.max_blocks;
+                        if (dyn_sel_batch && !tp_ok && !old_sel && !tp_check) {
+                            const int64_t cand_nb = std::min<int64_t>({(int64_t) 2048, T - t0});
+                            const int64_t act_hi = (int64_t) m.steps_host[(size_t) ((t0 + cand_nb - 1) * strata::kernels::kStepCount +
+                                                                                    strata::kernels::kStepNBid)] + 1;
+                            const int64_t need_stride = ((act_hi + (act_hi + 7) / 8 + 63) & ~63LL);
+                            if (need_stride > 0 && need_stride < m.max_blocks) {
+                                const int64_t fit_nb = std::min<int64_t>(cand_nb, total_sc_elems / need_stride);
+                                if (fit_nb > nb) {
+                                    nb = fit_nb;
+                                    eff_stride = need_stride;
+                                }
+                            }
+                        }
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
@@ -6172,11 +6216,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                              m.sel_scores, m.attn, tp_bytes, m.cs, active);
 #endif
                         if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                             steps0, nb, eff_stride, s, m.sel_scores,
                                                                              m.cs, active, has_pf16 ? (const void*) m.attn : nullptr)))
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                              m.max_blocks, s, m.sel_scores, m.cs, active);
-                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                              eff_stride, s, m.sel_scores, m.cs, active);
+                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, eff_stride, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
 #if !defined(STRATA_GPU_METAL)
                         // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
@@ -6223,6 +6267,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 m.sel_batch, m.max_blocks, m.cap, m.attn, m.cs);
                         }
 #endif
+                        t0 += nb;
                     }
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
@@ -6599,7 +6644,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
-                        const size_t per = (size_t) std::max(1, m.ring / 3);
+                        static const int ring_div = [] {
+                            const char* v = std::getenv("STRATA_PF_RING_DIV");
+                            const int d = v ? std::atoi(v) : 3;
+                            return d >= 2 && d <= 8 ? d : 3;
+                        }();
+                        const size_t per = (size_t) std::max(1, m.ring / ring_div);
 #ifdef STRATA_WITH_LOOP
                         size_t k = seq_start[sidx];
                         const size_t kend = seq_start[sidx + 1];

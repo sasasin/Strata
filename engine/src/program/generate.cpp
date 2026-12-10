@@ -23674,22 +23674,34 @@ int main(int argc, char** argv) {
             // admission's first token, every expert of every stage in VRAM (the zero-doorbell graphs, no loan, no swap)
             // and the serial loop with nothing else reading its windows
             int64_t merge_at = -1;
+            static const bool solo_merge_first = [] {
+                const char* v = std::getenv("STRATA_SOLO_MERGE_FIRST");
+                return v != nullptr && v[0] == '1';
+            }();
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
-                if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
+                if (batch_mtp || pipe) return -1;
                 if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
                 if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
-                if (std::getenv("STRATA_LOGPOS") != nullptr) return -1;
-                if (host_res.empty() || !pending.empty() ||
-                    std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))
-                    return -1;
-                int mt = strata::kernels::kVerifyMaxT;
-                for (int k = 0; k < n_pipe; ++k) {
-                    if (!stage_verifier(k).ar_live()) return -1;
-                    mt = std::min(mt, stage_verifier(k).max_t());
+                if (std::getenv("STRATA_LOGPOS") != nullptr || !pending.empty()) return -1;
+                if (admit_slot >= 0) {
+                    if (!admit_merge_first_env() || max_new != 1) return -1;
+                    if (host_res.empty() || std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))
+                        return -1;
+                    int mt = strata::kernels::kVerifyMaxT;
+                    for (int k = 0; k < n_pipe; ++k) {
+                        if (!stage_verifier(k).ar_live()) return -1;
+                        mt = std::min(mt, stage_verifier(k).max_t());
+                    }
+                    if (mt < 2) return -1;
+                    return std::max(a0, n - mt);
                 }
-                if (mt < 2) return -1;
-                return std::max(a0, n - mt);
+                // sasasin-rdna4 (STRATA_SOLO_MERGE_FIRST=1): merge the short prompt tail (typically 4 tokens after
+                // turn_at) into the first decode verify window so the tail does not pay a separate window round-trip.
+                if (!solo_merge_first || n_pipe != 1 || req_df2 || req_logprobs >= 0 || max_new < 1) return -1;
+                const int mt = std::min<int>({strata::kernels::kVerifyMaxT, S, stage_verifier(0).max_t()});
+                if (mt < 2 || n - a0 < 2 || n - a0 > mt) return -1;
+                return a0;
             };
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
