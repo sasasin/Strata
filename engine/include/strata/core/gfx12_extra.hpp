@@ -164,11 +164,13 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_sasasin_optin_env(
                           "STRATA_HC_Q8_SOA_V2", "STRATA_PF_I8_XCACHE",
                           "STRATA_GFX12_WMMA_Q6K", "STRATA_GFX12_WMMA_Q80",
                           "STRATA_SOLO_MERGE_FIRST", "STRATA_CKPT_GATHER", "STRATA_ASYNC_REFILL",
-                          "STRATA_PF_GDN_F16"})
+                          "STRATA_PF_GDN_F16", "STRATA_HC_DOWN_I8"})
         t.push_back({k, "1"});
     t.push_back({"STRATA_PF_F16", "2"});
     t.push_back({"STRATA_PF_DM16", "2"});
     t.push_back({"STRATA_PA_I8_G12", "3"});
+    t.push_back({"STRATA_PF_I8_MIN_N", "512"});
+    t.push_back({"STRATA_PF_I8_MIN_K", "512"});
     t.push_back({"STRATA_PF_I8_MAX_K", "6144"});
     t.push_back({"STRATA_PF_I8_BLK", "4"});
     t.push_back({"STRATA_SELECT_EXACT_BOUNDARY", "2"});

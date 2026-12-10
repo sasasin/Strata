@@ -96,6 +96,8 @@ int main() {
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_DM16", "2"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PA_I8_G12", "3"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_I8_GFX12", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_I8_MIN_N", "512"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_I8_MIN_K", "512"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_I8_MAX_K", "6144"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_I8_BLK", "4"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_SELECT_EXACT_BOUNDARY", "2"));
@@ -107,6 +109,7 @@ int main() {
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_CKPT_GATHER", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_ASYNC_REFILL", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_GDN_F16", "1"));
+    CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_HC_DOWN_I8", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_HC_REGION", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_EMB_REUSE_ACCOUNT", "1"));
     CHECK(has(gfx12_sasasin_optin_env("gfx1201"), "STRATA_PF_OWN_REGION", "1"));
