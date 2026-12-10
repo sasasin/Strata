@@ -44,6 +44,10 @@ EDITABLE = [
     ("open_browser", "bool", "Open the chat page in the browser when the model is ready"),
     ("vram_reserve_mib", ("arg", "--vram-reserve-mib"),
      "VRAM in MiB the engine leaves free for other programs (engine default 700)"),
+    ("elastic_vram_keep_mib", ("arg", "--elastic-vram-keep-mib"),
+     "Automatic elastic VRAM headroom in MiB to keep free (0 or empty: off; exclusive with vram_reserve_mib)"),
+    ("elastic_sysram_keep_mib", ("arg", "--elastic-sysram-keep-mib"),
+     "Automatic elastic SysRAM MemAvailable headroom in MiB to keep free (0 or empty: off; exclusive with fixed RAM budget flags)"),
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 
@@ -130,6 +134,8 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
     if not isinstance(changes, dict) or not changes:
         raise ValueError('send {"set": {"<key>": <value or null>, ...}}')
     checked = {k: check(k, v, cfg) for k, v in changes.items()}
+    if (checked.get("elastic_vram_keep_mib") or 0) > 0 and checked.get("vram_reserve_mib") is not None:
+        raise ValueError("elastic_vram_keep_mib cannot be set together with vram_reserve_mib")
     new = json.loads(json.dumps(cfg))                  # a deep copy: the caller's dict is left alone
     changed = []
     for key, v in checked.items():
@@ -158,6 +164,24 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
                     a[i + 1] = str(v)
             elif v is not None:
                 a += [flag, str(v)]
+            if flag == "--elastic-vram-keep-mib" and isinstance(v, int) and v > 0:
+                if "--vram-reserve-mib" in a[:-1]:
+                    ri = a.index("--vram-reserve-mib")
+                    del a[ri:ri + 2]
+                mine_drop = user_args.set_flag(user_args.capture(new), "--vram-reserve-mib", None)
+                if mine_drop:
+                    new[user_args.USER_KEY] = mine_drop
+                else:
+                    new.pop(user_args.USER_KEY, None)
+            elif flag == "--vram-reserve-mib" and v is not None:
+                if "--elastic-vram-keep-mib" in a[:-1]:
+                    ei = a.index("--elastic-vram-keep-mib")
+                    del a[ei:ei + 2]
+                mine_drop = user_args.set_flag(user_args.capture(new), "--elastic-vram-keep-mib", None)
+                if mine_drop:
+                    new[user_args.USER_KEY] = mine_drop
+                else:
+                    new.pop(user_args.USER_KEY, None)
             new["args"] = a
             mine = user_args.set_flag(user_args.capture(new), flag, v)   # a value set here is the person's: it survives setup and the app
             if mine:
