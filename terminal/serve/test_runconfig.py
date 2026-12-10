@@ -62,8 +62,11 @@ class Apply(unittest.TestCase):
                 runconfig.apply(CFG, changes)
         with self.assertRaises(ValueError):                              # one bad value: nothing is applied
             runconfig.apply(CFG, {"fit_max_tokens": True, "sampling.top_k": 0})
-        with self.assertRaises(ValueError):
-            runconfig.apply({**CFG, "vision": {"gpu": True}}, {"lazy_load": True})
+
+    def test_lazy_load_allowed_with_vision(self):
+        new, changed = runconfig.apply({**CFG, "vision": {"gpu": True}}, {"lazy_load": True})
+        self.assertEqual(changed, ["lazy_load"])
+        self.assertIs(new["lazy_load"], True)
 
     def test_view(self):
         v = runconfig.view({**CFG, "args": CFG["args"] + ["--vram-reserve-mib", "1500"]}, "x/strata-q2_0.json")

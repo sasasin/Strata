@@ -65,6 +65,15 @@ class RunDefaults(unittest.TestCase):
         cfg, _ = self.derive(s=S.LaunchSettings(extra={"--idle-unload": "off"}))
         self.assertNotIn("idle_unload_s", cfg)
 
+    def test_lazy_load_default_applies_with_vision_and_can_be_overridden(self):
+        self.write({"lazy_load": True})
+        base_vision = {**BASE, "vision": {"gpu": True}}
+        cfg, notes = self.derive(base=base_vision)
+        self.assertEqual(notes, [])
+        self.assertIs(cfg["lazy_load"], True)
+        cfg_off, _ = self.derive(base=base_vision, s=S.LaunchSettings(extra={"--lazy-load": "off"}))
+        self.assertNotIn("lazy_load", cfg_off)
+
     def test_a_settings_view_change_stays_and_a_changed_defaults_file_takes_effect(self):
         self.write({"reasoning_budget_tokens": 4000, "api_monitor": True})
         first, _ = self.derive()
